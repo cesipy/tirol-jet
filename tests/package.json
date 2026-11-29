@@ -1,0 +1,8 @@
+{
+  "name": "tirol-jet-tests",
+  "private": true,
+  "type": "module",
+  "description": "QA tests for Tirol Jet: Node unit tests (node:test) + headless-Chrome smoke tests (puppeteer-core)",
+  "scripts": { "test": "./run.sh" },
+  "dependencies": { "puppeteer-core": "^23.0.0", "three": "0.170.0" }
+}

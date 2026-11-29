@@ -1,0 +1,123 @@
+// World frame / terrain sanity against real-world facts.
+import { loadData, tryImport, assertImports } from '../lib/setup.mjs';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+loadData('terrain');
+const { mod, err } = await tryImport('world.js');
+const world = mod?.world;
+const skip = err || undefined;
+const DEG = Math.PI / 180;
+const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: got ${a.toFixed(1)}, expected ${b} ± ${tol}`);
+// metres between two lat/lon (haversine) – reference for the projection
+function hav(lat1, lon1, lat2, lon2) {
+  const R = 6371008.8, p1 = lat1 * DEG, p2 = lat2 * DEG, dp = (lat2 - lat1) * DEG, dl = (lon2 - lon1) * DEG;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+test('world map extent ≈ 33.2 × 26.6 km, centred on 0,0', { skip }, () => {
+  near(world.WM, 33190, 300, 'width'); near(world.DM, 26550, 300, 'depth');
+  const c = world.ll2world((world.bounds.north + world.bounds.south) / 2, (world.bounds.east + world.bounds.west) / 2);
+  near(c.x, 0, 1, 'centre x');
+  // Mercator: the latitude midpoint is NOT exactly at z=0, but close
+  near(c.z, 0, 150, 'centre z');
+});
+
+test('ll2world: north = -z, east = +x, distances match haversine within 1.5 %', { skip }, () => {
+  const a = world.ll2world(47.26, 11.40), n = world.ll2world(47.30, 11.40), e = world.ll2world(47.26, 11.45);
+  assert.ok(n.z < a.z, 'north must be -z'); assert.ok(e.x > a.x, 'east must be +x');
+  const pairs = [[47.26, 11.40, 47.30, 11.40], [47.26, 11.40, 47.26, 11.50], [47.2096, 11.4608, 47.3125, 11.3861]];
+  for (const [la1, lo1, la2, lo2] of pairs) {
+    const d = world.ll2world(la1, lo1).distanceTo(world.ll2world(la2, lo2)), ref = hav(la1, lo1, la2, lo2);
+    assert.ok(Math.abs(d / ref - 1) < 0.015, `distance ${d.toFixed(0)} m vs haversine ${ref.toFixed(0)} m (${((d / ref - 1) * 100).toFixed(2)} %)`);
+  }
+});
+
+test('Innsbruck Airport runway 08/26: ~2000 m long, true heading ~81°, elevation ~581 m', { skip }, () => {
+  const R = world.RUNWAY;
+  near(R.length, 2000, 120, 'runway length (m)');
+  near(R.hdg, 81, 3, 'runway heading (deg true)');
+  near(R.elev, 581, 15, 'runway elevation (m)');
+  // runway corridor must be flat after flattening
+  for (let t = 0; t <= 1; t += 0.1) { const p = R.a.clone().lerp(R.b, t); near(world.heightAt(p.x, p.z), R.elev, 1.5, `flat at t=${t.toFixed(1)}`); }
+});
+
+test('landmark elevations are plausible (26 m DEM smooths peaks, so tolerances are loose)', { skip }, () => {
+  const H = (lat, lon) => { const p = world.ll2world(lat, lon); return world.heightAt(p.x, p.z); };
+  const peak = (lat, lon, r = 400) => { const p = world.snapToPeak(world.ll2world(lat, lon), r); return world.heightAt(p.x, p.z); };
+  near(peak(47.3125, 11.3861), 2334, 90, 'Hafelekar');
+  near(peak(47.2089, 11.4608), 2246, 90, 'Patscherkofel');
+  near(peak(47.3478, 11.5247, 600), 2726, 120, 'Großer Bettelwurf');
+  const inn = H(47.2683, 11.3933), hall = H(47.2809, 11.5078);
+  assert.ok(inn > 540 && inn < 620, `Innsbruck centre ${inn.toFixed(0)} m should be 560–600 (valley floor)`);
+  assert.ok(hall > 540 && hall < 620, `Hall ${hall.toFixed(0)} m should be 560–600`);
+  const absam = H(47.2964, 11.5058), gnad = H(47.3180, 11.5620);
+  assert.ok(absam > 600 && absam < 720, `Absam ${absam.toFixed(0)} m (≈632)`);
+  assert.ok(gnad > 780 && gnad < 1000, `Gnadenwald ${gnad.toFixed(0)} m (≈880 terrace)`);
+});
+
+test('heightAt is continuous (bilinear): no jumps > slope bound between 1 m steps', { skip }, () => {
+  // max real slope ~ 60° on a 26 m grid → |Δh| per metre ≤ ~2 m. Probe chunk boundaries specially.
+  let worst = 0, where = '';
+  const xs = [], step = 1;
+  for (let cx = 1; cx < world.NCX; cx++) xs.push(cx * world.CHUNK * world.cell - world.WM / 2);
+  for (const x0 of xs) for (let z = -world.DM / 2 + 500; z < world.DM / 2 - 500; z += 397) {
+    for (let dx = -40; dx < 40; dx += step) {
+      const d = Math.abs(world.heightAt(x0 + dx + step, z) - world.heightAt(x0 + dx, z));
+      if (d > worst) { worst = d; where = `x=${(x0 + dx).toFixed(0)} z=${z.toFixed(0)}`; }
+    }
+  }
+  assert.ok(worst < 2.5, `max Δh per metre across chunk seams ${worst.toFixed(2)} at ${where}`);
+  // NaN / out-of-bounds safety
+  for (const [x, z] of [[1e7, 0], [-1e7, 0], [0, 1e7], [0, -1e7], [NaN, 0]]) {
+    const h = world.heightAt(x, z);
+    if (!Number.isNaN(x)) assert.ok(Number.isFinite(h), `heightAt(${x},${z}) finite`);
+  }
+});
+
+test('heightAt matches the terrain mesh vertices (photo/mesh/physics share one grid)', { skip }, () => {
+  // vertex (i,j) sits at ((i+.5)*cell - WM/2, (j+.5)*cell - DM/2) with height hts[j*W+i]
+  for (const [i, j] of [[10, 10], [640, 512], [255, 256], [256, 255], [1000, 900]]) {
+    const x = (i + 0.5) * world.cell - world.WM / 2, z = (j + 0.5) * world.cell - world.DM / 2;
+    near(world.heightAt(x, z), world.hts[j * world.W + i], 0.01, `vertex ${i},${j}`);
+  }
+});
+
+test('named places sit on the map and above ground; peak labels carry elevation', { skip }, () => {
+  for (const p of world.places) {
+    assert.ok(Math.abs(p.p.x) < world.WM / 2 && Math.abs(p.p.z) < world.DM / 2, `${p.n} inside map`);
+    assert.ok(p.p.y > world.heightAt(p.p.x, p.p.z), `${p.n} label above ground`);
+    if (p.cls === 'peak') assert.match(p.n, /\d{4} m$/, `${p.n} has elevation`);
+  }
+  assert.ok(world.place('Innsbruck') && world.place('Absam') && world.place('Gnadenwald'), 'key towns exist');
+});
+
+test('default spawn / airport label are near the real airport', { skip }, () => {
+  const ap = world.place('Airport').p, R = world.RUNWAY, mid = R.a.clone().lerp(R.b, 0.5);
+  assert.ok(Math.hypot(ap.x - mid.x, ap.z - mid.z) < 1200, 'airport label within 1.2 km of runway midpoint');
+});
+
+await assertImports(test);
+
+test('terrain mesh: every chunk / LOD has valid indices, finite positions, sane skirts', { skip }, async () => {
+  const THREE = await import('three');
+  const grp = world.chunks.length ? null : world.buildTerrain(new THREE.Texture());
+  assert.equal(world.chunks.length, world.NCX * world.NCY, 'chunk count');
+  let tris = [0, 0, 0];
+  for (const m of world.chunks) {
+    const lods = m.userData.lods || [m.geometry];
+    const n = lods[0].attributes.position.count, P = lods[0].attributes.position.array;
+    for (let i = 0; i < P.length; i++) if (!Number.isFinite(P[i])) assert.fail(`NaN position in chunk ${m.userData.cx},${m.userData.cy}`);
+    lods.forEach((g, l) => {
+      const ix = g.index.array; let mx = 0; for (let i = 0; i < ix.length; i++) if (ix[i] > mx) mx = ix[i];
+      assert.ok(mx < g.attributes.position.count, `chunk ${m.userData.cx},${m.userData.cy} LOD${l}: index ${mx} ≥ vertex count ${g.attributes.position.count}`);
+      assert.equal(ix.length % 3, 0); tris[l] = (tris[l] || 0) + ix.length / 3;
+    });
+    if (m.userData.skirt !== undefined) assert.ok(m.userData.skirt >= 0 && m.userData.skirt < 400, `skirt depth ${m.userData.skirt}`);
+    void n;
+  }
+  console.log(`  terrain triangles per LOD (all chunks): ${tris.map(t => (t / 1e6).toFixed(2) + ' M').join(' / ')}`);
+  if (tris.length > 1 && tris[1]) assert.ok(tris[1] < tris[0] * 0.4, 'LOD1 should have < 40 % of LOD0 triangles');
+  void grp;
+});

@@ -1,0 +1,281 @@
+// Trees: instanced low-poly conifers / broadleaf trees on the FOREST mask around the camera.
+// One candidate per forest pixel (~8 m, jittered, stable hash) + a second one per pixel close to the camera.
+// Density falls off with distance: tree i is shown while hash_i < keep(dist). The vertex shader evaluates keep()
+// every frame with the live camera position and shrinks trees smoothly as they leave -> no popping, no hard ring.
+// The CPU set (a superset, keep(d - margin)) is regenerated incrementally (a few rows per frame) after the camera
+// moved > REFRESH metres, then swapped in.  Quality: ctx.quality ('low'|'medium'|'high' or {trees, treeRadius, level}).
+import { ctx, THREE } from './ctx.js';
+import * as SKY from './sky.js';
+
+const REFRESH = 220, MARGIN = 260;
+const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // total instance budget
+const Q = { high: { R: 4000, D0: 420 }, medium: { R: 3000, D0: 330 }, low: { R: 2000, D0: 240 } };
+const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uNight: { value: 0 } };
+let FM, FW, FH, PX, PZ, world, TH, photo = null, photoW = 0, photoH = 0;
+const kinds = [];   // [conifer, broadleaf] {mesh, geo, attrs}
+let job = null, center = null, enabled = true, seenB = null, logged = false;
+
+const hash2 = (i, j, s) => { let n = Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(s, 83492791); n = Math.imul(n ^ (n >>> 13), 0x5bd1e995); n ^= n >>> 15; return (n >>> 0) / 4294967296; };
+function quality() {
+  const q = ctx.quality; let lvl = typeof q === 'string' ? q : q?.level || 'high';
+  if (!Q[lvl]) lvl = 'high';
+  const o = { ...Q[lvl], on: !(q && typeof q === 'object' && q.trees === false) };
+  if (q && typeof q === 'object' && Number.isFinite(q.treeRadius)) {   // perf.js presets: 1500 / 3500 / 6000
+    o.R = Math.min(4500, Math.max(1200, q.treeRadius)); o.D0 = Math.min(450, Math.max(200, o.R * 0.11));
+  }
+  return o;
+}
+// must match the vertex shader
+const keep = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, 2.3)) * Math.min(1, Math.max(0, (R - d) / 500));
+const keep2 = (d, D0) => Math.min(1, Math.max(0, (D0 * 0.9 - d) / 200));
+
+// ---------------------------------------------------------------- geometry
+function coniferGeo() {
+  const pos = [], nor = [], col = [], idx = [];
+  const tier = (y0, y1, r, shade) => {
+    const s = 7, b = pos.length / 3, ph = y0 * 1.7;
+    pos.push(0, y1, 0); nor.push(0, 1, 0); col.push(shade * 1.1, shade * 1.1, shade * 1.1);
+    for (let k = 0; k < s; k++) {
+      const a = (k / s) * Math.PI * 2 + ph, rr = r * (0.85 + 0.3 * ((k * 37) % 7) / 7);
+      pos.push(Math.cos(a) * rr, y0, Math.sin(a) * rr);
+      const n = new THREE.Vector3(Math.cos(a), 0.55, Math.sin(a)).normalize(); nor.push(n.x, n.y, n.z);
+      col.push(shade * 0.55, shade * 0.55, shade * 0.55);
+    }
+    for (let k = 0; k < s; k++) idx.push(b, b + 1 + (k + 1) % s, b + 1 + k);
+  };
+  // trunk
+  const t = pos.length / 3;
+  for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2; pos.push(Math.cos(a) * 0.05, 0, Math.sin(a) * 0.05, Math.cos(a) * 0.03, 0.3, Math.sin(a) * 0.03); nor.push(Math.cos(a), 0, Math.sin(a), Math.cos(a), 0, Math.sin(a)); col.push(0.35, 0.25, 0.2, 0.35, 0.25, 0.2); }
+  for (let k = 0; k < 3; k++) { const a = t + 2 * k, b = t + 2 * ((k + 1) % 3); idx.push(a, b, a + 1, b, b + 1, a + 1); }
+  tier(0.1, 0.68, 0.5, 0.8); tier(0.42, 1.0, 0.33, 1.08);
+  return mkGeo(pos, nor, col, idx);
+}
+function broadleafGeo() {
+  const g = new THREE.IcosahedronGeometry(0.5, 0), p = g.attributes.position, pos = [], nor = [], col = [], idx = [];
+  // trunk
+  for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2; pos.push(Math.cos(a) * 0.06, 0, Math.sin(a) * 0.06, Math.cos(a) * 0.04, 0.4, Math.sin(a) * 0.04); nor.push(Math.cos(a), 0, Math.sin(a), Math.cos(a), 0, Math.sin(a)); col.push(0.3, 0.22, 0.17, 0.3, 0.22, 0.17); }
+  for (let k = 0; k < 3; k++) { const a = 2 * k, b = 2 * ((k + 1) % 3); idx.push(a, b, a + 1, b, b + 1, a + 1); }
+  const b0 = pos.length / 3, v = new THREE.Vector3(), map = new Map();
+  for (let i = 0; i < p.count; i++) {
+    v.fromBufferAttribute(p, i);
+    const key = v.toArray().map(x => x.toFixed(3)).join(',');
+    if (!map.has(key)) {
+      const n = v.clone().normalize();
+      const lump = 1 + 0.18 * Math.sin(n.x * 7.1 + n.y * 3.3) * Math.cos(n.z * 5.7 - n.y * 2.1);
+      map.set(key, pos.length / 3);
+      pos.push(v.x * lump, 0.62 + v.y * 0.76 * lump, v.z * lump); nor.push(n.x, n.y * 0.8 + 0.25, n.z);
+      const s = 0.55 + 0.5 * (n.y * 0.5 + 0.5); col.push(s, s, s);
+    }
+    idx.push(map.get(key));
+  }
+  return mkGeo(pos, nor, col, idx);
+}
+function mkGeo(pos, nor, col, idx) {
+  const g = new THREE.InstancedBufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+  g.setIndex(idx);
+  const a = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4), b = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4);
+  const c = new THREE.InstancedBufferAttribute(new Uint8Array(MAXN * 3), 3, true);
+  a.setUsage(THREE.DynamicDrawUsage); b.setUsage(THREE.DynamicDrawUsage); c.setUsage(THREE.DynamicDrawUsage);
+  g.setAttribute('iPos', a); g.setAttribute('iData', b); g.setAttribute('iCol', c);
+  g.instanceCount = 0;
+  return g;
+}
+
+// ---------------------------------------------------------------- material
+const VERT_PARS = /* glsl */`
+attribute vec4 iPos;   // x y z, hash
+attribute vec4 iData;  // height, crown width, rotation, slot (0 = base grid, 1 = near-only extra)
+attribute vec3 iCol;
+uniform vec3 uCam; uniform float uR, uD0;
+varying vec3 vTreeCol; varying float vTreeH;
+float treeScale() {
+  float d = distance(iPos.xyz, uCam);
+  float k = (d < uD0 ? 1.0 : pow(uD0 / d, 2.3)) * clamp((uR - d) / 500.0, 0.0, 1.0);
+  if (iData.w > 0.5) k = clamp((uD0 * 0.9 - d) / 200.0, 0.0, 1.0);
+  return clamp((k - iPos.w) / 0.05, 0.0, 1.0);
+}
+`;
+const VERT_BEGIN = /* glsl */`
+  float tS = treeScale();
+  float cr = cos(iData.z), sr = sin(iData.z);
+  vec3 transformed = vec3(cr * position.x - sr * position.z, position.y, sr * position.x + cr * position.z);
+  transformed *= vec3(iData.y, iData.x, iData.y) * tS;
+  transformed += iPos.xyz;
+  vTreeCol = iCol * color * (1.0 / 2.2); vTreeH = position.y;
+`;
+const VERT_NORMAL = /* glsl */`
+  float cn = cos(iData.z), sn = sin(iData.z);
+  vec3 objectNormal = normalize(vec3(cn * normal.x - sn * normal.z, normal.y, sn * normal.x + cn * normal.z));
+`;
+const FRAG_PARS = /* glsl */`
+uniform vec3 uSun; uniform float uNight;
+varying vec3 vTreeCol; varying float vTreeH;
+`;
+
+function makeMaterial() {
+  const m = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, vertexColors: true });
+  const atm = SKY.ATM_UNIFORMS;
+  m.onBeforeCompile = sh => {
+    Object.assign(sh.uniforms, U);
+    if (atm && !sh.fragmentShader.includes('#define ATM_U')) { Object.assign(sh.uniforms, atm); sh.fragmentShader = '#define ATM_U\n' + sh.fragmentShader; }
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\n' + VERT_PARS)
+      .replace('#include <beginnormal_vertex>', VERT_NORMAL)
+      .replace('#include <begin_vertex>', VERT_BEGIN);
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + FRAG_PARS)
+      .replace('#include <color_fragment>', 'diffuseColor.rgb *= vTreeCol;')
+      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+        { // sunlit needles glow a little when looking towards a low sun (golden-hour back-light)
+          vec3 Vd = normalize(vViewPosition);
+          vec3 sv = normalize((viewMatrix * vec4(uSun, 0.0)).xyz);
+          float back = pow(max(dot(-Vd, sv), 0.0), 6.0) * smoothstep(-0.05, 0.15, uSun.y) * (1.0 - uNight);
+          totalEmissiveRadiance += vTreeCol * back * 0.6 * (0.4 + vTreeH);
+        }`);
+  };
+  m.customProgramCacheKey = () => 'tirol-trees-v1';
+  m.userData.atmWrapped = true;
+  return m;
+}
+
+// ---------------------------------------------------------------- placement
+function slopeAt(x, z) {
+  const e = world.cell;
+  const dx = world.heightAt(x + e, z) - world.heightAt(x - e, z), dz = world.heightAt(x, z + e) - world.heightAt(x, z - e);
+  return Math.hypot(dx, dz) / (2 * e);   // tan(slope)
+}
+function makeTerrainFn() {
+  const { hts, W, H, cell, WM, DM } = world;
+  return (x, z) => {
+    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
+    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
+    if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
+    return hts[k + W + 1] + (hts[k + W] - hts[k + W + 1]) * (1 - a) + (hts[k + 1] - hts[k + W + 1]) * (1 - b);
+  };
+}
+let rw = null;
+function inRunway(x, z) {
+  const r = world.RUNWAY; if (!r) return false;
+  if (!rw) { const d = r.b.clone().sub(r.a).normalize(); rw = { dx: d.x, dz: d.z }; }
+  const px = x - r.a.x, pz = z - r.a.z, along = px * rw.dx + pz * rw.dz, across = Math.abs(-px * rw.dz + pz * rw.dx);
+  return along > -700 && along < r.length + 700 && across < 260;
+}
+const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+
+// generator: fills the new arrays row by row, yields between row batches
+function* generate(cx, cz, cy, out) {
+  const { R, D0 } = quality();
+  const WM = world.WM, DM = world.DM, Rr = R + MARGIN;
+  const j0 = Math.max(0, Math.floor((cz - Rr + DM / 2) / PZ)), j1 = Math.min(FH - 1, Math.ceil((cz + Rr + DM / 2) / PZ));
+  const i0 = Math.max(0, Math.floor((cx - Rr + WM / 2) / PX)), i1 = Math.min(FW - 1, Math.ceil((cx + Rr + WM / 2) / PX));
+  const B = ctx.buildings;
+  let rows = 0;
+  for (let j = j0; j <= j1; j++) {
+    const z0 = (j + 0.5) * PZ - DM / 2;
+    for (let i = i0; i <= i1; i++) {
+      const k = j * FW + i;
+      if (!((FM[k >> 3] >> (k & 7)) & 1)) continue;
+      const x0 = (i + 0.5) * PX - WM / 2;
+      for (let slot = 0; slot < 2; slot++) {
+        const r = hash2(i, j, 11 + slot * 7);
+        const x = x0 + (hash2(i, j, 3 + slot * 5) - 0.5) * PX * 0.95, z = z0 + (hash2(i, j, 5 + slot * 3) - 0.5) * PZ * 0.95;
+        const dh = Math.hypot(x - cx, z - cz);
+        if (dh > Rr) break;
+        const y = TH(x, z);
+        const d = Math.max(0, Math.hypot(dh, y - cy) - MARGIN);
+        const kp = slot ? keep2(d, D0) : keep(d, D0, R);
+        if (r >= kp) continue;
+        if (y > 1850 + 120 * hash2(i, j, 9)) continue;
+        const sl = slopeAt(x, z);
+        if (sl > 1.0) continue;                                // > 45 deg: rock
+        if (inRunway(x, z)) continue;
+        if (B?.topAt && B.topAt(x, z) > -Infinity) continue;
+        const n = out.n; if (n >= MAXN) break;
+        const conP = Math.min(0.97, Math.max(0.35, 0.5 + (y - 650) / 600 + sl * 0.25));
+        const kind = hash2(i, j, 21 + slot) < conP ? 0 : 1;
+        const tl = 1 - 0.55 * Math.min(1, Math.max(0, (y - 1450) / 450));   // smaller towards the tree line
+        const h = (kind ? 12 + 11 * hash2(i, j, 31 + slot) : 15 + 16 * hash2(i, j, 31 + slot)) * tl;
+        const w = h * (kind ? 0.45 + 0.15 * hash2(i, j, 41) : 0.28 + 0.07 * hash2(i, j, 41));
+        // colour: species base, varied, blended with the local photo colour
+        const v = hash2(i, j, 51 + slot);
+        let c = kind ? [0.032 + 0.02 * v, 0.05 + 0.02 * v, 0.014] : [0.014 + 0.008 * v, 0.03 + 0.01 * v, 0.018 + 0.006 * v];
+        if (photo) {
+          const pi = Math.min(photoW - 1, Math.floor((x + WM / 2) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z + DM / 2) / DM * photoH)), q = 4 * (pj * photoW + pi);
+          const pc = [s2l(photo[q]), s2l(photo[q + 1]), s2l(photo[q + 2])], pl = (pc[0] + pc[1] + pc[2]) / 3;
+          const cl = (c[0] + c[1] + c[2]) / 3;
+          c = c.map((v0, t) => Math.max(0.004, v0 + (pc[t] - pl) * 0.35 + (pl - cl) * 0.08));   // local hue (autumn larches...)
+        }
+        out.kinds[kind].push(x, y - 0.4, z, r, h, w, hash2(i, j, 61) * 6.283, slot, Math.min(255, c[0] * 2.2 * 255), Math.min(255, c[1] * 2.2 * 255), Math.min(255, c[2] * 2.2 * 255));
+        out.n++;
+      }
+    }
+    if (++rows % 24 === 0) yield;
+  }
+}
+function swapIn(out) {
+  for (let k = 0; k < 2; k++) {
+    const { geo } = kinds[k], A = out.kinds[k], n = A.length / 11;
+    const P = geo.attributes.iPos, D = geo.attributes.iData, C = geo.attributes.iCol;
+    for (let i = 0; i < n; i++) {
+      const o = 11 * i;
+      P.array[4 * i] = A[o]; P.array[4 * i + 1] = A[o + 1]; P.array[4 * i + 2] = A[o + 2]; P.array[4 * i + 3] = A[o + 3];
+      D.array[4 * i] = A[o + 4]; D.array[4 * i + 1] = A[o + 5]; D.array[4 * i + 2] = A[o + 6]; D.array[4 * i + 3] = A[o + 7];
+      C.array[3 * i] = A[o + 8]; C.array[3 * i + 1] = A[o + 9]; C.array[3 * i + 2] = A[o + 10];
+    }
+    for (const a of [P, D, C]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+    geo.instanceCount = n;
+  }
+  ctx.trees = { count: out.n, conifers: out.kinds[0].length / 11, broadleaf: out.kinds[1].length / 11 };
+}
+function startJob() {
+  const c = ctx.camera.position;
+  center = { x: c.x, z: c.z, y: c.y };
+  const out = { n: 0, kinds: [[], []] };
+  job = { it: generate(c.x, c.z, c.y, out), out };
+}
+
+// ---------------------------------------------------------------- init / update
+export async function init() {
+  world = ctx.world;
+  const F = window.FOREST; if (!F) return;
+  const bin = atob(F.data); FM = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) FM[i] = bin.charCodeAt(i);
+  FW = F.w; FH = F.h; PX = world.WM / FW; PZ = world.DM / FH;
+  TH = makeTerrainFn();
+  try {   // low-res copy of the photo for local tree tints
+    const img = ctx.orthoImg;
+    if (img?.width && typeof document !== 'undefined') {
+      photoW = 1024; photoH = Math.round(1024 * img.height / img.width);
+      const c = document.createElement('canvas'); c.width = photoW; c.height = photoH;
+      const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, photoW, photoH);
+      photo = g.getImageData(0, 0, photoW, photoH).data;
+    }
+  } catch (e) { photo = null; }
+  const mat = makeMaterial();
+  for (const geo of [coniferGeo(), broadleafGeo()]) {
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = true;
+    ctx.scene.add(mesh); kinds.push({ mesh, geo });
+  }
+  startJob();   // streamed by update() in ~3 ms slices
+}
+
+export function update(dt) {
+  if (!kinds.length) return;
+  const cam = ctx.camera.position, q = quality();
+  const on = q.on;
+  if (on !== enabled) { enabled = on; for (const k of kinds) k.mesh.visible = on; if (on) startJob(); }
+  if (!on) return;
+  U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0;
+  U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
+  U.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
+  if (ctx.buildings !== seenB && ctx.buildings?.topAt) { seenB = ctx.buildings; startJob(); }   // re-place once building footprints are known
+  if (job) {
+    const t0 = performance.now();
+    const budget = (ctx.quality?.level || 'high') === 'high' ? 3 : 1.5;
+    while (performance.now() - t0 < budget) { if (job.it.next().done) { swapIn(job.out); job = null; if (!logged) { logged = true; console.log(`trees: ${ctx.trees.count} instances (${ctx.trees.conifers} conifers)`); } break; } }
+  } else if (!center || Math.hypot(cam.x - center.x, cam.z - center.z) > REFRESH || Math.abs(cam.y - center.y) > REFRESH) startJob();
+}

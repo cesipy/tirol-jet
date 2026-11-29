@@ -1,0 +1,88 @@
+# Tirol Jet – TODO
+# Pick items by ID (e.g. "do J1, M3"). Effort: S ≤1h · M ≈ half day · L ≈ 1–2 days · XL bigger.
+# "needs:" = prerequisite (done automatically when you approve the item).
+
+## 🔄 In progress (agents running)
+- [ ] P9  Live photo streaming: sharp basemap.at tiles (z17 ≈ 0.8 m/px near the jet, z15 ring around it) streamed around the camera into the terrain shader (photostream.js)
+- [ ] P7  Critic/QA: automated tests + CRITIQUE.md, re-tests while agents work (tests/)
+- [ ] P8  Brainstorm → IDEAS.md (items get merged into this list)
+
+## ✅ Done
+- [x] 49,577 3D buildings: laser heights, real roof shapes (gabled/hipped/…), roof colours from photos, Tyrolean facades, church towers, night windows, distance LOD; 3D forests with improved forest mask; non-blocking build (buildings.js, trees.js, encode_*.py)
+- [x] F8 Missile target list, MSL line, wind dial restyled to amber; missile glows HDR; particle draw range (missiles.js, environment.js)
+- [x] Performance: quality Niedrig/Mittel/Hoch (menu + P/F3), auto-detect, dynamic resolution, 60 fps cap (120 Hz screen), terrain LOD (−63% tris), deferred buildings/trees, menu in ~2 s, profiler F2 (perf.js, world.js, main.js)
+- [x] Graphics: dusk default + Blue hour/Midday/Golden hour on T, atmospheric sky, artefact-free cloud layer, haze on all materials, terrain sun-shadows, river glint, hi-res photos, bloom/flare/ACES/FXAA, env-map reflections (sky.js, graphics.js)
+- [x] Bombs (V, 6 on board): CCIP pipper, 10 enemy target sites away from towns, explosions, burning wreckage, smoke columns, craters on terrain + minimap (bombs.js)
+- [x] UI redesign "evening sortie briefing": poster menu with boarding-pass mission tickets, kneeboard controls, emblem, loading screen, amber HUD with speed/alt/heading tapes, instrument cluster, round moving map (index.html, hud.js)
+- [x] Realistic flight model (lift/drag/AoA, fly-by-wire, 9 G, α 24°), runway take-off/landing at Innsbruck, gear (G), Eurofighter-style jet with Austrian roundels, vapor trails + vapor cone, camera shake (flight.js, jet.js, effects.js)
+- [x] Real terrain (AWS elevation), aerial photos (basemap.at), hi-res photo tiles over the core valley
+- [x] 49,864 OSM buildings + Land Tirol laser heights (DOM–DGM) for every building
+- [x] Modular code (ctx + hooks), play.command launcher, ARCHITECTURE.md
+- [x] Homing missiles with lock-on, enemy drones with believable flare timing (missiles.js)
+- [x] Target selection: Tab / Shift+Tab / Y, HUD target list (missiles.js)
+- [x] Wind, Föhn, thermals, turbulence; building collisions; physics bench (environment.js, tools/physics)
+
+## 🐞 Fixes / polish
+- [ ] F1  Shift+Tab also nudges throttle (Shift = throttle key) — S
+- [x] F2  Physics-bench tuning applied (drift 1.3°/10 s, roll 250°/s, lift-off ~298 km/h)
+- [x] F6  False 'Hit a building!' at rotation fixed (collision points below ground skipped)
+- [ ] F3  Merge all CRITIQUE.md P0/P1 items after agents finish — M
+- [ ] F4  Vendor three.js locally → game runs fully offline — S
+- [ ] F7  Vapor ribbons visible in cockpit view; AB take-off roll a bit short (267 m vs 300–700) — S
+- [ ] F9  (running, Sonnet) 3D place labels overlap the HUD speed/altitude tapes (e.g. INNSBRUCK over the ALT tape) — hide or fade labels inside the tape zones (hud.js) — S
+- [ ] F10 Cleaner home screen/menu: it's cluttered — fewer elements, clear hierarchy (title → 2 mission choices → Start), controls kneeboard + quality behind a "Steuerung / Einstellungen" toggle, less decorative text on the edges — M (index.html)
+- [ ] F11 Glows HDR for bloom (afterburner, explosions, missiles) — S (running, Sonnet)
+- [ ] F13 Graphics limits: flat cloud sheet (no volume), no cloud shadows, Inn water mask misses a stretch east of Innsbruck, lens flare not hidden by the jet — M
+- [ ] F14 Graphics perf pass (after P9): sky drawn after opaque geometry, shadow recompute only at end of time-of-day blend, bloom follows quality, water mask in idle time, cloud white-out at ~2300 m (sky.js, graphics.js) — M
+- [ ] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
+- [ ] F16 Reverse depth buffer instead of log depth (better GPU early-Z) — L
+- [ ] F17 Buildings/trees use exact terrain height — check they don't float/sink on coarse terrain LOD far away; L-shaped roofs, greyish roofs (~15%), forest mask still marks some dark fields — M
+- [ ] F5  Remove debug pages/flags before sharing (_uitest.html, ?msltest, ?autobomb) — S
+
+## ✈️ Jet, skins & hangar
+- [ ] J1  Jet skins: Austrian Air Force grey, red-white-red Tyrol, night camo, alpine snow camo, retro 60s, custom colour picker; saved in localStorage — M (needs: P1 jet model)
+- [ ] J2  Hangar screen: rotating jet on a turntable at the airport at dusk, choose skin + loadout — M (needs: J1)
+- [ ] J3  Loadout: missiles vs. bombs vs. drop tank, pylons visible on the model — M (needs: J2, P6)
+- [ ] J4  Skin unlocks via medals (e.g. gold in the ring race unlocks "Goldenes Dachl" gold skin) — S (needs: J1, G1)
+- [ ] J5  Cockpit interior: instrument panel, MFD with moving map, canopy frame, HUD glass — L
+
+## 💥 Weapons & combat
+- [ ] W1  Bomb types: guided bomb (lock a ground site), cluster, practice bombs with score rings — M (needs: P6)
+- [ ] W2  Enemy defences at target sites: flak bursts / SAM warnings, player countermeasures (flares on key, RWR warning tone) — L
+- [ ] W3  Damage model for the player jet: hits, smoke trail, engine fire, eject + parachute — L
+- [ ] W4  Ammo/fuel limits; land at Innsbruck Airport to rearm/refuel — M (needs: P1)
+- [ ] W5  Wingman AI drone that follows you and engages targets you designate — L
+
+## 🎯 Game modes & progression
+- [ ] G1  Missions: briefing card → targets in order → debrief with medals (bronze/silver/gold) — L
+- [ ] G2  Low-level challenge: fly the Inn valley under 150 m AGL from Telfs side to Hall, checkpoints — M
+- [ ] G3  Bridge challenge: fly under real Inn bridges (OSM bridges) — M
+- [ ] G4  Ski-jump fly-through: thread the Bergisel jump tower gap — S (needs: landmark L1)
+- [ ] G5  Landing challenge: score touchdown rate, centreline, distance — S (needs: P1)
+- [ ] G6  Time-trial leaderboard (local), ghost replay of your best run — M
+- [ ] G7  Free-flight photo mode: free camera, depth of field, hide HUD, save PNG — M
+
+## 🏔️ Local Tyrol flavour
+- [ ] L1  Landmarks as proper 3D models: Bergisel ski jump, Goldenes Dachl, Hall Münzerturm, Absam basilica, airport tower, Patscherkofel transmitter, Hafelekar station — L
+- [ ] L2  Nordkettenbahn cable car (Hungerburg → Seegrube → Hafelekar) with moving cabins on real cables — M
+- [ ] L3  Airliner traffic: A320s flying the famous valley approach into Innsbruck (RWY 26 from the east), avoid them — M
+- [ ] L4  Real weather presets: Föhn storm, inversion fog in the Inn valley, snow line on the Nordkette, clear winter night — L (needs: P2)
+- [ ] L5  Seasons: winter snow cover (white above X m, snowy roofs), autumn larch colours — M (needs: P2, P3)
+- [ ] L6  Night: city lights from building data, street lights along roads (OSM), runway & approach lights — M (needs: P2, P3)
+- [ ] L7  Inn river water shader with reflections + bridges + motorway (A12/A13) traffic — L
+- [ ] L8  Radio chatter in German/English with Innsbruck Tower (take-off clearance, landing) — M
+
+## 🗺️ World
+- [ ] X1  Extend map: Karwendel (north), Zillertal entrance (east), Stubaital (south) — L (data scripts already parameterised)
+- [ ] X2  Higher-res terrain near the valley (Tirol DGM 5 m / 50 cm via WCS) — M
+- [ ] X3  Roads and railways from OSM drawn onto the photo layer (sharper at low altitude) — M
+
+## 🔧 Tech & quality
+- [ ] T1  Gamepad / HOTAS support (Xbox/PS controller, throttle axis) — M
+- [ ] T2  Mouse flight (point to steer) as an alternative control scheme — M
+- [ ] T3  Settings menu: controls remap, invert, FOV, sound volume, quality — M (needs: P4)
+- [ ] T4  Save system (unlocks, best times, settings) — S
+- [ ] T5  Install as Mac app / PWA (offline, own window) — S (needs: F4)
+- [ ] T6  Visual regression tests (screenshot diffs) in tests/ — M (needs: P7)
+- [ ] T7  (running) Better audio: layered engine, afterburner rumble, sonic boom at Mach 1, Doppler for drones — M
+- [ ] T8  WebGPU renderer path for much higher detail later — XL

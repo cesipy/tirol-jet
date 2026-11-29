@@ -8,7 +8,9 @@ const C_TOP = new THREE.Color(0x6f7880), C_BOT = new THREE.Color(0xaab2b9);   //
 // Afterburner glows are HDR (linear, before tone mapping): the bloom pass (graphics.js) only picks up luminance above ~1.4, so
 // animateJet scales these colours with the afterburner level - x1 at dry thrust (unchanged look, no bloom) up to K_* at full afterburner.
 const C_FLAME = new THREE.Color(0xff8a30), C_CORE = new THREE.Color(0xbfe0ff), C_DIA = new THREE.Color(0xffe0b0);   // base (x1) colours
-const K_FLAME = 3, K_CORE = 5, K_DIA = 4, K_FACE = 6;   // gain at full afterburner: flame / blue-white core / shock diamonds / turbine face
+// (the additive layers - flame cone, core, diamonds, effects.js glow sprite - already stack to luminance ~4 at the nozzle, so the gains stay small:
+// at 3-5x the plume washes out to a white blob)
+const K_FLAME = 1.5, K_CORE = 2, K_DIA = 2, K_FACE = 4.5;   // gain at full afterburner: flame / blue-white core / shock diamonds / turbine face
 
 // vertex colours by surface normal: darker grey on top, lighter underneath
 function twoTone(geo) {

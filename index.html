@@ -311,7 +311,7 @@
 <div id="msg"></div>
 <div id="warn"></div>
 <canvas id="minimap" width="432" height="432"></canvas>
-<div id="credits">Orthophoto © basemap.at (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings © OpenStreetMap contributors</div>
+<div id="credits">Orthophoto © basemap.at (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
   <div class="edge"><span>Inntal · Tirol</span><span><b>●</b> 47°17′ N &nbsp; 11°30′ E</span><span>Absam · Gnadenwald · Innsbruck</span></div>
@@ -344,7 +344,7 @@
             </svg>
             <span class="t-desc">Pop 30 balloons over Innsbruck, Hall &amp; Absam — and hunt the drones with homing missiles.</span>
           </span>
-          <span class="t-stub"><span class="no">TJ 01</span><dl><dt>Gate</dt><dd>RWY 26</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>30 Ballons</dd></dl></span>
+          <span class="t-stub"><span class="no">TJ 01</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>30 Ballons</dd></dl></span>
         </span></button>
         <button id="btnRace" class="ticket alt"><span class="t-wrap">
           <span class="t-main">
@@ -362,7 +362,25 @@
             </svg>
             <span class="t-desc">Airport → Innsbruck → Bergisel → Rum → Hall → Absam → Gnadenwald → Bettelwurf → Nordkette → Innsbruck</span>
           </span>
-          <span class="t-stub"><span class="no">TJ 02</span><dl><dt>Gate</dt><dd>RWY 26</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>Bestzeit</dd></dl></span>
+          <span class="t-stub"><span class="no">TJ 02</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>Bestzeit</dd></dl></span>
+        </span></button>
+        <button id="btnCombat" class="ticket alt"><span class="t-wrap">
+          <span class="t-main">
+            <span class="t-head"><span>Boarding Pass</span><i>Bordkarte · Luftkampf</i><span>Flight TJ 03</span></span>
+            <span class="t-body">
+              <span class="t-title">Luftkampf<em>Alarmrotte · Wellenkampf</em></span>
+              <span class="t-route"><span><small>From</small>LOWI</span><span class="arr">✈</span><span><small>Via</small>NORDKETTE</span><span class="arr">✈</span><span><small>To</small>KARWENDEL</span></span>
+            </span>
+            <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+              <path d="M0 28 L0 21 L36 22 L64 10 L82 15 L104 3 L122 12 L150 6 L182 17 L214 19 L246 9 L270 2 L296 11 L330 5 L362 15 L400 8 L400 28Z" fill="rgba(230,220,196,.08)"/>
+              <path d="M0 24 H400" stroke="rgba(201,164,92,.35)" stroke-width="1"/>
+              <path d="M8 23 C 50 22 70 6 120 6 S 190 16 230 12 S 300 2 392 5" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
+              <g stroke="#FFC86B" stroke-width="1.4" fill="none"><path d="M117 3 l6 6 M123 3 l-6 6"/><path d="M227 9 l6 6 M233 9 l-6 6"/><path d="M327 2 l6 6 M333 2 l-6 6"/></g>
+              <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="5" r="3" fill="#C8102E"/>
+            </svg>
+            <span class="t-desc">Waves of fictional enemy forces: Bandits, attack helicopters, convoys in the side valleys, a SAM site every 4th wave. 3 jets · land at LOWI to rearm.</span>
+          </span>
+          <span class="t-stub"><span class="no">TJ 03</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>Highscore</dd></dl></span>
         </span></button>
       </div>
       <div id="best"></div>
@@ -387,6 +405,8 @@
         <tr><td><kbd>B</kbd></td><td>Air brake / wheel brakes</td></tr>
         <tr><td><kbd>G</kbd></td><td>Landing gear</td></tr>
         <tr><td><kbd>Space</kbd></td><td>Cannon</td></tr>
+        <tr><td><kbd>Z</kbd></td><td>Flares (3 per salvo, 24 on board) – decoy SAM missiles; turn hard across them or hide behind terrain</td></tr>
+        <tr><td><kbd>L</kbd></td><td>Countermeasure mode MAN · SEMI · AUTO <em>(Z also drops chaff – 30 on board, beats radar SAMs; AUTO dispenses by itself + towed decoy)</em></td></tr>
         <tr><td><kbd>V</kbd></td><td>Drop bomb (6 on board) – follow the CCIP pipper onto the red target sites</td></tr>
         <tr><td><kbd>X</kbd> <span class="sep">or</span> <kbd>Enter</kbd></td><td>Missile <em>(homes when locked)</em></td></tr>
         <tr><td><kbd>Tab</kbd> <span class="sep">·</span> <kbd>⇧</kbd><kbd>Tab</kbd></td><td>Next / previous target</td></tr>
@@ -404,17 +424,18 @@
 </div>
 
 <script src="data/terrain.js"></script>
-<script src="data/ortho.js"></script>
-<!-- optional extra data (built by tools/build_extras.py); missing files are simply skipped -->
-<script src="data/hires_2176_1435.js"></script><script src="data/hires_2177_1435.js"></script>
-<script src="data/hires_2178_1435.js"></script><script src="data/hires_2179_1435.js"></script>
-<script src="data/hires_2176_1436.js"></script><script src="data/hires_2177_1436.js"></script>
-<script src="data/hires_2178_1436.js"></script><script src="data/hires_2179_1436.js"></script>
+<!-- aerial photos are plain JPEG files (fast, parallel, no base64 parsing); built by tools/build_map.py + build_extras.py -->
+<link rel="preload" href="data/img/ortho.jpg" as="image">
+<script>
+  window.ORTHO = 'data/img/ortho.jpg';
+  window.HIRES = [[0, 1, "data/img/hires_2176_1435.jpg"], [0, 2, "data/img/hires_2176_1436.jpg"], [1, 1, "data/img/hires_2177_1435.jpg"], [1, 2, "data/img/hires_2177_1436.jpg"], [2, 1, "data/img/hires_2178_1435.jpg"], [2, 2, "data/img/hires_2178_1436.jpg"], [3, 1, "data/img/hires_2179_1435.jpg"], [3, 2, "data/img/hires_2179_1436.jpg"]].map(([cx, cy, src]) => ({ cx, cy, img: src }));
+</script>
 <script src="data/buildings.js"></script>
 <script src="data/forest.js"></script>
+<script src="data/water.js"></script>
 <script type="importmap">{ "imports": {
-  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
-  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+  "three": "./vendor/three/build/three.module.js",
+  "three/addons/": "./vendor/three/examples/jsm/"
 } }</script>
 <script type="module" src="src/main.js"></script>
 </body>

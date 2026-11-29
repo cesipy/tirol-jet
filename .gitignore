@@ -1,3 +1,4 @@
 tools/.cache/
 *.DS_Store
 tools/physics/node_modules/
+tests/node_modules/

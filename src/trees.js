@@ -4,6 +4,10 @@
 // every frame with the live camera position and shrinks trees smoothly as they leave -> no popping, no hard ring.
 // The CPU set (a superset, keep(d - margin)) is regenerated incrementally (a few rows per frame) after the camera
 // moved > REFRESH metres, then swapped in.  Quality: ctx.quality ('low'|'medium'|'high' or {trees, treeRadius, level}).
+// Blast damage: ctx.damage.areas (damage.js, circles {x,z,r,id}) is applied whenever instances are (re)built, and new
+// circles are patched into the live instances at once (iDmg attribute: level, fall direction; colour in iCol).
+// Level by u = distance / r: < ~0.3 knocked down (lying radially away from the impact, crown stripped), < ~0.6 burnt
+// black snag without foliage, up to the burn edge scorched brown crowns (fading out). Reset (epoch) restores the originals.
 import { ctx, THREE } from './ctx.js';
 import * as SKY from './sky.js';
 
@@ -79,7 +83,8 @@ function mkGeo(pos, nor, col, idx) {
   const a = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4), b = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4);
   const c = new THREE.InstancedBufferAttribute(new Uint8Array(MAXN * 3), 3, true);
   a.setUsage(THREE.DynamicDrawUsage); b.setUsage(THREE.DynamicDrawUsage); c.setUsage(THREE.DynamicDrawUsage);
-  g.setAttribute('iPos', a); g.setAttribute('iData', b); g.setAttribute('iCol', c);
+  const dm = new THREE.InstancedBufferAttribute(new Uint8Array(MAXN * 2), 2, true); dm.setUsage(THREE.DynamicDrawUsage);
+  g.setAttribute('iPos', a); g.setAttribute('iData', b); g.setAttribute('iCol', c); g.setAttribute('iDmg', dm);
   g.instanceCount = 0;
   return g;
 }
@@ -89,7 +94,25 @@ const VERT_PARS = /* glsl */`
 attribute vec4 iPos;   // x y z, hash
 attribute vec4 iData;  // height, crown width, rotation, slot (0 = base grid, 1 = near-only extra)
 attribute vec3 iCol;
+attribute vec2 iDmg;   // blast damage: level/255 (1 scorched, 2 burnt snag, 3 knocked down), fall direction/(2 pi)
 uniform vec3 uCam; uniform float uR, uD0;
+// damaged tree shape (object space, already scaled): crowns collapse onto the stem; knocked trees tilt along the fall direction
+vec3 treeDmg(vec3 p, float lv, bool isNormal) {
+  float trunk = step(0.08, color.r - color.b);
+  if (!isNormal) {
+    p.xz *= mix(lv > 2.5 ? 0.45 : 0.1, 1.0, trunk);
+    if (lv < 2.5) p.y *= mix(0.85, 2.6, trunk);
+  }
+  if (lv > 2.5) {
+    float fa = iDmg.y * 6.2832, th = 1.36 + 0.18 * fract(iPos.w * 7.31);
+    vec2 fd = vec2(cos(fa), sin(fa));
+    float al = dot(p.xz, fd), sd = -p.x * fd.y + p.z * fd.x, ct = cos(th), st = sin(th);
+    float na = al * ct + p.y * st, ny = -al * st + p.y * ct;
+    p = vec3(na * fd.x - sd * fd.y, ny, na * fd.y + sd * fd.x);
+    if (!isNormal) p.y += iData.y * 0.16;
+  }
+  return p;
+}
 varying vec3 vTreeCol; varying float vTreeH;
 float treeScale() {
   float d = distance(iPos.xyz, uCam);
@@ -103,12 +126,15 @@ const VERT_BEGIN = /* glsl */`
   float cr = cos(iData.z), sr = sin(iData.z);
   vec3 transformed = vec3(cr * position.x - sr * position.z, position.y, sr * position.x + cr * position.z);
   transformed *= vec3(iData.y, iData.x, iData.y) * tS;
+  float dLv = floor(iDmg.x * 255.0 + 0.5);
+  if (dLv > 1.5) transformed = treeDmg(transformed, dLv, false);
   transformed += iPos.xyz;
   vTreeCol = iCol * color * (1.0 / 2.2); vTreeH = position.y;
 `;
 const VERT_NORMAL = /* glsl */`
   float cn = cos(iData.z), sn = sin(iData.z);
   vec3 objectNormal = normalize(vec3(cn * normal.x - sn * normal.z, normal.y, sn * normal.x + cn * normal.z));
+  if (iDmg.x * 255.0 > 2.5) objectNormal = treeDmg(objectNormal, 3.0, true);
 `;
 const FRAG_PARS = /* glsl */`
 uniform vec3 uSun; uniform float uNight;
@@ -136,7 +162,7 @@ function makeMaterial() {
           totalEmissiveRadiance += vTreeCol * back * 0.6 * (0.4 + vTreeH);
         }`);
   };
-  m.customProgramCacheKey = () => 'tirol-trees-v1';
+  m.customProgramCacheKey = () => 'tirol-trees-v2';
   m.userData.atmWrapped = true;
   return m;
 }
@@ -226,10 +252,73 @@ function swapIn(out) {
       D.array[4 * i] = A[o + 4]; D.array[4 * i + 1] = A[o + 5]; D.array[4 * i + 2] = A[o + 6]; D.array[4 * i + 3] = A[o + 7];
       C.array[3 * i] = A[o + 8]; C.array[3 * i + 1] = A[o + 9]; C.array[3 * i + 2] = A[o + 10];
     }
-    for (const a of [P, D, C]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+    geo.attributes.iDmg.array.fill(0, 0, 2 * n);
+    for (const a of [P, D, C, geo.attributes.iDmg]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
     geo.instanceCount = n;
   }
   ctx.trees = { count: out.n, conifers: out.kinds[0].length / 11, broadleaf: out.kinds[1].length / 11 };
+  lastOut = out;   // pristine copy (restored on a damage reset)
+  const Dm = ctx.damage;
+  if (Dm?.areas) {
+    const c = center || ctx.camera.position, R = quality().R + MARGIN;
+    applyDamage(Dm.areas.filter(a => Math.hypot(a.x - c.x, a.z - c.z) < R + a.r));
+    seenDmgId = Dm.lastId; seenDmgV = Dm.version; seenDmgE = Dm.epoch;
+  }
+}
+
+// ---------------------------------------------------------------- blast damage (ctx.damage.areas from damage.js)
+let lastOut = null, seenDmgV = -1, seenDmgE = -1, seenDmgId = 0;
+const thash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return s - Math.floor(s); };
+const DMG = { lv: 0, b: 0, ang: 0 };
+function treeDamage(x, z, list) {
+  const o = DMG; o.lv = 0; o.b = 0; o.ang = 0;
+  let hs = -1, bestU = 9;
+  for (const a of list) {
+    const dx = x - a.x, dz = z - a.z;
+    if (dx > a.r || dx < -a.r || dz > a.r || dz < -a.r) continue;
+    const u = Math.sqrt(dx * dx + dz * dz) / a.r; if (u >= 1) continue;
+    if (hs < 0) hs = thash(x, z);
+    let lv = 0, b = 0;
+    if (u < 0.27 + 0.08 * hs || (u < 0.4 && hs < 0.45)) lv = 3;
+    else if (u < 0.55 + 0.1 * hs) lv = 2;
+    else if (u < 0.78 + 0.22 * hs) { lv = 1; b = Math.min(1, Math.max(0.3, (1 - u) / 0.35)); }
+    if (lv > o.lv || (lv === o.lv && b > o.b)) { o.lv = lv; o.b = b; }
+    if (lv === 3 && u < bestU) { bestU = u; o.ang = Math.atan2(dz, dx); }
+  }
+  return o;
+}
+function applyDamage(list) {
+  if (!list.length) return;
+  for (const { geo } of kinds) {
+    const n = geo.instanceCount, P = geo.attributes.iPos.array, C = geo.attributes.iCol.array, M = geo.attributes.iDmg.array;
+    let any = false;
+    for (let i = 0; i < n; i++) {
+      const o = treeDamage(P[4 * i], P[4 * i + 2], list);
+      if (!o.lv || o.lv < M[2 * i]) continue;
+      any = true;
+      const v = thash(P[4 * i + 2], P[4 * i]);
+      M[2 * i] = o.lv; M[2 * i + 1] = Math.round(((o.ang / 6.2832) + 1) % 1 * 255);
+      let c;
+      if (o.lv === 3) c = [0.022 + 0.012 * v, 0.014 + 0.006 * v, 0.009];          // stripped, scorched
+      else if (o.lv === 2) c = [0.009 + 0.005 * v, 0.008 + 0.004 * v, 0.007];     // charred snag
+      else c = [0.045 + 0.03 * v, 0.024 + 0.014 * v, 0.009];                     // scorched brown crown
+      for (let t = 0; t < 3; t++) {
+        const cur = C[3 * i + t], tgt = Math.min(255, c[t] * 2.2 * 255);
+        C[3 * i + t] = o.lv === 1 ? cur + (tgt - cur) * o.b : tgt;
+      }
+    }
+    if (!any) continue;
+    for (const a of [geo.attributes.iCol, geo.attributes.iDmg]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+  }
+}
+function syncDamage() {
+  const Dm = ctx.damage;
+  if (!Dm || Dm.version === seenDmgV || !kinds.length) return;
+  seenDmgV = Dm.version;
+  if (Dm.epoch !== seenDmgE) { seenDmgE = Dm.epoch; if (lastOut) swapIn(lastOut); return; }   // reset: restore + re-apply
+  const fresh = Dm.areas.filter(a => a.id > seenDmgId);
+  seenDmgId = Dm.lastId;
+  applyDamage(fresh);
 }
 function startJob() {
   const c = ctx.camera.position;
@@ -273,6 +362,7 @@ export function update(dt) {
   U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
   U.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
   if (ctx.buildings !== seenB && ctx.buildings?.topAt) { seenB = ctx.buildings; startJob(); }   // re-place once building footprints are known
+  syncDamage();   // new blast circles -> patch the live instances
   if (job) {
     const t0 = performance.now();
     const budget = (ctx.quality?.level || 'high') === 'high' ? 3 : 1.5;

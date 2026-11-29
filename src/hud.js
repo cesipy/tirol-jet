@@ -7,6 +7,7 @@ const $ = id => document.getElementById(id);
 const hud = $('hud'), hx = hud.getContext('2d');
 const mini = $('minimap'), mx = mini.getContext('2d'), miniBase = document.createElement('canvas');
 const statsEl = $('stats'), missionEl = $('mission'), labelsEl = $('labels'), menuEl = $('menu');
+const domZoneEls = [statsEl, missionEl, $('msg'), $('warn')];   // cluster, mission banner, start text, master caution
 const MSZ = mini.width / 2;                       // CSS size of the round moving map (canvas is 2x for sharpness)
 mini.style.width = mini.style.height = MSZ + 'px';
 miniBase.width = mini.width; miniBase.height = mini.height;
@@ -85,41 +86,89 @@ const tapeHalfH = h => Math.min(140, h * 0.14);                           // ...
 const RD_W = 62, RD_TIP = 9;                                              // speed / altitude readout box: width, pointer length
 
 // ---- keep-out zones for the 3D place labels: a label whose screen box touches an instrument fades out. The tapes come from
-// the layout above (+ room for their captions); the cluster, mission banner and moving map are DOM elements and are measured.
+// the layout above (+ room for their captions); the cluster, banners and moving map are DOM elements and are measured; the missile
+// HUD (ctx.missiles, missiles.js) adds its target list, status line and a box around every target. Labels also fade near the gun
+// cross / flight-path marker and (most of them) while a missile lock is in progress. All of it runs at the label rate.
 const zTape = new Float64Array(12);   // 3 rects (heading, speed, altitude): x0 y0 x1 y1
-const zDom = new Float64Array(8);     // measured rects (instrument cluster, mission banner)
+const zMsl = new Float64Array(8);     // 2 rects drawn by missiles.js: target list (left edge), weapon status line (bottom centre)
+const zDom = new Float64Array(16);    // measured rects (instrument cluster, mission banner, start text, master caution)
+const zTgt = new Float64Array(4 * 40);   // target boxes + their captions on screen (rebuilt with every label update)
 const zMap = new Float64Array(3);     // round moving map: centre x, y, radius
-let nDom = 0, mapOn = false, zDirty = true, zW = 0, zH = 0, domT = -1e9, menuWas = false;
+const zBox = new Float64Array(4);     // the screen box being tested (x0 y0 x1 y1); typed array: no numbers get boxed per call
+const sight = { g: false, gx: 0, gy: 0, f: false, fx: 0, fy: 0 };   // gun cross + flight-path marker as last drawn by drawHUD
+const scrT = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };   // scratch for the target boxes
+let nDom = 0, nTgt = 0, mapOn = false, zDirty = true, zW = 0, zH = 0, domT = -1e9, menuWas = false;
+const TGT_RANGE2 = 10000 * 10000;     // missiles.js LIST_RANGE: targets inside it carry a box
+const SIGHT_R0 = 50, SIGHT_R1 = 120, SIGHT_MIN = 0.12;   // labels fade between 120 px and 50 px from the gun cross / flight-path marker
+const LOCK_FADE = 0.15, LOCK_FADE_BIG = 0.32;           // opacity left while a lock is in progress (towns keep a little more)
 function layoutTapeZones(w, h) {
   const cx = w / 2, cy = h / 2, hw = hdgHalfW(w), off = tapeOffset(w), H = tapeHalfH(h), xs = cx - off, xa = cx + off, z = zTape;
   // heading tape: ticks, numerals, beacon codes, the readout box above
-  z[0] = cx - hw - 12; z[1] = HDG_Y - 36; z[2] = cx + hw + 12; z[3] = HDG_Y + 34;
+  z[0] = cx - hw - 6; z[1] = HDG_Y - 36; z[2] = cx + hw + 6; z[3] = HDG_Y + 34;
   // speed tape: numerals + KM/H, Mach, g captions to the left (A/B caption below), readout box to the right
-  z[4] = xs - 84; z[5] = cy - H - 62; z[6] = xs + RD_TIP + RD_W + 6; z[7] = cy + H + 28;
+  z[4] = xs - 92; z[5] = cy - H - 62; z[6] = xs + RD_TIP + RD_W + 6; z[7] = cy + H + 28;
   // altitude tape: readout box to the left, numerals + ALT, R, VS captions to the right
-  z[8] = xa - RD_TIP - RD_W - 6; z[9] = cy - H - 62; z[10] = xa + 66; z[11] = cy + H + 8;
+  z[8] = xa - RD_TIP - RD_W - 6; z[9] = cy - H - 62; z[10] = xa + 74; z[11] = cy + H + 8;
+  // missiles.js: target list panel (x 8..166, y 0.42h - 16, up to 6 rows) and the "MSL n/n STATUS" line + reload bar above the cluster
+  const y0 = Math.round(h * 0.42), m = zMsl;
+  m[0] = 6; m[1] = y0 - 18; m[2] = 170; m[3] = y0 + 106;
+  m[4] = cx - 86; m[5] = h - 90; m[6] = cx + 86; m[7] = h - 52;
 }
 function readDomZones() {   // layout reads: only a few times per second (and on resize / menu / font changes)
   nDom = 0;
-  for (let i = 0; i < 2; i++) {
-    const r = (i ? missionEl : statsEl).getBoundingClientRect();
+  for (let i = 0; i < domZoneEls.length; i++) {
+    const r = domZoneEls[i]?.getBoundingClientRect(); if (!r) continue;
     if (r.width > 0 && r.height > 0) { zDom[nDom++] = r.left - 6; zDom[nDom++] = r.top - 6; zDom[nDom++] = r.right + 6; zDom[nDom++] = r.bottom + 6; }
   }
   const m = mini.getBoundingClientRect();
   mapOn = m.width > 0 && m.height > 0;
   if (mapOn) { zMap[0] = m.left + m.width / 2; zMap[1] = m.top + m.height / 2; zMap[2] = Math.max(m.width, m.height) / 2 + 8; }
 }
-function rectsHit(z, n, x0, y0, x1, y1) {
+// the boxes missiles.js draws around targets (+ the numbers / ranges / lock text next to them; bombs.js ground sites carry a marker
+// above the target), from the same formulas; the selected target gets the larger lock reticle. Returns nothing: fills zTgt / nTgt.
+function buildTargetZones(w, h, lk) {
+  nTgt = 0;
+  const plane = ctx.plane, T = ctx.targets, sel = lk ? lk.tgt : null, focal = (h / 2) / Math.tan(ctx.camera.fov * DEG / 2);
+  if (!T) return;
+  for (let i = 0; i < T.length && nTgt + 4 <= zTgt.length; i++) {
+    const t = T[i];
+    if (!t.alive || !t.pos || t.pos.distanceToSquared(plane.pos) > TGT_RANGE2) continue;
+    const s = project(t.pos, scrT), k = nTgt, onScr = !s.behind && s.x > 0 && s.x < w && s.y > 0 && s.y < h;
+    if (t === sel) {
+      if (onScr) {   // brackets / lock box, "DRONE 15.5 KM" / "LOCK 15.50 KM" above, status below, the locking diamond (up to 70 px)
+        const r = Math.max(10, t.radius * focal / s.dist * 1.3) + 5, R = Math.max(r + 9, lk.vis && !lk.locked ? 70 : 0), hw = Math.max(R, 56);
+        zTgt[k] = s.x - hw; zTgt[k + 1] = s.y - R - 32; zTgt[k + 2] = s.x + hw; zTgt[k + 3] = s.y + R + 22; nTgt += 4;
+      } else {       // off-screen: arrow on the screen edge + distance next to it
+        let dx = s.cx, dy = s.cy; const L = Math.hypot(dx, dy);
+        if (L < 1e-3) { dx = 0; dy = 1; } else { dx /= L; dy /= L; }
+        const m = Math.min((w / 2 - 50) / Math.max(Math.abs(dx), 1e-6), (h / 2 - 50) / Math.max(Math.abs(dy), 1e-6)), ax = w / 2 + dx * m, ay = h / 2 + dy * m;
+        zTgt[k] = ax - 58; zTgt[k + 1] = ay - 32; zTgt[k + 2] = ax + 58; zTgt[k + 3] = ay + 32; nTgt += 4;
+      }
+    } else if (onScr) {
+      const r = Math.max(6, t.radius * focal / s.dist * 1.2), ground = t.kind === 'ground';
+      zTgt[k] = s.x - Math.max(r + 4, ground ? 32 : 16); zTgt[k + 1] = s.y - (ground ? Math.max(r + 8, 44) : r + 8);
+      zTgt[k + 2] = s.x + Math.max(r + 26, ground ? 32 : 0); zTgt[k + 3] = s.y + r + 18; nTgt += 4;
+    }
+  }
+}
+function rectsHit(z, n) {
+  const x0 = zBox[0], y0 = zBox[1], x1 = zBox[2], y1 = zBox[3];
   for (let i = 0; i < n; i += 4) if (x0 < z[i + 2] && x1 > z[i] && y0 < z[i + 3] && y1 > z[i + 1]) return true;
   return false;
 }
-function inZone(x0, y0, x1, y1, tapes, dom) {   // does the box touch any active zone?
-  if (tapes && rectsHit(zTape, 12, x0, y0, x1, y1)) return true;
-  if (!dom) return false;
-  if (rectsHit(zDom, nDom, x0, y0, x1, y1)) return true;
+function inZone(tapes, msl) {   // does zBox touch any active zone? (only asked while the menu is closed)
+  if (tapes && rectsHit(zTape, 12)) return true;
+  if (msl && (rectsHit(zMsl, 8) || rectsHit(zTgt, nTgt))) return true;
+  if (rectsHit(zDom, nDom)) return true;
   if (!mapOn) return false;
-  const dx = Math.min(Math.max(zMap[0], x0), x1) - zMap[0], dy = Math.min(Math.max(zMap[1], y0), y1) - zMap[1];   // nearest point of the box
+  const dx = Math.min(Math.max(zMap[0], zBox[0]), zBox[2]) - zMap[0], dy = Math.min(Math.max(zMap[1], zBox[1]), zBox[3]) - zMap[1];   // nearest point of the box
   return dx * dx + dy * dy < zMap[2] * zMap[2];
+}
+function sightDist() {   // distance (px) from the gun cross / flight-path marker to zBox
+  let d2 = 1e18;
+  if (sight.g) { const dx = Math.max(zBox[0] - sight.gx, 0, sight.gx - zBox[2]), dy = Math.max(zBox[1] - sight.gy, 0, sight.gy - zBox[3]); d2 = dx * dx + dy * dy; }
+  if (sight.f) { const dx = Math.max(zBox[0] - sight.fx, 0, sight.fx - zBox[2]), dy = Math.max(zBox[1] - sight.fy, 0, sight.fy - zBox[3]); d2 = Math.min(d2, dx * dx + dy * dy); }
+  return Math.sqrt(d2);
 }
 
 // ---- place labels (DOM). Moved with transform only; styles are written when the value changed. Labels are decluttered:
@@ -163,6 +212,10 @@ export function updateLabels() {
   if (menuOpen !== menuWas) { menuWas = menuOpen; zDirty = true; }
   if (w !== zW || h !== zH) { zW = w; zH = h; layoutTapeZones(w, h); zDirty = true; }
   if (domUp && (zDirty || now - domT > 250)) { readDomZones(); domT = now; zDirty = false; }
+  // missile HUD (ctx.missiles): its target boxes, list and status line are keep-out zones, and a lock in progress / held fades the labels
+  const lk = ctx.missiles?.lock, msl = tapesUp && !!lk && !game.paused, engaged = msl && !!lk.tgt && !!(lk.vis || lk.locked);
+  if (msl) buildTargetZones(w, h, lk); else nTgt = 0;
+  const sights = tapesUp && (sight.g || sight.f);   // gun cross / flight-path marker on screen
   const kOut = 1 - Math.exp(-dt / 0.05), kIn = 1 - Math.exp(-dt / 0.12);   // quick fade out of the instruments, gentler fade back in
   // project + cull, then sort by priority (insertion sort: the order barely changes from one update to the next)
   let nv = 0;
@@ -177,16 +230,27 @@ export function updateLabels() {
   for (let i = 0; i < nv; i++) {
     const L = vis[i], s = L.s, sx = s.x, sy = s.y;
     const x0 = sx - L.lw / 2 - 3, x1 = sx + L.lw / 2 + 3, y0 = sy - L.lh, y1 = sy - 14;
-    // clear of the instruments? (text box, and the leader line down to the anchor). Such a label claims no declutter space.
-    const hit = (tapesUp || domUp) && (inZone(x0, y0, x1, y1, tapesUp, domUp) || inZone(sx - 4, y1, sx + 4, sy, tapesUp, domUp));
-    if (!hit) {
+    // clear of the instruments, target boxes and the sight? Tested for the text box and for the leader line down to the anchor.
+    // hit = touches an instrument / target box (fades out completely); sd = distance to the gun cross / flight-path marker.
+    let hit = false, sd = 1e9;
+    if (domUp) {
+      for (let part = 0; part < 2; part++) {
+        if (part === 0) { zBox[0] = x0; zBox[1] = y0; zBox[2] = x1; zBox[3] = y1; } else { zBox[0] = sx - 4; zBox[1] = y1; zBox[2] = sx + 4; zBox[3] = sy; }
+        if (!hit && inZone(tapesUp, msl)) hit = true;
+        if (sights) { const d = sightDist(); if (d < sd) sd = d; }
+      }
+    }
+    let f = 1;   // how much of the label may stay visible
+    if (!hit && sights) f = SIGHT_MIN + (1 - SIGHT_MIN) * Math.min(1, Math.max(0, (sd - SIGHT_R0) / (SIGHT_R1 - SIGHT_R0)));
+    if (!hit && f > 0.5) {   // labels faded out by the zones / the sight claim no declutter space
       let clash = false;
       for (let j = 0; j < np; j += 4) if (x0 < pbox[j + 2] && x1 > pbox[j] && y0 < pbox[j + 3] && y1 > pbox[j + 1]) { clash = true; break; }
       if (clash) { hideLabel(L); continue; }
       pbox[np] = x0; pbox[np + 1] = y0; pbox[np + 2] = x1; pbox[np + 3] = y1; np += 4;
     }
     L.on = true;
-    const tgt = hit ? 0 : 1;
+    if (engaged && !hit) f = Math.min(f, L.prio === 0 ? LOCK_FADE_BIG : LOCK_FADE);
+    const tgt = hit ? 0 : f;
     L.hv = L.was ? L.hv + (tgt - L.hv) * (tgt < L.hv ? kOut : kIn) : tgt;   // a label that just came into play starts at its target
     const op = (s.dist > 16000 ? (24000 - s.dist) / 8000 : 1) * L.hv;
     if (op < 0.02) { hideLabel(L); continue; }
@@ -276,11 +340,13 @@ export function drawHUD() {
   hx.setTransform(hud.width / w, 0, 0, hud.height / h, 0, 0);
   hx.clearRect(0, 0, w, h);
   hx.lineJoin = hx.lineCap = 'round';
+  sight.g = sight.f = false;
   if (game.mode) {
     if (plane.alive) {
       // boresight (gun cross)
       const g = project(tmpV.copy(plane.pos).addScaledVector(plane.fwd, 700), scr);
       if (!g.behind) {
+        sight.g = true; sight.gx = g.x; sight.gy = g.y;
         hx.beginPath();
         hx.moveTo(g.x - 18, g.y); hx.lineTo(g.x - 6, g.y); hx.moveTo(g.x + 6, g.y); hx.lineTo(g.x + 18, g.y);
         hx.moveTo(g.x, g.y - 18); hx.lineTo(g.x, g.y - 6); hx.moveTo(g.x, g.y + 6); hx.lineTo(g.x, g.y + 12);
@@ -291,6 +357,7 @@ export function drawHUD() {
       if (plane.vel.lengthSq() > 1) {
         const f = project(tmpV.copy(plane.pos).addScaledVector(plane.vel, 3), scr);
         if (!f.behind) {
+          sight.f = true; sight.fx = f.x; sight.fy = f.y;
           hx.beginPath(); hx.arc(f.x, f.y, 6, 0, 7);
           hx.moveTo(f.x - 18, f.y); hx.lineTo(f.x - 6, f.y); hx.moveTo(f.x + 6, f.y); hx.lineTo(f.x + 18, f.y);
           hx.moveTo(f.x, f.y - 6); hx.lineTo(f.x, f.y - 13); ink(1.6);

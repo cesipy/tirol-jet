@@ -29,19 +29,107 @@ void main() {
   gl_Position = projectionMatrix * viewMatrix * w;
   #include <logdepthbuf_vertex>
 }`;
-const TERRAIN_FS = /* glsl */`
-uniform sampler2D map, mapHi, waterMap;
-uniform float hiOn, uTime;
+// Natural surface detail (close range, gone by ~1.5 km): the photo colour (+ slope / elevation) is classified into
+// rock/scree, grass/meadow, forest, snow and bare/built-up; each class gets matching fine structure as albedo + normal
+// modulation from two procedural detail textures (detA/detB, see makeDetailTextures). All lookups use textureGrad with the
+// screen derivatives of the world position (dWx, dWy), so they are valid inside the per-pixel class branches.
+const DETAIL_GLSL = /* glsl */`
+  float sparkle = 0.0;
+  float dfade = (1.0 - smoothstep(150.0, 1500.0, dist)) * detOn;
+  if (dfade > 0.0) {
+    vec3 s = sqrt(max(alb, 0.0));                                    // ~ perceptual (sRGB-ish) photo colour
+    float mxc = max(s.r, max(s.g, s.b)), mnc = min(s.r, min(s.g, s.b));
+    float sat = (mxc - mnc) / max(mxc, 1e-3), lum = dot(s, vec3(0.3, 0.59, 0.11));
+    float grn = s.g - 0.5 * (s.r + s.b);
+    float slope = 1.0 - nGeo.y;
+    // large-scale variation of the detail strength (breaks any regularity)
+    float vary = 0.65 + 0.7 * textureGrad(atmNoise, vW.xz / 397.0, dWx.xz / 397.0, dWy.xz / 397.0).g;
+    float wSnow = smoothstep(0.64, 0.8, lum) * (1.0 - smoothstep(0.1, 0.22, sat)) * smoothstep(1300.0, 1800.0, vW.y);
+    // dark pixels are forest even when barely green (shadowed canopy); otherwise greenness decides
+    float wVeg = max(smoothstep(0.005, 0.045, grn), (1.0 - smoothstep(0.22, 0.34, lum)) * smoothstep(-0.025, 0.01, grn)) * (1.0 - wSnow);
+    float wForest = wVeg * (1.0 - smoothstep(0.28, 0.4, lum));
+    float wGrass = wVeg - wForest;
+    float wRock = (1.0 - wVeg) * (1.0 - wSnow) * smoothstep(0.22, 0.38, lum)
+                * max(smoothstep(0.22, 0.5, slope), smoothstep(1500.0, 1900.0, vW.y));
+    float wBare = (1.0 - wVeg) * (1.0 - wSnow) * (1.0 - wRock);
+    vec3 pert = vec3(0.0);
+    float am = 0.0;                                                  // albedo modulation (multiplicative, around 0)
+    if (wRock > 0.02) {
+      // triplanar rock: zy / xz / xy projections weighted by the (vertex) normal^4; R = height, GB = slope
+      vec3 an = nGeo * nGeo; an *= an; an /= an.x + an.y + an.z;
+      const float K = 1.0 / 23.0;
+      vec4 tx = textureGrad(detA, vW.zy * K, dWx.zy * K, dWy.zy * K);
+      vec4 ty = textureGrad(detA, vW.xz * K + 0.37, dWx.xz * K, dWy.xz * K);
+      vec4 tz = textureGrad(detA, vW.xy * K + 0.71, dWx.xy * K, dWy.xy * K);
+      vec2 sx = tx.gb * 2.0 - 1.0, sy = ty.gb * 2.0 - 1.0, sz = tz.gb * 2.0 - 1.0;
+      pert += wRock * 0.9 * (an.x * vec3(0.0, sx.y, sx.x) + an.y * vec3(sy.x, 0.0, sy.y) + an.z * vec3(sz.x, sz.y, 0.0));
+      float h = tx.r * an.x + ty.r * an.y + tz.r * an.z;
+      am += wRock * (h - 0.5) * 0.55;
+      // scree / pebbles on the flatter parts of the rock class
+      float pb = textureGrad(detA, vW.xz / 3.1, dWx.xz / 3.1, dWy.xz / 3.1).a;
+      am += wRock * (1.0 - smoothstep(0.3, 0.7, slope)) * (pb - 0.35) * 0.35;
+    }
+    if (wForest > 0.02) {
+      // sub-crown clumps (~2 m): darker gaps, domed clumps that catch the sun
+      const float KF = 1.0 / 83.0;
+      vec2 p = vW.xz * KF; vec2 gx = dWx.xz * KF, gy = dWy.xz * KF;
+      float dome = textureGrad(detA, p, gx, gy).a;
+      vec2 dn = textureGrad(detB, p, gx, gy).rg * 2.0 - 1.0;
+      am += wForest * (dome - 0.45) * 0.7;
+      pert += wForest * 0.55 * vec3(dn.x, 0.0, dn.y);
+    }
+    if (wGrass > 0.02) {
+      // meadow: two rotated scales of fine noise + small tufts
+      vec2 p1 = vW.xz / 17.0, p2 = mat2(0.8, 0.6, -0.6, 0.8) * vW.xz / 4.3;
+      float g1 = textureGrad(detB, p1, dWx.xz / 17.0, dWy.xz / 17.0).b;
+      vec2 g2x = mat2(0.8, 0.6, -0.6, 0.8) * dWx.xz / 4.3, g2y = mat2(0.8, 0.6, -0.6, 0.8) * dWy.xz / 4.3;
+      vec4 t2 = textureGrad(detB, p2, g2x, g2y);
+      am += wGrass * ((g1 - 0.5) * 0.22 + (t2.b - 0.5) * 0.16);
+      pert += wGrass * 0.18 * vec3(t2.r * 2.0 - 1.0, 0.0, t2.g * 2.0 - 1.0);
+    }
+    if (wSnow > 0.02) {
+      // wind crust + sparkle (view-dependent: two layers parallax-shifted by the view ray)
+      vec4 c = textureGrad(detA, vW.xz / 31.0 + 0.5, dWx.xz / 31.0, dWy.xz / 31.0);
+      pert += wSnow * 0.25 * vec3(c.g * 2.0 - 1.0, 0.0, c.b * 2.0 - 1.0);
+      am += wSnow * (c.r - 0.5) * 0.08;
+      const float KS = 1.0 / 61.0;
+      float s1 = textureGrad(detB, vW.xz * KS, dWx.xz * KS, dWy.xz * KS).a;
+      float s2 = textureGrad(detB, (vW.xz + rd.xz * 1.7) * KS * 1.31 + 0.3, dWx.xz * KS * 1.31, dWy.xz * KS * 1.31).a;
+      sparkle = wSnow * pow(s1 * s2, 10.0) * 6.0 * (1.0 - smoothstep(40.0, 450.0, dist));
+    }
+    if (wBare > 0.02) {
+      // fields, gravel, built-up: fine grain
+      float g = textureGrad(detB, vW.xz / 7.3 + 0.21, dWx.xz / 7.3, dWy.xz / 7.3).b;
+      am += wBare * (g - 0.5) * 0.12;
+    }
+    alb *= max(1.0 + am * vary * dfade, 0.0);
+    n = normalize(n + pert * vary * dfade);
+    #ifdef DET_DEBUG
+    alb = wRock * vec3(0.5, 0.5, 0.55) + wForest * vec3(0.0, 0.12, 0.0) + wGrass * vec3(0.3, 0.8, 0.1) + wSnow * vec3(1.0) + wBare * vec3(0.8, 0.35, 0.1);
+    #endif
+  }
+`;
+// Terrain fragment shader. Extension points (filled by photostream.js through ctx.terrainExt.set()):
+//   ext.pars   – uniforms / functions,  ext.normal – may replace the normal `n` (relief from streamed elevation),
+//   ext.albedo – may replace the photo colour `alb` (streamed photo rings), ext.defines / ext.uniforms are merged in.
+// Available to the extension code: vW, dist, rd, dWx / dWy (screen derivatives of vW), nGeo (vertex normal), n, alb.
+function terrainFS(ext = {}) {
+  return /* glsl */`
+uniform sampler2D map, mapHi, waterMap, detA, detB;
+uniform float hiOn, uTime, detOn;
 uniform vec3 hiGain;
 uniform vec4 hiEdge;   // fade hi-res photo out towards edges whose neighbour has none: left, right, north, south
 varying vec2 vUv, vUvHi; varying vec3 vW, vN;
 #include <common>
 #include <logdepthbuf_pars_fragment>
 ${ATMOS_GLSL}
+${ext.pars || ''}
 void main() {
   #include <logdepthbuf_fragment>
   vec3 off = vW - cameraPosition; float dist = length(off); vec3 rd = off / dist;
-  vec3 n = normalize(vN);
+  vec3 dWx = dFdx(vW), dWy = dFdy(vW);
+  vec3 nGeo = normalize(vN), n = nGeo;
+  ${ext.normal || ''}
   vec3 alb = texture2D(map, vUv).rgb;
   if (hiOn > 0.0) {
     vec3 hi = texture2D(mapHi, vUvHi).rgb * hiGain;
@@ -52,13 +140,14 @@ void main() {
     f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.y), hiEdge.w));
     alb = mix(alb, hi, f);
   }
-  // high-frequency detail when close
+  ${ext.albedo || ''}
+  // soft mid-scale variation (breaks up the blur of the coarse photo; weak where the streamed photo is sharp)
   float fade = 1.0 - smoothstep(250.0, 2600.0, dist);
   if (fade > 0.0) {
-    float d1 = dot(texture2D(atmNoise, vW.xz / 61.0), vec4(0.5, 0.25, 0.15, 0.1));
-    float d2 = dot(texture2D(atmNoise, vW.xz / 13.0 + 0.5), vec4(0.4, 0.3, 0.2, 0.1));
-    alb *= 1.0 + ((d1 - 0.5) * 0.26 + (d2 - 0.5) * 0.22) * fade;
+    float d1 = dot(textureGrad(atmNoise, vW.xz / 61.0, dWx.xz / 61.0, dWy.xz / 61.0), vec4(0.5, 0.25, 0.15, 0.1));
+    alb *= 1.0 + (d1 - 0.5) * 0.14 * fade;
   }
+${DETAIL_GLSL}
   float l = dot(alb, vec3(0.2126, 0.7152, 0.0722));
   alb = max(mix(vec3(l), alb, 1.06), 0.0);
   // snow and bare rock high up: brighter, cleaner
@@ -67,11 +156,12 @@ void main() {
   // relight: the photo has midday light baked in -> scale by (ambient + direct sun) for the current time of day
   float ndl = dot(n, atmSun);
   float lam = clamp((ndl + atmLight.x) / (1.0 + atmLight.x), 0.0, 1.0);
-  float sv = atmSunVis(vW + n * 10.0);
+  float sv = atmSunVis(vW + nGeo * 10.0);
   vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);
   amb += atmHorSun * 0.12 * max(dot(n.xz, normalize(atmSun.xz + 1e-5)), 0.0);   // warm skylight from the sunset side
   vec3 E = amb + atmSunCol * (lam * atmLight.y * sv);
   vec3 col = alb * E;
+  col += atmSunCol * (sparkle * sv * step(0.0, ndl));
   // alpenglow: pink-orange on high faces turned to the low sun
   col += alb * atmAlpen * (atmLight.z * smoothstep(1500.0, 2400.0, vW.y) * sqrt(max(ndl, 0.0)) * sv);
   // water (Inn): sky reflection with fresnel, ripples, sun glint
@@ -96,20 +186,101 @@ void main() {
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
+}
+
+// ---- procedural detail textures (tileable, 512², mipmapped, generated once at init; no external assets)
+//  detA: R rock height (ridged fbm), GB rock slope (encoded normal xz), A clump dome (cellular, ~40 cells per tile)
+//  detB: RG clump normal xz, B fine fbm (grass / grain), A white noise (snow sparkle)
+const DET_N = 512;
+function makeDetailTextures() {
+  const N = DET_N, M = N - 1;
+  let seed = 9173; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const lattice = f => { const g = new Float32Array(f * f); for (let k = 0; k < g.length; k++) g[k] = rnd(); return g; };
+  // tileable value noise with fu x fv cells over the texture (lattice g has fu * fv entries)
+  const vnoise2 = (g, fu, fv, x, y) => {
+    const fx = x * fu / N, fy = y * fv / N, i = Math.floor(fx), j = Math.floor(fy);
+    let a = fx - i, b = fy - j; a = a * a * a * (a * (a * 6 - 15) + 10); b = b * b * b * (b * (b * 6 - 15) + 10);
+    const i0 = i % fu, j0 = j % fv, i1 = (i + 1) % fu, j1 = (j + 1) % fv;
+    return (g[j0 * fu + i0] * (1 - a) + g[j0 * fu + i1] * a) * (1 - b) + (g[j1 * fu + i0] * (1 - a) + g[j1 * fu + i1] * a) * b;
+  };
+  const vnoise = (g, f, x, y) => vnoise2(g, f, f, x, y);
+  const rockH = new Float32Array(N * N), fine = new Float32Array(N * N), dome = new Float32Array(N * N);
+  const oct = [4, 8, 16, 32, 64, 128].map(f => [f, lattice(f)]), foct = [32, 64, 128, 256].map(f => [f, lattice(f)]);
+  const strata = new Float32Array(8 * 64).map(rnd);   // 8 x 64 cells: stretched along x (bedding planes)
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    let h = 0, amp = 1, sum = 0;
+    for (const [f, g] of oct) { const v = 1 - Math.abs(2 * vnoise(g, f, x, y) - 1); h += v * v * amp; sum += amp; amp *= 0.55; }
+    // a hint of bedding planes: noise stretched along x
+    h = h / sum * 0.88 + 0.12 * vnoise2(strata, 8, 64, x, y);
+    rockH[y * N + x] = h;
+    let fsum = 0; amp = 1; let fs = 0;
+    for (const [f, g] of foct) { fsum += vnoise(g, f, x, y) * amp; fs += amp; amp *= 0.6; }
+    fine[y * N + x] = fsum / fs;
+  }
+  // cellular clumps: jittered point per cell, dome = sqrt(1 - (d / r)²)
+  const C = 40, cs = N / C, pts = new Float32Array(C * C * 3);
+  for (let k = 0; k < C * C; k++) { pts[3 * k] = (k % C + 0.15 + 0.7 * rnd()) * cs; pts[3 * k + 1] = (Math.floor(k / C) + 0.15 + 0.7 * rnd()) * cs; pts[3 * k + 2] = cs * (0.55 + 0.35 * rnd()); }
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const ci = Math.floor(x / cs), cj = Math.floor(y / cs);
+    let best = 0;
+    for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) {
+      const ii = (ci + a + C) % C, jj = (cj + b + C) % C, k = jj * C + ii;
+      let dx = pts[3 * k] - x, dy = pts[3 * k + 1] - y;
+      dx -= Math.round(dx / N) * N; dy -= Math.round(dy / N) * N;
+      const r = pts[3 * k + 2], q = 1 - (dx * dx + dy * dy) / (r * r);
+      if (q > 0) best = Math.max(best, Math.sqrt(q));
+    }
+    dome[y * N + x] = best;
+  }
+  const A = new Uint8Array(N * N * 4), B = new Uint8Array(N * N * 4);
+  const enc = v => Math.max(0, Math.min(255, Math.round(v * 255)));
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const k = y * N + x, xl = y * N + ((x + M) & M), xr = y * N + ((x + 1) & M), yu = ((y + M) & M) * N + x, yd = ((y + 1) & M) * N + x;
+    // slopes -> tangent-plane normal offsets (scaled so that the steepest ~5 % of texels saturate)
+    const rnx = -(rockH[xr] - rockH[xl]) * 9, rny = -(rockH[yd] - rockH[yu]) * 9;
+    const dnx = -(dome[xr] - dome[xl]) * 3, dny = -(dome[yd] - dome[yu]) * 3;
+    A[4 * k] = enc(rockH[k]); A[4 * k + 1] = enc(0.5 + 0.5 * Math.tanh(rnx)); A[4 * k + 2] = enc(0.5 + 0.5 * Math.tanh(rny)); A[4 * k + 3] = enc(dome[k]);
+    B[4 * k] = enc(0.5 + 0.5 * Math.tanh(dnx)); B[4 * k + 1] = enc(0.5 + 0.5 * Math.tanh(dny)); B[4 * k + 2] = enc(fine[k]); B[4 * k + 3] = enc(rnd());
+  }
+  const mk = d => {
+    const t = new THREE.DataTexture(d, N, N, THREE.RGBAFormat);
+    t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.generateMipmaps = true; t.anisotropy = Math.min(8, ctx.quality?.anisotropy || 4); t.needsUpdate = true;
+    return t;
+  };
+  detAUniform.value = mk(A); detBUniform.value = mk(B);
+}
 
 const black = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); black.needsUpdate = true;
+const grey = new THREE.DataTexture(new Uint8Array([128, 128, 128, 128]), 1, 1); grey.needsUpdate = true;
 const waterUniform = { value: black };
+const detAUniform = { value: grey }, detBUniform = { value: grey }, detOnUniform = { value: Q.get('detail') === '0' ? 0 : 1 };
 const terrainMats = new Map();   // "cx,cy" -> material
+let terrainExt = {};
 function makeTerrainMaterial(baseTex) {
   return new THREE.ShaderMaterial({
-    defines: { ATM_U: '' },
+    defines: { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) },
     uniforms: {
       ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
       hiOn: { value: 0 }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
+      detA: detAUniform, detB: detBUniform, detOn: detOnUniform, ...(terrainExt.uniforms || {}),
     },
-    vertexShader: TERRAIN_VS, fragmentShader: TERRAIN_FS, fog: false,
+    vertexShader: TERRAIN_VS, fragmentShader: terrainFS(terrainExt), fog: false,
   });
 }
+// photostream.js (or any module) extends the terrain shader: ctx.terrainExt.set({ pars, normal, albedo, defines, uniforms })
+// (uniform objects are shared by reference across all chunk materials; the materials recompile once)
+ctx.terrainExt = {
+  set(ext) {
+    terrainExt = ext || {};
+    for (const m of terrainMats.values()) {
+      Object.assign(m.uniforms, terrainExt.uniforms || {});
+      m.defines = { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) };
+      m.fragmentShader = terrainFS(terrainExt); m.needsUpdate = true;
+    }
+  },
+  materials: terrainMats,
+};
 const timeUniform = { value: 0 };
 
 // ---- water mask: pale grey-green-cyan pixels near the valley bottom, cleaned with a connected-component filter
@@ -173,9 +344,12 @@ function buildWaterMask() {
   waterUniform.value = t;
 }
 
-// ---- hi-res chunk photos: decode async, match colour to the base ortho, upload one per frame, fade in
-const hiQueue = [];
+// ---- hi-res chunk photos (skipped when !quality.hiresPhotos): decode off the main thread (createImageBitmap), match
+// colour to the base ortho, upload one per frame (dynamic resolution held over the upload hitch), fade in
+const hiQueue = [], hiTextures = [];
+const anisoOf = () => Math.min(ctx.quality?.anisotropy || 4, ctx.renderer.capabilities.getMaxAnisotropy());
 async function loadHires() {
+  if (ctx.quality && ctx.quality.hiresPhotos === false) return;
   const list = window.HIRES || [], w = ctx.world, have = new Set(list.map(h => `${h.cx},${h.cy}`));
   const oimg = ctx.orthoImg, S = 24;
   const mean = (src, sx, sy, sw, sh) => {
@@ -187,9 +361,10 @@ async function loadHires() {
   };
   for (const h of list) {
     try {
-      const img = new Image(); img.src = h.img; await img.decode();
+      const blob = await (await fetch(h.img)).blob();
+      const img = await createImageBitmap(blob, { imageOrientation: 'flipY' });   // ImageBitmaps ignore texture.flipY
       const tex = new THREE.Texture(img);
-      tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = ctx.renderer.capabilities.getMaxAnisotropy();
+      tex.flipY = false; tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = anisoOf();
       tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.generateMipmaps = true;
       tex.needsUpdate = true;
       const u0 = h.cx * w.CHUNK / w.W, v0 = h.cy * w.CHUNK / w.H;
@@ -208,7 +383,9 @@ function pumpHires(dt) {
   if (item) {
     const m = terrainMats.get(item.key);
     if (m) {
+      ctx.perf?.holdDynRes?.(1);   // 2048² upload + mip generation: don't let dynamic resolution react to this frame
       ctx.renderer.initTexture(item.tex);
+      hiTextures.push(item.tex);
       m.uniforms.mapHi.value = item.tex; m.uniforms.hiGain.value.fromArray(item.gain); m.uniforms.hiEdge.value.fromArray(item.edge);
       fading.push(m);
     }
@@ -484,8 +661,15 @@ export async function init() {
     terrainMats.set(`${m.userData.cx},${m.userData.cy}`, mat);
   }
   for (const c of world.terrain.children) if (!world.chunks.includes(c)) c.material = new THREE.MeshLambertMaterial({ color: 0x46523c });
-  setTimeout(() => { try { buildWaterMask(); } catch (e) { console.warn('water mask', e); } }, 50);
+  // the OSM water module (water.js, window.WATER) draws the Inn as a mesh: then no colour-based mask (waterMap stays black -> the
+  // shader's water branch is never taken, no double glint)
+  setTimeout(() => { try { if (!window.WATER) buildWaterMask(); } catch (e) { console.warn('water mask', e); } }, 50);
   setTimeout(() => loadHires(), 200);
+  setTimeout(() => { try { makeDetailTextures(); } catch (e) { console.warn("detail textures", e); } }, 120);
+  ctx.onQualityChange?.push(() => {
+    const a = anisoOf();
+    for (const t of hiTextures) if (t.anisotropy !== a) { t.anisotropy = a; t.needsUpdate = true; ctx.perf?.holdDynRes?.(1); }
+  });
 
   if (Q.get('post') !== '0') setupPost(); else post = false;
   updateEnv(); consumeEnvDirty();

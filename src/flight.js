@@ -28,7 +28,7 @@
 // Tunables live in the exported FM object.
 // =====================================================================================================
 import { ctx, THREE, DEG } from './ctx.js';
-import { buildJet, animateJet } from './jet.js';
+import { buildJet, animateJet } from './eurofighter.js';   // Eurofighter Typhoon (jet.js = simpler fallback model)
 
 const V3 = THREE.Vector3;
 export const FM = {
@@ -343,6 +343,8 @@ export function initFlight() {
   jet = buildJet(); jet.visible = false; ctx.scene.add(jet); ctx.jet = jet;
   baseFov = ctx.camera.fov;
   ctx.spawnPlane = () => spawnOnRunway();
+  buildWreck();   // pooled crash-site meshes: built now so main.js pre-compiles their shaders behind the loading screen
+  ctx.resetHooks.push(() => { clearWreck(); safeBuf.length = 0; safeClock = safeAcc = 0; });   // new game: no wreck, no remembered spots
   ctx.input.onPress(code => { if (code === 'KeyG') gearPress = true; });
   const fmt = (k, v) => `<span class="k">${k}</span>${v}`;
   ctx.statHooks?.push(
@@ -369,10 +371,147 @@ export function initFlight() {
   };
 }
 
+// =====================================================================================================
+// crash: explosion + burning wreck (pooled, built in initFlight), crash camera, free-mode respawn at the last safe spot
+// =====================================================================================================
+const rr = (a, b) => a + Math.random() * (b - a);
+const UP = new V3(0, 1, 0), _cp = new V3(), _cl = new V3(), _sp = new V3(), _cm = new THREE.Matrix4(), _cq = new THREE.Quaternion();
+const surfAt = (x, z) => Math.max(ctx.world.heightAt(x, z), ctx.buildingTopAt?.(x, z) ?? -Infinity);   // terrain or building roof
+
+// ---- free mode: remember safe airborne spots; after a crash come back to one of them, ~10-15 s before the crash
+const SAFE = { n: 8, every: 2, agl: 300, minAgl: 250, back: 10, speed: 550 / 3.6 };   // ring size · s between samples · AGL (m) that counts as safe · min respawn AGL · s back · m/s
+const safeBuf = [];   // newest last: { p: Vector3, hdg (deg), t (flight seconds) }
+let safeClock = 0, safeAcc = 0;
+function sampleSafe(dt) {
+  if (plane.onGround) { safeBuf.length = 0; safeClock = safeAcc = 0; return; }   // runway: a crash during take-off restarts on the runway
+  if (ctx.game.mode === 'race') return;                                          // race mode respawns at its last ring
+  safeClock += dt;
+  if ((safeAcc += dt) < SAFE.every) return;
+  safeAcc = 0;
+  if (plane.out || plane.pos.y - ctx.world.heightAt(plane.pos.x, plane.pos.z) < SAFE.agl) return;
+  const v = Math.hypot(plane.vel.x, plane.vel.z) > 40 ? plane.vel : plane.fwd;
+  const s = safeBuf.length >= SAFE.n ? safeBuf.shift() : { p: new V3(), hdg: 0, t: 0 };
+  s.p.copy(plane.pos); s.hdg = headingOf(v); s.t = safeClock; safeBuf.push(s);
+}
+const altOf = s => Math.max(s.p.y, ctx.world.heightAt(s.p.x, s.p.z) + SAFE.minAgl);
+function pathClear(s) {   // the 1.5 km straight ahead of a respawn spot stay >= 120 m below the jet
+  const y = altOf(s), dx = Math.sin(s.hdg * DEG), dz = -Math.cos(s.hdg * DEG);
+  for (let d = 150; d <= 1500; d += 150) if (ctx.world.heightAt(s.p.x + dx * d, s.p.z + dz * d) > y - 120) return false;
+  return true;
+}
+// Free mode after a crash: back into the air at the newest remembered spot that is >= 10 s old (else the oldest one), heading of that
+// sample, gear up, wings level, 550 km/h, 70 % throttle. false = no usable spot (crash during take-off): the caller uses the runway.
+export function respawnAirborne() {
+  let pick = null;
+  for (let i = safeBuf.length - 1; i >= 0 && !pick; i--) if (safeClock - safeBuf[i].t >= SAFE.back && pathClear(safeBuf[i])) pick = safeBuf[i];
+  for (let i = 0; i < safeBuf.length && !pick; i++) if (pathClear(safeBuf[i])) pick = safeBuf[i];
+  if (!pick) return false;
+  const hdg = pick.hdg;
+  _sp.set(pick.p.x, altOf(pick), pick.p.z);
+  resetPlane(_sp, hdg, SAFE.speed);
+  safeBuf.length = 0; safeBuf.push({ p: _sp.clone(), hdg, t: safeClock }); safeAcc = 0;   // crashing again right away comes back here
+  return true;
+}
+
+// ---- burning wreck: charred hull + thrown-out chunks (a few dark meshes), with flames and a smoke column from bombs.js' GPU particle
+// ring buffer (ctx.bombs.emit: HDR flame tongues that cool to smoke, the same look as burning target sites and ground fires).
+// A crash on the ground leaves the hull where it hit. A jet that is destroyed in the air (threats.js: "Shot down!") lets the burning
+// hull fall on and explode a second time where it lands. The meshes are pooled and built once in initFlight (so main.js pre-compiles them).
+const WRECK_LIFE = 60;   // s after the hull came to rest until the chunks are removed (flames die down after ~25 s, smoke after ~40 s)
+const wreck = { t: -1, tf: 0, air: false, accF: 0, accS: 0, ang0: 0, pos: new V3() };   // t = s since the crash (-1: no wreck), tf = s since the hull came to rest
+const CHUNKS = [[10, 1.4, 2.8], [6.5, 0.25, 2.4], [5.5, 0.25, 2.2], [3, 0.5, 1.3], [2.4, 0.5, 1.5], [1.8, 0.4, 1], [1.5, 0.3, 0.9], [1.2, 1.2, 1.2], [1, 0.3, 1.6]];   // box sizes: hull first, then thrown-out pieces
+const chunks = [];
+let hullMat = null;
+function buildWreck() {
+  const box = new THREE.BoxGeometry(1, 1, 1);   // one shared geometry, scaled per chunk
+  hullMat = new THREE.MeshStandardMaterial({ color: 0x1a1816, roughness: 0.95, metalness: 0.2, emissive: 0xff4a10, emissiveIntensity: 0 });   // glows a little while it burns
+  const mats = [new THREE.MeshStandardMaterial({ color: 0x1d1b19, roughness: 0.95, metalness: 0.15 }), new THREE.MeshStandardMaterial({ color: 0x383b3e, roughness: 0.75, metalness: 0.5 })];
+  CHUNKS.forEach(([x, y, z], i) => {
+    const m = new THREE.Mesh(box, i ? mats[i % 2] : hullMat); m.scale.set(x, y, z); m.visible = false; ctx.scene.add(m);
+    chunks.push({ m, v: new V3(), w: new V3(), rest: true, drag: 0.3, h: 0.5 * y + 0.15, smokeT: 0 });
+  });
+}
+function clearWreck() {
+  wreck.t = -1;
+  for (const c of chunks) c.m.visible = false;
+}
+// the hull comes to rest: half-buried on the surface, long axis along its direction of travel
+function layHull(c, vx, vz) {
+  const m = c.m, hv = Math.hypot(vx, vz) || 1;
+  m.position.y = surfAt(m.position.x, m.position.z) + 0.3; c.rest = true;
+  m.rotation.set(rr(-0.12, 0.12), Math.atan2(-vz / hv, vx / hv) + rr(-0.3, 0.3), rr(-0.12, 0.12));
+}
+function startWreck() {
+  const w = wreck, p = plane.pos, vx = plane.vel.x, vz = plane.vel.z, g = surfAt(p.x, p.z), air = p.y - g > 12;
+  w.t = 0; w.tf = 0; w.air = air; w.accF = w.accS = 0;
+  w.pos.set(p.x, air ? p.y : g, p.z);
+  // fireball, flash, shock ring and smoke from missiles.js (the legacy additive points alone are nearly invisible after tone mapping)
+  _cp.set(p.x, Math.max(p.y, g + 3), p.z);
+  if (ctx.missiles?.boom) ctx.missiles.boom(_cp, 2.5, !air);
+  else { ctx.fx.explode(_cp, 160, 30, 0xff8833, 120); ctx.fx.explode(_cp, 80, 50, 0x555555, 50); }
+  chunks.forEach((c, i) => {
+    const m = c.m; m.visible = true; c.smokeT = 0; c.rest = false;
+    if (!i) {
+      m.position.set(p.x, Math.max(p.y, g), p.z); c.drag = 0.06;
+      if (!air) { layHull(c, vx, vz); return; }   // crash on the ground: the hull stays where it hit
+      c.v.copy(plane.vel).multiplyScalar(0.7); c.w.set(rr(-0.6, 0.6), rr(-0.3, 0.3), rr(-1, 1)); m.quaternion.copy(plane.q);   // shot down: it carries on and falls
+      return;
+    }
+    const s = rr(10, 32);   // the rest is thrown out and tumbles
+    m.position.set(p.x + rr(-2, 2), Math.max(p.y, g) + rr(1.5, 3.5), p.z + rr(-2, 2));
+    c.v.set(0.25 * vx + rr(-1, 1) * s, rr(0.3, 1) * s + 3, 0.25 * vz + rr(-1, 1) * s); c.drag = 0.3;
+    c.w.set(rr(-7, 7), rr(-7, 7), rr(-7, 7)); m.rotation.set(rr(0, 6.28), rr(0, 6.28), rr(0, 6.28));
+  });
+  // crash camera: starts where the chase / cockpit camera is (position and orientation), then swings round to the wreck
+  const cam = ctx.camera, dx = cam.position.x - p.x, dz = cam.position.z - p.z;
+  basePos.copy(cam.position);
+  w.ang0 = dx * dx + dz * dz > 64 ? Math.atan2(dz, dx) : Math.atan2(-vz, -vx);
+}
+function updateWreck(dt) {
+  const w = wreck; if (w.t < 0) return;
+  const hull = chunks[0], emit = ctx.bombs?.emit;
+  w.t += dt; if (hull.rest) w.tf += dt;
+  if (w.tf > WRECK_LIFE || w.t > 240) { clearWreck(); return; }
+  const fire = 1 - smooth(8, 24, w.tf), smoke = 1 - smooth(14, 38, w.tf);   // burns on while the hull falls, dies down ~8 s after it came to rest
+  hullMat.emissiveIntensity = 0.9 * fire;
+  // thrown-out pieces (and a falling hull): ballistic, smoking while they fly, bouncing, then lying where they landed
+  for (const c of chunks) {
+    const m = c.m; if (c.rest || !m.visible) continue;
+    c.v.y -= 9.81 * dt; c.v.multiplyScalar(1 - c.drag * dt);
+    m.position.addScaledVector(c.v, dt);
+    m.rotation.x += c.w.x * dt; m.rotation.y += c.w.y * dt; m.rotation.z += c.w.z * dt;
+    if (emit && (c.smokeT -= dt) <= 0) { c.smokeT = 0.05; emit(m.position.x, m.position.y, m.position.z, 0, 1, 0, rr(1.2, 2.2), 1.5, 7, 0.16, 0.15, 0.14, 0.55, 1, 0.25, 1, 0.4); }
+    const gy = surfAt(m.position.x, m.position.z) + c.h;
+    if (m.position.y >= gy) continue;
+    m.position.y = gy;
+    if (c === hull) { layHull(c, c.v.x, c.v.z); if (w.air) ctx.missiles?.boom?.(m.position, 1.4, true); }   // the burning hull hits the ground: second explosion
+    else if (c.v.lengthSq() < 30) c.rest = true;
+    else { c.v.y = Math.abs(c.v.y) * 0.25; c.v.x *= 0.5; c.v.z *= 0.5; c.w.multiplyScalar(0.5); }
+  }
+  if (!emit) return;
+  // flames (HDR tongues: white-hot, orange, dark) and a dark smoke column at the hull; both stronger at night (same parameters as bombs.js wreckage)
+  const hp = hull.m.position, nf = clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
+  w.accF += dt * 30 * fire * (1 + 0.5 * nf);
+  while (w.accF >= 1) {
+    w.accF -= 1;
+    const life = rr(0.7, 1.4);
+    emit(hp.x + rr(-3, 3), hp.y + 0.5, hp.z + rr(-3, 3), rr(-1.5, 1.5), rr(5, 11), rr(-1.5, 1.5), life, rr(3, 5), rr(7, 12) * (1 + 0.3 * nf),
+      0.1, 0.09, 0.085, 0.9, 1, life * (0.55 + 0.25 * nf), 0.6, 1.5);
+  }
+  w.accS += dt * 7 * smoke;
+  while (w.accS >= 1) {
+    w.accS -= 1;
+    const l = rr(0.06, 0.12);
+    emit(hp.x + rr(-4, 4), hp.y + 4, hp.z + rr(-4, 4), rr(-1.5, 1.5), rr(9, 14), rr(-1.5, 1.5), rr(14, 20), rr(10, 15), rr(55, 90),
+      l, l * 0.97, l * 0.94, 0.7 * Math.min(1, smoke * 1.3), 0, 0, 0.04, 0.35);
+  }
+}
+
 export function crash(reason = 'CRASHED!') {
+  if (!plane.alive) return;   // several modules report impacts (environment.js, water.js): only the first one counts
   plane.alive = false; plane.deadT = 3; jet.visible = false;
-  ctx.fx.explode(plane.pos, 160, 30, 0xff8833, 120); ctx.fx.explode(plane.pos, 80, 50, 0x555555, 50);
-  ctx.audio.burst(1.6, 500, 'lowpass', 1.0);
+  startWreck();
+  if (ctx.audio.at) ctx.audio.at(plane.pos, 'crash'); else ctx.audio.burst(1.6, 500, 'lowpass', 1.0);
   ctx.showMsg(`💥 ${reason}<br><span style="font-size:20px">respawning…</span>`, 3);
 }
 ctx.crash = crash;
@@ -404,8 +543,9 @@ export function stepPlane(dt) {
   env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = ctx.turbulence || 0; env.runway = world.RUNWAY;
   const ev = flightStep(plane, controls, env, dt);
   if (ev.crashed) { crash(ev.crashed); return; }
-  if (ev.touchdown) { ctx.audio.burst(0.35, 2400, 'bandpass', 0.35); ctx.showMsg('Touchdown – brake with B', 2); }
+  if (ev.touchdown) ctx.showMsg('Touchdown – brake with B', 2);   // the touchdown chirp is synthesised by audio.js
   if (ev.landed) ctx.showMsg('Landed – nice!', 4);
+  sampleSafe(dt);
 
   plane.danger = false;
   if (!plane.onGround) {
@@ -421,8 +561,22 @@ export function stepPlane(dt) {
 const camOff = new V3(0, 7, 30), camQ = new THREE.Quaternion(), baseQ = new THREE.Quaternion(), tilt = new THREE.Quaternion().setFromAxisAngle(new V3(1, 0, 0), -0.1);
 const basePos = new V3(), _ct = new V3(), _se = new THREE.Euler(), _sq = new THREE.Quaternion(), cockpitEye = new V3(0, 1.12, -4.0);
 let baseFov = 65, shakeT = 0, fovNow = 0;
+// Crash camera. main.js only calls updateCamera while the plane is alive, so updateJetModel drives this one while it is down: it starts
+// where the chase / cockpit camera was (startWreck), pulls back from ~55 m to ~125 m and drifts slowly round the wreck. On the ground it
+// climbs out of the tree canopy (trees are up to ~31 m) and looks down from 45 -> 90 m up; for an explosion in the air (shot down) it
+// stays close to the burst's height so the debris is seen against the sky.
+function crashCamera(dt) {
+  const w = wreck, t = Math.max(0, w.t), k = smooth(0, 3, t), a = w.ang0 + 0.12 * t, R = 55 + 70 * k;
+  const tx = w.pos.x + Math.cos(a) * R, tz = w.pos.z + Math.sin(a) * R;
+  _ct.set(tx, Math.max(w.pos.y + (w.air ? 10 + 12 * k : 45 + 45 * k), surfAt(tx, tz) + 35), tz);
+  basePos.lerp(_ct, 1 - Math.exp(-dt * 3));
+  ctx.camera.position.copy(basePos);
+  _cm.lookAt(basePos, _cl.set(w.pos.x, w.pos.y + 6, w.pos.z), UP);
+  ctx.camera.quaternion.slerp(_cq.setFromRotationMatrix(_cm), 1 - Math.exp(-dt * 5));   // from the chase view's attitude (incl. bank) to looking at the wreck
+}
 export function updateCamera(dt, snap) {
   const camera = ctx.camera;
+  if (!plane.alive && wreck.t >= 0) { crashCamera(dt); return; }
   // shake amplitude (rad)
   const agl = plane.pos.y - ctx.world.heightAt(plane.pos.x, plane.pos.z);
   let amp = 0.0045 * smooth(3.5, 9, plane.gLoad) + 0.002 * smooth(0.85, 1.1, plane.mach) * smooth(1.35, 0.95, plane.mach)
@@ -454,4 +608,8 @@ export function updateCamera(dt, snap) {
   camera.quaternion.copy(baseQ).multiply(_sq);
 }
 export function setView(v) { ctx.game.view = v; jet.visible = v === 'chase' && plane.alive; }
-export function updateJetModel(dt) { jet.position.copy(plane.pos); jet.quaternion.copy(plane.q); animateJet(jet, plane, dt); }
+export function updateJetModel(dt) {
+  jet.position.copy(plane.pos); jet.quaternion.copy(plane.q); animateJet(jet, plane, dt);
+  // the wreck keeps burning after the respawn; while the plane is down the crash camera runs from here (frozen while paused)
+  if (ctx.game.mode) { const d = ctx.game.paused ? 0 : dt; updateWreck(d); if (!plane.alive) updateCamera(d); }
+}

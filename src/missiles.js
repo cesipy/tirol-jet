@@ -7,7 +7,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 const V3 = THREE.Vector3;
 // ---- tuning
 const MAX_STOCK = 8, RELOAD_T = 6, FIRE_CD = 0.3;
-const SEEK_COS = Math.cos(25 * DEG), KEEP_COS = Math.cos(30 * DEG), SEEK_RANGE = 6000, LOCK_TIME = 1.0;
+const SEEK_COS = Math.cos(30 * DEG), KEEP_COS = Math.cos(35 * DEG), SEEK_RANGE = 8000, LOCK_TIME = 1.0;
 const PN_N = 4, MAX_ACC = 30 * 9.81, DROP_T = 0.2, BOOST_T = 2.4, BOOST_ACC = 260, VMAX = 850, LIFE = 12, FUSE = 15;
 const GIMBAL_COS = Math.cos(65 * DEG), DECOY_P = 0.11, DECOY_COS = Math.cos(30 * DEG);
 const FLARE_MAX = 6, FLARE_REGEN = 30, REJOIN_T = 8;   // drone flare supply, seconds per recharged flare
@@ -255,6 +255,7 @@ export function boom(pos, scale = 1, ground = false) {
       g, g * 0.95, g * 0.88, 0.55, 0, 0, 1.2);
   }
   ctx.fx.explode(pos, Math.round(50 * scale), 6, 0xffcc77, 130 * scale);
+  if (ctx.audio.at) { ctx.audio.at(pos, 'explosion', scale); return; }   // positional, distance-delayed (audio.js)
   const d = ctx.camera.position.distanceTo(pos), vol = Math.max(0.06, 1 - d / 9000);
   const snd = () => { ctx.audio.burst(1.8 * Math.min(scale, 1.3), 380, 'lowpass', 0.95 * vol); ctx.audio.burst(0.45, 1400, 'bandpass', 0.4 * vol); };
   if (d > 400) setTimeout(snd, Math.min(d / 340, 5) * 1000); else snd();
@@ -354,6 +355,7 @@ function fire() {
   m.g.position.copy(m.pos); m.g.quaternion.copy(plane.q); m.g.visible = true; m.g.userData.glow.visible = false; m.flare.visible = false;
   ctx.audio.burst(0.12, 600, 'lowpass', 0.5);
   ctx.audio.tone(140, 70, 0.25, 0.12, 'triangle');
+  ctx.audio.at?.(m.pos, 'launch');
   if (stock === 0) ctx.showMsg('<span style="font-size:22px">Last missile away – reloading</span>', 1.4);
 }
 
@@ -479,7 +481,8 @@ function spawnFlare(d) {
     const r = _b.copy(f.pos).sub(m.pos), dist = r.length();
     if (r.dot(m.dir) / dist > DECOY_COS && Math.random() < DECOY_P) { m.target = f; tlog('missile decoyed by flare'); }
   }
-  if (ctx.camera.position.distanceToSquared(d.pos) < 2500 ** 2) ctx.audio.burst(0.15, 2500, 'highpass', 0.2);
+  if (ctx.audio.at) ctx.audio.at(f.pos, 'flare');
+  else if (ctx.camera.position.distanceToSquared(d.pos) < 2500 ** 2) ctx.audio.burst(0.15, 2500, 'highpass', 0.2);
 }
 function updateFlares(dt) {
   const fk = 1 + 0.6 * night();
@@ -532,10 +535,253 @@ function nearestTh(d, th, full) {
   }
   return best;
 }
+// ---------------------------------------------------------------------
+// Dogfight AI (free mode). Per drone a small state machine:
+//   PATROL    – flies its patrol loop (above). Every 0.5 s (staggered) it checks range + terrain line of sight to the player.
+//   ENGAGE    – pursuit: tail chase from far (aim point behind the player), lead pursuit inside 1.8 km (aim = gun solution),
+//               throttle back against overshoots, guns in a ±4° cone inside 900 m. Registered as an RWR threat.
+//   DEFENSIVE – the player sits behind it (< 2.5 km) pointing at it: break turns across the line of sight, jinks/reversals,
+//               vertical pulls when fast, dives into the valley (side with lower terrain) when high.
+//   EXTEND    – low energy, damaged or tired: unload nose-low away from the player, then re-engage (or return to patrol).
+// Point-mass flight: velocity direction rotates towards the wanted direction with a G limit, speed follows a simple
+// energy equation (thrust − drag − g·sinγ − induced loss per G), clamped to 600–900 km/h.
+// At most DIFF.atk drones are out of PATROL at a time; the second one flies a bracket (offset) approach.
+// ---------------------------------------------------------------------
+const AI_PATROL = 0, AI_ENGAGE = 1, AI_DEFENSIVE = 2, AI_EXTEND = 3, AI_NAME = ['patrol', 'engage', 'defensive', 'extend'];
+const DIFF = {   // ctx.game.difficulty
+  easy: { atk: 1, engR: 4000, g: 5.5, acc: 0.2, cd: [2.6, 4.2], lead: 0.75, jink: 0.5, dmg: [4, 6], burst: [0.4, 0.7] },
+  normal: { atk: 2, engR: 5000, g: 6.5, acc: 0.33, cd: [1.6, 2.8], lead: 0.9, jink: 0.75, dmg: [4, 8], burst: [0.5, 0.9] },
+  hard: { atk: 2, engR: 6000, g: 7.2, acc: 0.45, cd: [1.0, 2.0], lead: 1, jink: 1, dmg: [5, 8], burst: [0.6, 1.0] },
+};
+const diff = () => DIFF[ctx.game.difficulty] || DIFF.normal;
+const DRONE_HP = 3;   // cannon hits to kill; any missile hit / splash kills
+const DF_ON = !TEST || /dogfight/.test(location.search);   // the ?msltest missile test keeps the passive drones
+const DF_VMIN = 167, DF_VMAX = 250, DF_THRUST = 16, DF_DRAG = DF_THRUST / (DF_VMAX * DF_VMAX), DF_IND = 1.3;
+const MIN_AGL = 120, LOOK_AGL = 260;   // hard floor / look-ahead clearance
+const GUN_R = 900, GUN_COS = Math.cos(4 * DEG), GUN_KEEP_COS = Math.cos(6 * DEG), BUL_V = 1000, TRACER_RATE = 12, HIT_TOL = 18;
+const DEF_R = 2500, TAIL_COS = Math.cos(70 * DEG), POINT_COS = Math.cos(25 * DEG);
+const _t1 = new V3(), _t2 = new V3(), _t3 = new V3(), _des = new V3(), _ax = new V3(), _pd = new V3();
+let nAtk = 0, pOmega = 0, pdOk = false;
+const aiLog = [], aiStats = { bursts: 0, rounds: 0, hits: 0, dmg: 0, minAgl: 1e9, nan: 0 };
+function logAi(d, from, to, why, dist) {
+  aiLog.push({ t: +simT.toFixed(2), i: d.idx, from: AI_NAME[from], to: AI_NAME[to], why, dist: Math.round(dist) });
+  if (aiLog.length > 200) aiLog.shift();
+  tlog('drone', d.idx, AI_NAME[from], '->', AI_NAME[to], why);
+}
+function rwr(d, on) {   // radar-warning registration (threats.js, optional)
+  const T = ctx.threats;
+  if (on) { if (!d.rwrOn) { d.rwrInfo.guns = false; T?.registerThreat?.(d.rwrId, d.rwrInfo); d.rwrOn = true; } }
+  else if (d.rwrOn) { T?.unregisterThreat?.(d.rwrId); d.rwrOn = false; d.rwrInfo.guns = false; }
+}
+function setAi(d, s, why, dist = 0) {
+  const from = d.ai; if (from === s) return;
+  if (from === AI_PATROL) {   // into dogfight flight: start from the current velocity
+    d.fdir.copy(d.vel).normalize(); d.V = THREE.MathUtils.clamp(d.vel.length(), DF_VMIN, DF_VMAX); d.n = 1; d.lowE = 0;
+    let lead = false; for (const o of drones) if (o !== d && o.alive && o.ai !== AI_PATROL && o.role === 0) lead = true;
+    d.role = lead ? 1 : 0; d.side = Math.random() < 0.5 ? -1 : 1; nAtk++;
+  }
+  if (s === AI_PATROL) {   // back to the patrol loop via the existing rejoin steering; speed difference fades out
+    d.rejoin = true; d.th = nearestTh(d, d.th, true); d.vy = d.vel.y; d.spdX = d.V - d.speed * d.boost; d.burst = 0; nAtk--;
+  }
+  logAi(d, from, s, why, dist);
+  d.ai = s; d.aiTime = 0; d.safeT = 0; d.lowE = 0; d.jinkT = 0; d.extendT = rnd(6, 9);
+  rwr(d, s === AI_ENGAGE);
+}
+function aiOff(d) { if (d.ai !== AI_PATROL) nAtk--; rwr(d, false); d.ai = AI_PATROL; d.burst = 0; }
+
+// state transitions (once per sim step per drone; LOS sampled every 0.25–0.5 s, staggered)
+function aiThink(d, dt, pOk) {
+  const P = ctx.plane, D = diff();
+  d.aiTime += dt; if (d.engCd > 0) d.engCd -= dt;
+  const rel = _t1.copy(P.pos).sub(d.pos), dist = rel.length();
+  if ((d.aiT -= dt) <= 0) { d.aiT = d.ai ? 0.25 : 0.5; d.los = pOk && dist < 9000 && losClear(d.pos, P.pos, dist); }
+  if (!pOk) { if (d.ai) setAi(d, AI_PATROL, 'player gone', dist); return; }
+  d.losLost = d.los ? 0 : d.losLost + dt;
+  // player behind this drone (rear 70° cone), close, nose on it
+  const fw = d.ai ? d.fdir : _t2.copy(d.vel).normalize();
+  const threat = d.los && dist < DEF_R && rel.dot(fw) / dist < -TAIL_COS && -rel.dot(P.fwd) / dist > POINT_COS;
+  const far = dist > D.engR * 1.8 || d.losLost > 8;
+  switch (d.ai) {
+    case AI_PATROL:
+      if (d.shape === 'line' || d.evadeT > 0 || d.engCd > 0 || !d.los || nAtk >= D.atk) return;
+      if (threat) setAi(d, AI_DEFENSIVE, 'player on tail', dist);
+      else if (dist < D.engR) setAi(d, AI_ENGAGE, 'contact', dist);
+      return;
+    case AI_ENGAGE:
+      if (d.hp <= 1) { d.bail = true; setAi(d, AI_EXTEND, 'damaged', dist); }
+      else if (threat) setAi(d, AI_DEFENSIVE, 'player on tail', dist);
+      else if (far) { d.engCd = 10; setAi(d, AI_PATROL, 'lost contact', dist); }
+      else if (d.lowE > 2.5 && d.aiTime > 8 && dist > 600 && dist < 2500) setAi(d, AI_EXTEND, 'low energy', dist);
+      else if (d.aiTime > 75) { d.bail = true; setAi(d, AI_EXTEND, 'break off', dist); }
+      return;
+    case AI_DEFENSIVE:
+      if (far) { d.engCd = 10; setAi(d, AI_PATROL, 'escaped', dist); return; }
+      if (threat) { d.safeT = 0; return; }
+      if ((d.safeT += dt) < 2) return;
+      if (d.hp <= 1) { d.bail = true; setAi(d, AI_EXTEND, 'damaged', dist); }
+      else if (d.V < 185) setAi(d, AI_EXTEND, 'low energy', dist);
+      else setAi(d, AI_ENGAGE, 'reversal', dist);
+      return;
+    case AI_EXTEND:
+      if (threat && dist < 1500) { setAi(d, AI_DEFENSIVE, 'player on tail', dist); return; }
+      if (((d.extendT -= dt) > 0 && !(dist > 3000 && d.V > 215)) || (d.V < 215 && d.aiTime < 10)) return;
+      if (d.bail) { d.bail = false; d.engCd = 25; setAi(d, AI_PATROL, 'rtb', dist); }
+      else if (!far && d.los) setAi(d, AI_ENGAGE, 're-engage', dist);
+      else { d.engCd = 8; setAi(d, AI_PATROL, 'lost contact', dist); }
+  }
+}
+
+// dogfight flight: wanted direction -> G-limited turn -> energy -> terrain / map limits
+function dfMove(d, dt) {
+  const P = ctx.plane, D = diff(), world = ctx.world, f = d.fdir;
+  const rel = _t1.copy(P.pos).sub(d.pos), dist = Math.max(rel.length(), 1);
+  let thr = 1, brake = 0, nMax = D.g, climbOk = true;
+  if (d.evadeT > 0) {   // missile inbound (reaction + flares above): beam it and dive
+    d.evadeT -= dt; _des.copy(d.evDir); _des.y = -0.35; nMax = D.g + 0.5;
+  } else if (d.ai === AI_ENGAGE) {
+    if (dist > 1800) {   // tail chase: aim at a point behind the player (bracket offset for the second attacker)
+      _des.copy(P.pos).addScaledVector(P.fwd, -600).addScaledVector(P.vel, 1.2);
+      if (d.role === 1) _des.addScaledVector(P.right, 800 * d.side);
+    } else {             // lead pursuit = gun solution  aim = P + (vP − vD)·tof
+      const tof = dist / BUL_V;
+      _des.copy(P.vel).sub(d.vel).multiplyScalar(tof * D.lead).add(P.pos);
+    }
+    _des.sub(d.pos).normalize();
+    if (dist < 1800) {   // speed control: close in to ~350 m behind, match the player's speed there (no overshoot)
+      const vw = P.vel.length() + THREE.MathUtils.clamp((dist - 350) * 0.08, -40, 60);
+      thr = THREE.MathUtils.clamp(0.55 + (vw - d.V) * 0.08, 0, 1);
+      if (d.V - vw > 20) brake = Math.min(10, (d.V - vw - 20) * 0.3);
+    }
+    if (dist < 160) { _des.copy(rel).multiplyScalar(-1 / dist); _des.y = Math.abs(_des.y) + 0.6; _des.normalize(); }   // no collisions
+  } else if (d.ai === AI_DEFENSIVE) {
+    nMax = D.g + 0.5;
+    if ((d.jinkT -= dt) <= 0) {   // new break direction: across the line of sight, sometimes reversed, vertical or into the valley
+      d.jinkT = rnd(1.2, 2.4) / (0.6 + 0.4 * D.jink);
+      const hl = Math.hypot(rel.x, rel.z) || 1, lx = -rel.z / hl, lz = rel.x / hl;
+      if (Math.random() < 0.35 * D.jink) d.side = -d.side;   // reversal
+      const agl = d.pos.y - world.heightAt(d.pos.x, d.pos.z);
+      if (agl > 400) {
+        const hA = world.heightAt(d.pos.x + lx * 1500, d.pos.z + lz * 1500), hB = world.heightAt(d.pos.x - lx * 1500, d.pos.z - lz * 1500);
+        if (Math.abs(hA - hB) > 150 && Math.random() < 0.7) d.side = hA < hB ? 1 : -1;   // break towards the lower terrain
+      }
+      const r = Math.random();
+      const vy = r < 0.22 * D.jink && d.V > 210 ? 0.85 : agl > 500 ? -0.45 : rnd(-0.1, 0.25);
+      d.jink.set(lx * d.side, vy, lz * d.side);
+    }
+    _des.copy(d.jink).normalize(); climbOk = d.jink.y > 0.8;
+  } else {   // EXTEND: unload nose-low away from the player
+    const hl = Math.hypot(rel.x, rel.z) || 1;
+    _des.set(-rel.x / hl, -0.12, -rel.z / hl).normalize();
+  }
+  // energy: no zoom climbs when slow (vertical pulls in DEFENSIVE are only started when fast)
+  const hl = Math.hypot(_des.x, _des.z), maxClimb = THREE.MathUtils.clamp((d.V - DF_VMIN) / 60, 0.1, 0.9);
+  if (!climbOk && hl > 1e-3 && _des.y > maxClimb) { _des.y = maxClimb; _des.normalize(); }
+  // map limits: steer back towards the centre
+  const lx = world.WM / 2 - 2500, lz = world.DM / 2 - 2500;
+  if (Math.abs(d.pos.x) > lx) _des.x -= Math.sign(d.pos.x) * (Math.abs(d.pos.x) - lx) / 600;
+  if (Math.abs(d.pos.z) > lz) _des.z -= Math.sign(d.pos.z) * (Math.abs(d.pos.z) - lz) / 600;
+  _des.normalize();
+  // terrain look-ahead (1.2–6 s along the current velocity): required climb gradient
+  let need = -9;
+  for (let i = 1; i <= 5; i++) {
+    const t = i * 1.2, x = d.pos.x + d.vel.x * t, z = d.pos.z + d.vel.z * t;
+    const g = (world.heightAt(x, z) + LOOK_AGL - d.pos.y) / (d.V * t);
+    if (g > need) need = g;
+  }
+  const gNow = (world.heightAt(d.pos.x, d.pos.z) + LOOK_AGL - d.pos.y) / (d.V * 1.2);
+  if (gNow > need) need = gNow;
+  const dh = Math.hypot(_des.x, _des.z);
+  if (need > -1 && _des.y < need * dh) {
+    _des.y = Math.min(need, 3) * Math.max(dh, 0.3); _des.normalize();
+    if (need > f.y + 0.05) nMax = Math.max(nMax, 8.5);   // terrain: emergency pull
+  }
+  // G-limited rotation of the flight direction
+  const c = THREE.MathUtils.clamp(f.dot(_des), -1, 1), ang = Math.acos(c);
+  const om = Math.min(ang * 2.4, nMax * 9.81 / d.V);
+  if (ang > 1e-4) {
+    _ax.crossVectors(f, _des); let al = _ax.length();
+    if (al < 1e-4) { _ax.set(-f.z, 0, f.x); al = _ax.length() || 1; }   // reversal: turn horizontally
+    _ax.divideScalar(al); f.applyAxisAngle(_ax, Math.min(om * dt, ang)).normalize();
+  }
+  d.n = om * d.V / 9.81;
+  d.V += (DF_THRUST * thr - DF_DRAG * d.V * d.V - 9.81 * f.y - DF_IND * Math.max(0, d.n - 1) - brake) * dt;
+  d.V = THREE.MathUtils.clamp(d.V, DF_VMIN, DF_VMAX);
+  d.lowE = d.V < 178 && d.n > 2.5 ? d.lowE + dt : Math.max(0, d.lowE - dt);   // slow AND bleeding energy in a hard turn
+  d.vel.copy(f).multiplyScalar(d.V);
+  d.pos.addScaledVector(d.vel, dt);
+  // hard limits: floor 120 m AGL, map border
+  const fl = world.heightAt(d.pos.x, d.pos.z) + MIN_AGL;
+  if (d.pos.y < fl) { d.pos.y = fl; if (f.y < 0.05) { f.y = 0.05; f.normalize(); d.vel.copy(f).multiplyScalar(d.V); } }
+  const bx = world.WM / 2 - 600, bz = world.DM / 2 - 600;
+  d.pos.x = THREE.MathUtils.clamp(d.pos.x, -bx, bx); d.pos.z = THREE.MathUtils.clamp(d.pos.z, -bz, bz);
+  d.vy = d.vel.y;
+}
+
+// ---- drone cannon: short bursts, pooled HDR tracers; hits are rolled at firing time and must still find the player
+const tracers = [];
+let trIdx = 0;
+function dfGuns(d, dt) {
+  const P = ctx.plane, D = diff();
+  if (d.burstCd > 0) d.burstCd -= dt;
+  const rel = _t1.copy(P.pos).sub(d.pos), dist = rel.length(), tof = dist / BUL_V;
+  const aim = _t2.copy(P.vel).sub(d.vel).multiplyScalar(tof).add(rel), cs = aim.dot(d.fdir) / aim.length();
+  const can = d.ai === AI_ENGAGE && d.evadeT <= 0 && d.los && dist < GUN_R && dist > 60 && P.alive;
+  if (d.burst > 0) {
+    if (!can || cs < GUN_KEEP_COS) { d.burst = 0; d.rwrInfo.guns = false; return; }
+    d.burst -= dt; d.tracerT -= dt;
+    while (d.tracerT <= 0) { d.tracerT += 1 / TRACER_RATE; fireTracer(d, dist, tof, cs, D); }
+    if (d.burst <= 0) d.rwrInfo.guns = false;
+  } else if (can && cs > GUN_COS && d.burstCd <= 0) {
+    d.burst = rnd(D.burst[0], D.burst[1]); d.tracerT = 0; d.burstCd = d.burst + rnd(D.cd[0], D.cd[1]); d.rwrInfo.guns = true;
+    aiStats.bursts++; d.shots++;
+    if (d.shots === 1 || aiLog.length < 200) logAi(d, d.ai, d.ai, 'guns', dist);
+    if (!ctx.audio.at) { const cd = ctx.camera.position.distanceTo(d.pos); if (cd < 3000) ctx.audio.burst(d.burst, 700, 'bandpass', 0.3 * (1 - cd / 3000)); }
+  }
+}
+function fireTracer(d, dist, tof, cs, D) {
+  const P = ctx.plane, tr = tracers[trIdx]; trIdx = (trIdx + 1) % tracers.length;
+  aiStats.rounds++;
+  if ((d.roundN = (d.roundN + 1) % 3) === 0) ctx.audio.at?.(d.pos, 'impact', 0.5);   // distant cannon
+  // hit probability: range, the player's turn rate (hard manoeuvring defeats the gun), aim error
+  const off = Math.acos(Math.min(1, cs)) / (4 * DEG);
+  const pr = D.acc * THREE.MathUtils.clamp((GUN_R - dist) / (GUN_R - 200), 0.15, 1) / (1 + (pOmega / 0.14) ** 2) * THREE.MathUtils.clamp(1 - 0.6 * off, 0.3, 1);
+  tr.hit = Math.random() < pr;
+  tr.hp.copy(P.pos).addScaledVector(P.vel, tof);   // where the player will be (constant velocity)
+  _t3.copy(tr.hp);
+  if (!tr.hit) {   // miss: pass 6–35 m beside the predicted point
+    _ax.set(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(6, 35)); _t3.add(_ax);
+  }
+  tr.m.position.copy(d.pos).addScaledVector(d.fdir, 7);
+  tr.v.copy(_t3).sub(tr.m.position).divideScalar(Math.max(tof, 0.05));   // reaches the aim point after tof
+  tr.m.quaternion.setFromUnitVectors(NEGZ, _ax.copy(tr.v).normalize());
+  tr.m.visible = true; tr.age = 0; tr.hitT = tof; tr.life = 1.6; tr.on = true; tr.src = d;
+}
+function updateTracers(dt) {
+  const P = ctx.plane, world = ctx.world;
+  for (const tr of tracers) {
+    if (!tr.on) continue;
+    tr.age += dt; tr.m.position.addScaledVector(tr.v, dt);
+    if (tr.hit && tr.age >= tr.hitT) {
+      tr.hit = false;
+      if (P.alive && P.pos.distanceTo(_t3.copy(tr.hp).addScaledVector(P.vel, tr.age - tr.hitT)) < HIT_TOL) {
+        const D = diff(), amt = Math.round(rnd(D.dmg[0], D.dmg[1]));
+        aiStats.hits++; aiStats.dmg += amt;
+        ctx.player?.damage?.(amt, 'drone gun', tr.m.position);
+        for (let i = 0; i < 8 * partQ + 2; i++) emit(simT, P.pos.x, P.pos.y, P.pos.z, P.vel.x * 0.6 + rnd(-25, 25), P.vel.y * 0.6 + rnd(-25, 25), P.vel.z * 0.6 + rnd(-25, 25), rnd(0.2, 0.45), 1.4, 0.4, 0.9, 0.9, 0.9, 1, 1, 0.3, 3);
+        if (ctx.audio.at) ctx.audio.at(P.pos, 'impact', 0.9); else ctx.audio.burst(0.08, 2200, 'bandpass', 0.35);
+        tr.on = false; tr.m.visible = false; continue;
+      }
+    }
+    if (tr.age > tr.life || tr.m.position.y < world.heightAt(tr.m.position.x, tr.m.position.z)) { tr.on = false; tr.m.visible = false; }
+  }
+}
+function clearTracers() { for (const tr of tracers) { tr.on = false; tr.m.visible = false; } }
+
 function placeDrone(d, th) {
-  d.th = th; d.alive = true; d.hp = 5; d.falling = false; d.boost = 1; d.salvo = 0;
+  d.th = th; d.alive = true; d.hp = DRONE_HP; d.falling = false; d.boost = 1; d.salvo = 0;
   d.flares = FLARE_MAX; d.flareRegen = 0; d.reactT = -1; d.evadeT = 0; d.rejoin = false; d.threat = null; d.off.set(0, 0, 0); d.off0.set(0, 0, 0); d.offV.set(0, 0, 0); d.offT = 1e9; d.vy = 0;
   d.warnT = rnd(2.2, 3.6); d.slow = rnd(0, 0.45);   // per-drone "pilot": warning time before impact, extra reaction delay
+  aiOff(d); d.spdX = 0; d.engCd = rnd(3, 8); d.los = false; d.losLost = 0; d.bail = false; d.burstCd = 0; d.shots = 0;
   d.target.alive = true; d.g.visible = true; d.g.rotation.set(0, 0, 0);
   curveXZ(d, th, _a); curveXZ(d, th + 0.01 * d.dir, _b);
   d.pos.set(_a.x, Math.max(d.alt, ctx.world.heightAt(_a.x, _a.z) + 350), _a.z);
@@ -547,16 +793,22 @@ function spawnDrones() {
   for (const P of PATROLS) {
     const c = ctx.world.place(P.at).p;
     const g = buildDroneMesh(); droneGroup.add(g);
-    const cx = c.x + P.dx, cz = c.z + P.dz;
-    const d = { ...P, cx, cz, alt: ctx.world.heightAt(cx, cz) + P.agl, g, pos: g.position, vel: new V3(), pv: new V3(), acc: new V3(), fv: new V3(),
+    const cx = c.x + P.dx, cz = c.z + P.dz, idx = drones.length;
+    const d = { ...P, idx, cx, cz, alt: ctx.world.heightAt(cx, cz) + P.agl, g, pos: g.position, vel: new V3(), pv: new V3(), acc: new V3(), fv: new V3(),
       evDir: new V3(), off: new V3(), off0: new V3(), offV: new V3(),
-      ph: Math.random() * 6, spin: 0, respawnT: 0, smokeT: 0 };
+      ph: Math.random() * 6, spin: 0, respawnT: 0, smokeT: 0, dmgSmokeT: 0,
+      // dogfight
+      ai: AI_PATROL, aiT: idx * 0.083, aiTime: 0, fdir: new V3(0, 0, -1), V: P.speed, n: 1, lowE: 0, role: 0, side: 1,
+      jink: new V3(), jinkT: 0, safeT: 0, extendT: 0, burst: 0, tracerT: 0, roundN: 0, rwrOn: false, rwrId: 'drone' + idx };
+    d.rwrInfo = { pos: d.pos, vel: d.vel, kind: 'drone', state: 'lock', guns: false };
     d.target = { pos: g.position, vel: d.vel, radius: 10, alive: true, kind: 'drone', hit: src => damageDrone(d, src) };
     placeDrone(d, Math.random() * 6.28);
     drones.push(d); ctx.targets.push(d.target);
   }
 }
 function clearDrones() {
+  for (const d of drones) aiOff(d);
+  nAtk = 0; clearTracers();
   for (let i = ctx.targets.length - 1; i >= 0; i--) if (ctx.targets[i].kind === 'drone') ctx.targets.splice(i, 1);
   droneGroup.clear(); drones.length = 0;
   for (const b of debris) { b.life = 0; b.m.visible = false; }
@@ -564,8 +816,15 @@ function clearDrones() {
 function damageDrone(d, src) {
   if (!d.alive) return;
   d.hp -= src === 'missile' ? 99 : 1;
-  if (d.hp > 0) { ctx.fx.explode(d.pos, 6, 5, 0xffdd88, 25); return; }
+  if (d.hp > 0) {   // cannon hit: sparks + a puff, the drone now smokes (see updateDrones) and wants to fight back
+    ctx.fx.explode(d.pos, 6, 5, 0xffdd88, 25);
+    emit(simT, d.pos.x, d.pos.y, d.pos.z, 0, 2, 0, 2.5, 4, 16, 0.2, 0.19, 0.18, 0.7, 0.6, 0.2, 1);
+    d.engCd = 0; tlog('drone', d.idx, 'hit by', src, 'hp', d.hp);
+    return;
+  }
   d.alive = false; d.target.alive = false; d.falling = true; kills++; tlog('drone killed by', src);
+  if (d.ai !== AI_PATROL) logAi(d, d.ai, AI_PATROL, 'killed', 0);
+  aiOff(d);
   d.fv.copy(d.vel).multiplyScalar(0.7); d.spin = rnd(2, 5) * (Math.random() < 0.5 ? -1 : 1);
   boom(d.pos, src === 'missile' ? 1.3 : 1);
   for (let i = 0, n = 0; i < debris.length && n < 7; i++) {
@@ -577,8 +836,32 @@ function damageDrone(d, src) {
   ctx.audio.tone(520, 880, 0.18, 0.1, 'triangle');
   ctx.showMsg(`<span style="font-size:26px">Drone destroyed · ${kills}</span>`, 1.5);
 }
+// orientation: coordinated turn (up = lateral accel + gravity); k = acceleration smoothing rate
+function orientDrone(d, dt, k) {
+  _a.copy(d.vel).sub(d.pv).divideScalar(dt); d.pv.copy(d.vel);
+  d.acc.lerp(_a, 1 - Math.exp(-dt * k));
+  if (!Number.isFinite(d.acc.x + d.acc.y + d.acc.z)) { if (!aiStats.nan) tlog('drone acc NaN', d.idx, AI_NAME[d.ai], dt, d.vel.x, d.pv.x); d.acc.set(0, 0, 0); aiStats.nan++; }
+  _f.copy(d.vel).normalize();
+  _u.copy(d.acc); _u.y += 9.81; _u.addScaledVector(_f, -_u.dot(_f));
+  if (_u.lengthSq() < 4) { _u.set(0, 1, 0).applyQuaternion(d.g.quaternion); _u.addScaledVector(_f, -_u.dot(_f)); }   // ~0 g (pushover / vertical): keep the current up
+  if (!(_u.lengthSq() > 1e-6)) { _u.set(0, 1, 0).addScaledVector(_f, -_f.y); if (!(_u.lengthSq() > 1e-6)) _u.set(1, 0, 0); }
+  _u.normalize();
+  _r.crossVectors(_f, _u); _u.crossVectors(_r, _f);
+  _m4.makeBasis(_r, _u, _e.copy(_f).negate()); _q.setFromRotationMatrix(_m4);
+  const gq = d.g.quaternion;
+  if (!Number.isFinite(gq.x + gq.y + gq.z + gq.w)) { if (!aiStats.nan) tlog('drone quat NaN', d.idx, AI_NAME[d.ai]); gq.copy(_q); aiStats.nan++; }
+  gq.slerp(_q, 1 - Math.exp(-dt * 2 * k));
+}
 function updateDrones(dt) {
-  const world = ctx.world;
+  if (!(dt > 0)) return;
+  const world = ctx.world, P = ctx.plane;
+  // player state shared by all drones: alive in the air, and its smoothed velocity-vector turn rate (rad/s)
+  const pOk = DF_ON && (ctx.game.mode === 'free' || ctx.game.mode === 'combat') && P.alive && !P.onGround;
+  if (P.alive && P.vel.lengthSq() > 100) {
+    _t1.copy(P.vel).normalize();
+    if (pdOk) pOmega += (Math.acos(THREE.MathUtils.clamp(_t1.dot(_pd), -1, 1)) / dt - pOmega) * (1 - Math.exp(-dt / 0.3));
+    _pd.copy(_t1); pdOk = true;
+  } else pdOk = false;
   for (const d of drones) {
     if (!d.alive) {
       if (d.falling) {
@@ -623,10 +906,26 @@ function updateDrones(dt) {
     const evading = d.evadeT > 0;
     d.boost += ((evading ? 1.35 : 1) - d.boost) * (1 - Math.exp(-dt * 1.5));
     if (d.salvo > 0 && (d.salvoT -= dt) <= 0) { spawnFlare(d); d.salvo--; d.salvoT = rnd(0.16, 0.3); }
+    // damage smoke: light grey trail after one cannon hit, dark and denser after two
+    if (d.hp < DRONE_HP && (d.dmgSmokeT -= dt) <= 0) {
+      const heavy = d.hp <= 1, k = heavy ? 0.1 : 0.32;
+      d.dmgSmokeT = (heavy ? 0.035 : 0.07) / partQ;
+      emit(simT, d.pos.x, d.pos.y, d.pos.z, rnd(-1.5, 1.5), rnd(-1, 2), rnd(-1.5, 1.5), rnd(2.5, 4), heavy ? 3 : 2, rnd(12, 20), k, k * 0.97, k * 0.94, heavy ? 0.7 : 0.4, heavy ? 0.4 : 0, 0.15, 0.8);
+    }
 
-    // ---- movement
+    // ---- dogfight AI
+    if (DF_ON) aiThink(d, dt, pOk);
+    if (d.ai !== AI_PATROL) {
+      dfMove(d, dt); dfGuns(d, dt);
+      const agl = d.pos.y - world.heightAt(d.pos.x, d.pos.z); if (agl < aiStats.minAgl) aiStats.minAgl = agl;
+      orientDrone(d, dt, 6);
+      continue;
+    }
+
+    // ---- movement (patrol)
     let nx, nz, ny, vyT = 0;
-    const spd = d.speed * d.boost;
+    d.spdX *= Math.exp(-dt * 0.35);   // speed left over from a dogfight fades out
+    const spd = d.speed * d.boost + d.spdX;
     if (evading || d.rejoin) {
       // free steering: turn the horizontal heading towards the wanted direction with a g-limit
       let wx, wz, handover = false;
@@ -677,18 +976,12 @@ function updateDrones(dt) {
     }
     d.vy += THREE.MathUtils.clamp(vyT - d.vy, -18 * dt, 18 * dt);   // vertical speed changes smoothly (< 2 G) between flight modes
     ny = d.pos.y + d.vy * dt;
-    const floor = world.heightAt(nx, nz) + 80;
+    const floor = world.heightAt(nx, nz) + MIN_AGL;
     if (ny < floor) { ny = floor; d.vy = Math.max(d.vy, (ny - d.pos.y) / dt); }
     d.vel.set((nx - d.pos.x) / dt, (ny - d.pos.y) / dt, (nz - d.pos.z) / dt);
     d.pos.set(nx, ny, nz);
-    // orientation: coordinated turn (up = lateral accel + gravity)
-    _a.copy(d.vel).sub(d.pv).divideScalar(dt); d.pv.copy(d.vel);
-    d.acc.lerp(_a, 1 - Math.exp(-dt * 2.5));
-    _f.copy(d.vel).normalize();
-    _u.copy(d.acc); _u.y += 9.81; _u.addScaledVector(_f, -_u.dot(_f)).normalize();
-    _r.crossVectors(_f, _u); _u.crossVectors(_r, _f);
-    _m4.makeBasis(_r, _u, _e.copy(_f).negate()); _q.setFromRotationMatrix(_m4);
-    d.g.quaternion.slerp(_q, 1 - Math.exp(-dt * 5));
+    if (pOk) { const agl = ny - world.heightAt(nx, nz); if (agl < aiStats.minAgl) aiStats.minAgl = agl; }
+    orientDrone(d, dt, 2.5);
   }
   for (const b of debris) {
     if (b.life <= 0) continue;
@@ -703,13 +996,13 @@ function updateDrones(dt) {
 // =====================================================================
 // Target selection + lock-on seeker.
 // The player selects a target (Tab / Shift+Tab through the nearby-target list, Y = target nearest the gun cross).
-// With nothing selected, the seeker auto-selects whatever enters its 25° cone closest to the boresight.
+// With nothing selected, the seeker auto-selects whatever enters its 30° cone closest to the boresight.
 // A selection is never switched automatically; it is only dropped when the target dies / goes out of list range
 // (or, for an auto-selection, leaves the cone). Lock builds up (~1 s) only while the selected target is inside
 // the seeker cone, within range and in terrain line of sight.
 // =====================================================================
-const LIST_RANGE = 10000, LIST_N = 6;
-const tlist = [], tkey = [];   // nearby targets: drones first, then by distance
+const LIST_RANGE = 12000, LIST_N = 6;
+const tlist = [], tkey = [];   // targets in view (on screen, in front of the jet, terrain LOS), by angle off the nose
 function losClear(a, b, d) {
   const n = Math.min(40, Math.max(4, Math.ceil(d / 150))), h = ctx.world.heightAt;
   for (let i = 1; i < n; i++) {
@@ -718,13 +1011,22 @@ function losClear(a, b, d) {
   }
   return true;
 }
+// on screen: in front of the camera and inside its frustum (NDC), and in front of the jet
+function onScreen(pos) {
+  const cam = ctx.camera, pl = ctx.plane;
+  if ((pos.x - pl.pos.x) * pl.fwd.x + (pos.y - pl.pos.y) * pl.fwd.y + (pos.z - pl.pos.z) * pl.fwd.z <= 0) return false;
+  _sv.copy(pos).applyMatrix4(cam.matrixWorldInverse); if (_sv.z >= 0) return false;
+  _sv.applyMatrix4(cam.projectionMatrix);
+  return Math.abs(_sv.x) <= 1 && Math.abs(_sv.y) <= 1;
+}
 function buildList() {
-  const p = ctx.plane.pos;
+  const { plane } = ctx, p = plane.pos;
   tlist.length = 0; tkey.length = 0;
   for (const tg of ctx.targets) {
     if (!tg.alive) continue;
-    const d = tg.pos.distanceTo(p); if (d > LIST_RANGE) continue;
-    const k = d + (tg.kind === 'drone' ? 0 : 1e6);
+    const d = tg.pos.distanceTo(p); if (d > LIST_RANGE || d < 40) continue;
+    if (!onScreen(tg.pos) || !losClear(p, tg.pos, d)) continue;
+    const k = -_a.copy(tg.pos).sub(p).dot(plane.fwd) / d;   // −cos(angle off the nose): closest to the gun cross first
     let i = tlist.length; tlist.push(tg); tkey.push(k);
     while (i > 0 && tkey[i - 1] > k) { tlist[i] = tlist[i - 1]; tkey[i] = tkey[i - 1]; i--; }
     tlist[i] = tg; tkey[i] = k;
@@ -748,7 +1050,7 @@ function dropLock(sound) {
   lock.tgt = null; lock.t = 0; lock.locked = false; lock.manual = false; lock.vis = false;
 }
 const selOk = () => { const g = ctx.game; return g.mode && !g.paused && canUse(); };
-// Tab / Shift+Tab: next / previous entry of the target list
+// Tab / Shift+Tab: next / previous entry of the target list (only targets in view, ordered by angle off the nose)
 function cycleTarget(dir) {
   if (!selOk()) return;
   buildList();
@@ -787,7 +1089,7 @@ function updateLock(dt) {
         if (!vis && !lock.manual) dropLock(false);            // auto-selection left the cone: free the seeker again
       }
     }
-    if (!lock.tgt) {   // auto-acquire: the target in the 25° cone closest to the boresight
+    if (!lock.tgt) {   // auto-acquire: the target in the 30° cone closest to the boresight
       let best = null, bc = SEEK_COS;
       for (const t of tlist) { const c = seekerCos(t); if (c >= bc) { bc = c; best = t; } }
       if (best) setLock(best, false);
@@ -853,7 +1155,7 @@ function drawHud(hx, w, h) {
   const bore = proj(_a.copy(plane.pos).addScaledVector(plane.fwd, 2000), w, h);
   if (!bore.behind) {
     hx.globalAlpha = lock.locked ? 0.5 : 0.6; hx.setLineDash([6, 8]);
-    hx.beginPath(); hx.arc(bore.x, bore.y, focal * Math.tan(25 * DEG), 0, 7); stroke2(hx, lock.locked ? HS.red : HS.dim, 1.2);
+    hx.beginPath(); hx.arc(bore.x, bore.y, focal * Math.tan(30 * DEG), 0, 7); stroke2(hx, lock.locked ? HS.red : HS.dim, 1.2);
     hx.setLineDash([]); hx.globalAlpha = 1;
   }
   // thin boxes around other targets in range; list members carry their list number (balloons a little dimmer than drones)
@@ -863,9 +1165,9 @@ function drawHud(hx, w, h) {
     const d = t.pos.distanceTo(plane.pos); if (d > LIST_RANGE) continue;
     const s = proj(t.pos, w, h); if (s.behind || s.x < 0 || s.x > w || s.y < 0 || s.y > h) continue;
     const r = Math.max(6, t.radius * focal / s.dist * 1.2), drone = t.kind === 'drone';
-    hx.globalAlpha = drone ? 1 : 0.65;
-    hx.beginPath(); hx.rect(s.x - r, s.y - r, 2 * r, 2 * r); stroke2(hx, HS.amber, 1);
     let li = -1; for (let k = 0; k < nList; k++) if (tlist[k] === t) li = k;
+    hx.globalAlpha = li < 0 ? 0.3 : drone ? 1 : 0.65;   // not selectable (terrain in the way / beyond the list): greyed
+    hx.beginPath(); hx.rect(s.x - r, s.y - r, 2 * r, 2 * r); stroke2(hx, li < 0 ? HS.dim : HS.amber, 1);
     if (li >= 0) text2(hx, `${li + 1}`, s.x + r + 7, s.y - r + 4, HS.amber);
     if (drone) text2(hx, `${(d / 1000).toFixed(1)}`, s.x, s.y + r + 12, HS.amber);
     hx.globalAlpha = 1;
@@ -888,7 +1190,7 @@ function drawHud(hx, w, h) {
       } else {
         brackets(hx, s.x, s.y, r, Math.max(5, r * 0.45)); stroke2(hx, col, 2.2);
         hx.font = `700 13px ${HS.font}`;
-        text2(hx, `${KIND_NAME[tg.kind] || String(tg.kind).toUpperCase()} ${(d / 1000).toFixed(1)} KM`, s.x, s.y - r - 8, col);
+        text2(hx, `${KIND_NAME[tg.kind] || String(tg.name || tg.kind).toUpperCase()} ${(d / 1000).toFixed(1)} KM`, s.x, s.y - r - 8, col);
         if (lock.vis) {   // locking: diamond rotates and shrinks onto the target
           const p = Math.min(1, lock.t / LOCK_TIME), rr = 70 + (r * 1.25 - 70) * p;
           hx.save(); hx.translate(s.x, s.y); hx.rotate(p * Math.PI * 1.5);
@@ -925,7 +1227,7 @@ function drawHud(hx, w, h) {
     hx.textAlign = 'right'; hx.font = `700 11px ${HS.font}`;
     text2(hx, 'TAB/⇧TAB · Y', x0 + bw - 14, y0, HS.dim);
     hx.font = `700 12px ${HS.font}`;
-    if (!nList) { hx.textAlign = 'left'; text2(hx, 'NONE IN RANGE', x0, y0 + rowH, HS.dim); }
+    if (!nList) { hx.textAlign = 'left'; text2(hx, 'NONE IN VIEW', x0, y0 + rowH, HS.dim); }
     for (let k = 0; k < nList; k++) {
       const t = tlist[k], y = y0 + (k + 1) * rowH, sel = t === tg, drone = t.kind === 'drone';
       const col = sel && lock.locked ? HS.red : HS.amber;
@@ -934,7 +1236,7 @@ function drawHud(hx, w, h) {
       const d = t.pos.distanceTo(plane.pos);
       hx.textAlign = 'left';
       if (sel) text2(hx, '▶', x0, y, col);
-      text2(hx, `${k + 1} ${KIND_NAME[t.kind] || String(t.kind).toUpperCase()}`, x0 + 12, y, col);
+      text2(hx, `${k + 1} ${KIND_NAME[t.kind] || String(t.name || t.kind).toUpperCase()}`, x0 + 12, y, col);
       hx.textAlign = 'right';
       text2(hx, `${(d / 1000).toFixed(1)} KM`, x0 + bw - 28, y, col);
       if (sel && lock.locked) text2(hx, '◆', x0 + bw - 12, y, col);
@@ -992,7 +1294,7 @@ function resetAll(mode) {
   for (const f of flares) f.alive = false;
   for (const s of fxSprites) s.sp.visible = false;
   clearParticles();
-  if (mode === 'free') spawnDrones(); else clearDrones();
+  if (mode === 'free' || mode === 'combat') spawnDrones(); else clearDrones();
   document.activeElement?.blur?.();
 }
 
@@ -1010,6 +1312,9 @@ export async function init() {
   for (let i = 0; i < 48; i++) flares.push({ pos: new V3(), vel: new V3(), alive: false, kind: 'flare', radius: 3, life: 0, smokeT: 0, hit() {} });
   const debGeo = new THREE.BoxGeometry(1, 1, 1);
   for (let i = 0; i < 28; i++) { const m = new THREE.Mesh(debGeo, i % 3 ? MAT.dDark : MAT.dOrange); m.visible = false; ctx.scene.add(m); debris.push({ m, v: new V3(), w: new V3(), life: 0, smokeT: 0 }); }
+  // drone cannon tracers (HDR orange-red -> bloom)
+  const trGeo = new THREE.BoxGeometry(0.4, 0.4, 22), trMat = new THREE.MeshBasicMaterial({ color: hdr(1.0, 0.42, 0.12, 7), fog: false });
+  for (let i = 0; i < 64; i++) { const m = new THREE.Mesh(trGeo, trMat); m.visible = false; m.frustumCulled = false; ctx.scene.add(m); tracers.push({ m, v: new V3(), hp: new V3(), age: 0, hitT: 0, life: 0, hit: false, on: false, src: null }); }
   for (let i = 0; i < 12; i++) {
     const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
     sp.visible = false; ctx.scene.add(sp); fxSprites.push({ sp, t: 0, max: 1, kind: 'flash', size: 1 });
@@ -1028,8 +1333,8 @@ export async function init() {
     style();   // amber = selected / locking, red = locked (colours from hud.js via ctx.hudStyle)
     return `<span class="k">MSL</span>${stock}/${MAX_STOCK} ${lock.locked ? `<b style="color:${HS.red}">LOCK</b>` : lock.tgt ? `<b style="color:${HS.amber}">${lock.vis ? '…' : 'SEL'}</b>` : ''}`;
   });
-  ctx.statHooks.push(() => ctx.game.mode === 'free' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
-  ctx.missiles = { fire, boom, drones, missiles, lock };   // debug handle
+  ctx.statHooks.push(() => ctx.game.mode === 'free' || ctx.game.mode === 'combat' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
+  ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock, ai: { log: aiLog, stats: aiStats, names: AI_NAME, tracers, attackers: () => nAtk } };   // debug handle
 }
 
 export function update(dt, now) {
@@ -1068,6 +1373,7 @@ function sim(dt) {
   for (const m of missiles) if (m.alive) updateMissile(m, dt);
   updateFlares(dt);
   updateDrones(dt);
+  updateTracers(dt);
 
   if (TEST && plane.alive) {
     testT += dt;

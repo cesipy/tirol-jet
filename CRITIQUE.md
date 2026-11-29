@@ -214,6 +214,40 @@ The smoke test now reads the optional-module list from main.js itself.
   mood*. Keep the terrain exposure, and deepen the zenith towards indigo (`zenith ≈ [0.03, 0.05, 0.16]`). Tint the cloud deck
   rose/grey with a darker underside away from the sun, and keep the bright band low on the western horizon only.
 
+## Re-test 3 (12:59): unit 43/44 (1 skip) · smoke 49/49, all green
+
+## Re-test 4: consolidated (15:32): unit 44 pass / 1 skip · smoke 49/49 · RESULT: PASS
+
+Rendered headless on the M1 GPU (ANGLE/Metal) at 1024×640. All 9 optional modules except `photostream` (listed in main.js, not
+written yet) are present: graphics, buildings, trees, missiles, effects, environment, bombs, water.
+
+**Fixed since re-test 2**
+- **B3** index.html: boarding passes and the kneeboard now say **RWY 08**, matching the spawn heading 082°.
+- **B4** index.html: the kneeboard lists V (bomb + CCIP), X/Enter, Tab/⇧Tab and Y, and has a **graphics-quality selector**
+  (GRAFIK: MITTEL) (`01-menu.png`).
+- **U7** bombs.js: impacts now read well, with debris streaks, smoke columns and a burning wreck (`23-bomb-impact.png`).
+- Performance (perf.js): terrain LOD, deferred buildings/trees, quality presets. Spawn frame **8.4 ms GPU** at 1024×640
+  (7.7 scene + 0.7 post). Post-processing dropped from 2.0 to 0.7 ms. All scenes 4.8–8.9 ms. Load 3.6 s, steady 60 fps.
+
+**Still open**
+| # | Sev | Owner | Item |
+|---|---|---|---|
+| B2 | **P1** | flight.js | Crash still has **no visible fireball** (`06-crash.png`). `crash()` still calls the legacy `ctx.fx.explode` (flight.js:374). Call `ctx.missiles?.boom?.(plane.pos, 2.5, true)` or the bombs.js detonation effect instead, and leave a burning wreck for the respawn delay |
+| V1 | **P1** | flight.js / graphics.js | **Runway still invisible**: brown smear, no tarmac, markings or lights (`10-runway-start.png`). The game *starts* there |
+| U1 | **P1** | hud.js / missiles.js | Lock clutter: "DRONE 15.5" on top of "HALL IN TIROL" next to "ABSAM", and target boxes everywhere (`20-missile-lock.png`). Needs a label-collision / priority pass |
+| G1 | **P1** | missiles.js / bombs.js | Nothing shoots back, so there is no tension. SAM sites should launch beatable missiles (RWR, flares, terrain masking) |
+| U4/G2 | P1 | main.js / flight.js | Free-mode respawn is still on the runway with the park brake set: ~20 s lost per crash |
+| U5 | P2 | main.js | Start banner over the boresight for 3 s (`10-runway-start.png`) |
+| Dusk | P2 | sky.js / graphics.js | "Dusk" reads as late afternoon: saturated blue zenith, white-lit cloud deck (`12-lowpass-absam.png`, `15-innsbruck-city-low.png`). Deepen the zenith towards indigo and darken the cloud undersides. Keep the terrain exposure |
+
+**New**
+| # | Sev | Owner | Item |
+|---|---|---|---|
+| N1 | **P1 perf** | water.js | Water is **one mesh with 0.77 M triangles in a single draw call** at the runway: more than all visible terrain (0.65 M). It is refined to ~14 m triangles everywhere, with no culling or LOD. Split it into ~1.5 km cells like buildings.js (frustum culling), and refine only near the camera (or 2 LODs: 14 m within 3 km, unrefined ear-clip beyond) |
+| N2 | P3 | index.html / hud.js | Place labels show through the menu backdrop ("GROSSER BETTELWURF" behind the title, `01-menu.png`). Hide `#labels` while the menu is open |
+| N3 | P3 | ARCHITECTURE.md | Undocumented ctx fields (from `unit/contract.test.mjs`): SPAWN, missionText, hudStyle, timeOfDay, sunLight, hemiLight, lastTurbAt, env, windAt, buildingHit, buildingTopAt, plus ctx.missiles/bombs/buildings/quality |
+| N4 | P3 | .gitignore (lead) | Add `tests/node_modules/` |
+
 ---
 
 ## Test suite (tests/)
@@ -232,5 +266,6 @@ tests/run.sh --swiftshader  # CPU rendering instead of the GPU (< 1 fps – load
   no phantom hits.
 - `unit/flight.test.mjs`: flightStep trim, G limit, roll rate, top speeds, stall, take-off, park brake, gear, landing, hard/belly
   landing, 5-min fuzz, cost.
+- `unit/contract.test.mjs`: optional modules export init/update and don't import main.js; reports undocumented ctx fields.
 - `smoke/smoke.mjs`: menu/free/race load without errors, non-trivial pixels, fps/draw calls/heap, controls (Shift, G, S, D, Space, X,
   V, T, C, Esc), crash + respawn, screenshot tour. ONE Chrome at a time, always closed.

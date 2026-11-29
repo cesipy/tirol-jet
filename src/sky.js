@@ -16,12 +16,17 @@ export const FOG = new THREE.Color(0xc4d8ea);         // legacy export: current 
 // Sky: zenith / horizon colours (sun side, anti-sun side) blended by air mass; mie = [HG strength, HG g, aureole, zenith glow];
 // belt = belt of Venus above the earth's shadow. cloud = cumulus [coverage, base m, thickness m, darkness];
 // cirrus = [coverage, height m]; hiSun = sunlight colour seen by high clouds (still lit after the ground sunset).
+// glow = sharpness of the sun-side horizon colour (1 = broad, 2 = confined to ~±50° around the sun); band = vertical fall-off of
+// the horizon haze into the zenith colour (1 = default, >1 = tighter band). Both default to 1 (see the map below the array).
 export const PRESETS = [
-  { name: 'Dusk', el: 2.6, az: 251, sun: [1.0, 0.42, 0.14], sunI: 1.45, hiSun: [1.25, 0.6, 0.35],
-    zenith: [0.026, 0.055, 0.125], horSun: [0.36, 0.17, 0.07], horAnti: [0.085, 0.10, 0.15], belt: [0.05, 0.028, 0.04],
-    mie: [0.45, 0.78, 0.3, 0.4], beta: [3.4e-5, 3.8e-5, 4.5e-5], base: 560, scale: 820,
-    ambSky: [0.19, 0.23, 0.33], ambGround: [0.055, 0.05, 0.045], light: [0.25, 1.6, 0.85, 0.5],
-    alpen: [0.55, 0.20, 0.22], cloud: [0.40, 2900, 1900, 0.5], cirrus: [0.3, 8500], night: 0.4, exposure: 1.05, env: 0.8 },
+  // Dusk = the dark "war-game" evening: sun 1.6° up (red, dim), indigo zenith, tight orange-red band round the sun fading through
+  // pink/mauve, copper clouds with dark bellies (cloud[3] = 1.6; keep < 2). Ambient is ~12 % lower than before, but the exposure is
+  // raised (1.05 -> 1.5) and the terrain's direct-sun gain (light[1]) compensates the dimmer sun, so the valley stays readable.
+  { name: 'Dusk', el: 1.6, az: 251, sun: [1.0, 0.30, 0.08], sunI: 0.75, hiSun: [0.88, 0.35, 0.22],
+    zenith: [0.014, 0.020, 0.070], horSun: [0.55, 0.15, 0.045], horAnti: [0.085, 0.075, 0.115], belt: [0.07, 0.035, 0.05],
+    mie: [0.5, 0.8, 0.25, 0.5], beta: [3.4e-5, 3.8e-5, 4.5e-5], base: 560, scale: 820, glow: 2.6, band: 1.9,
+    ambSky: [0.17, 0.20, 0.29], ambGround: [0.055, 0.05, 0.045], light: [0.25, 2.9, 0.9, 0.5],
+    alpen: [0.65, 0.20, 0.20], cloud: [0.40, 2900, 1900, 1.6], cirrus: [0.3, 8500], night: 0.4, exposure: 1.5, env: 1.05 },
   { name: 'Blue hour', el: -4.5, az: 262, sun: [1.0, 0.30, 0.10], sunI: 0.16, hiSun: [0.38, 0.11, 0.07],
     zenith: [0.010, 0.018, 0.046], horSun: [0.16, 0.06, 0.03], horAnti: [0.030, 0.036, 0.062], belt: [0.02, 0.012, 0.022],
     mie: [0.5, 0.7, 0.1, 0.3], beta: [3.2e-5, 3.6e-5, 4.4e-5], base: 560, scale: 850,
@@ -37,7 +42,7 @@ export const PRESETS = [
     mie: [0.45, 0.78, 0.3, 0.4], beta: [2.6e-5, 3.0e-5, 3.8e-5], base: 540, scale: 1000,
     ambSky: [0.20, 0.24, 0.33], ambGround: [0.07, 0.06, 0.045], light: [0.3, 1.45, 0.45, 0.5],
     alpen: [0.30, 0.12, 0.10], cloud: [0.40, 2950, 1800, 0.45], cirrus: [0.45, 8800], night: 0.06, exposure: 1.05, env: 1.0 },
-];
+].map(p => ({ glow: 1, band: 1, ...p }));
 
 // ---- shared atmosphere uniforms (the same objects are referenced by every material -> one update reaches all)
 const v3 = () => ({ value: new THREE.Vector3() });
@@ -50,6 +55,7 @@ export const ATM_UNIFORMS = {
   atmLight: { value: new THREE.Vector4() },    // terrain: wrap, direct-sun gain, alpenglow gain, object shadow floor
   atmCloud: { value: new THREE.Vector4() },    // cumulus coverage, base height, thickness, darkness
   atmCirrus: { value: new THREE.Vector4() },   // cirrus coverage, height, time (s), unused
+  atmShape: { value: new THREE.Vector4(1, 1, 0, 0) },   // haze glow sharpness towards the sun, horizon band exponent, unused x2
   atmShadowTex: { value: null }, atmShadowXf: { value: new THREE.Vector4() },
   atmNoise: { value: null }, atmHeightTex: { value: null },
 };
@@ -61,7 +67,7 @@ export const ATMOS_GLSL = /* glsl */`
 #define ATMOS_DEFINED
 #ifdef ATM_U
 uniform vec3 atmSun, atmSunCol, atmZenith, atmHorSun, atmHorAnti, atmBelt, atmBeta, atmAmbSky, atmAmbGround, atmAlpen, atmHiSun;
-uniform vec4 atmMie, atmParams, atmLight, atmCloud, atmCirrus, atmShadowXf;
+uniform vec4 atmMie, atmParams, atmLight, atmCloud, atmCirrus, atmShadowXf, atmShape;
 uniform sampler2D atmShadowTex, atmNoise, atmHeightTex;
 #else
 // fallback for materials that were compiled without the uniforms (default preset, static)
@@ -76,6 +82,7 @@ uniform sampler2D atmShadowTex, atmNoise, atmHeightTex;
 #define atmAmbGround ${fv(P0.ambGround)}
 #define atmMie vec4(${P0.mie.map(x => x.toFixed(4)).join(',')})
 #define atmParams vec4(${P0.base.toFixed(1)}, ${P0.scale.toFixed(1)}, ${P0.night.toFixed(3)}, 0.0)
+#define atmShape vec4(${P0.glow.toFixed(3)}, ${P0.band.toFixed(3)}, 0.0, 0.0)
 #endif
 float atmAz(vec3 rd) {   // 1 = towards the sun's azimuth, 0 = opposite
   float la = length(rd.xz), lb = length(atmSun.xz);
@@ -86,7 +93,8 @@ float atmHG(float mu, float g) { float g2 = g * g; return 0.0796 * (1.0 - g2) / 
 // Rayleigh phase (brighter towards and away from the sun) + Henyey-Greenstein Mie lobe in the reddened sunlight
 vec3 atmHaze(vec3 rd) {
   float mu = dot(rd, atmSun), az = atmAz(rd), m = max(mu, 0.0);
-  vec3 c = mix(atmHorAnti, atmHorSun, az * az * (3.0 - 2.0 * az)) * (0.8 + 0.2 * (1.0 + mu * mu));
+  float sa = atmShape.x == 1.0 ? az : pow(max(az, 1e-4), atmShape.x);   // glow sharpness: >1 keeps the sun-side colour near the sun
+  vec3 c = mix(atmHorAnti, atmHorSun, sa * sa * (3.0 - 2.0 * sa)) * (0.8 + 0.2 * (1.0 + mu * mu));
   return c + atmSunCol * (atmMie.x * atmHG(mu, atmMie.y) + atmMie.z * pow(m, 64.0));
 }
 // sky radiance without clouds; disc = 1 draws the HDR sun disc (0 for reflections / env map)
@@ -95,6 +103,7 @@ vec3 atmSky(vec3 rd, float disc) {
   // relative air mass along the view ray (Kasten-Young) -> optical thickness -> horizon brightening, no hard band
   float am = 1.0 / (h + 0.15 * pow(93.885 - degrees(acos(h)), -1.253));
   float hor = 1.0 - exp(-(am - 1.0) * 0.11);
+  if (atmShape.y != 1.0) hor = pow(max(hor, 0.0), atmShape.y);   // >1: tighter horizon band
   vec3 zen = atmZenith * (0.85 + 0.15 * (1.0 + mu * mu)) + atmSunCol * atmMie.w * 0.04 * atmHG(mu, 0.6);
   vec3 c = mix(zen, atmHaze(rd), hor);
   // belt of Venus over the earth's shadow, opposite the low sun
@@ -257,41 +266,76 @@ export function makeSkyMaterial(disc = 1, clouds = true) {
 }
 
 // ---- terrain sun-shadow: S(x,z) = height below which a point is shadowed by terrain (sweep along the sun azimuth)
-let shadowS = null, shadowTex = null, shadowHalf = null;
-function computeShadow() {
-  const w = ctx.world, W = w.W, H = w.H, h = w.hts, cell = w.cell;
-  if (!shadowS) {
-    shadowS = new Float32Array(W * H); shadowHalf = new Uint16Array(W * H);
-    shadowTex = new THREE.DataTexture(shadowHalf, W, H, THREE.RedFormat, THREE.HalfFloatType);
-    shadowTex.magFilter = shadowTex.minFilter = THREE.LinearFilter; shadowTex.generateMipmaps = false;
-    shadowTex.wrapS = shadowTex.wrapT = THREE.ClampToEdgeWrapping;
-    ATM_UNIFORMS.atmShadowTex.value = shadowTex;
+// The sweep (~1.3 M cells, ~15-30 ms in one go) is time-sliced: shadowStep() does ~SHADOW_SLICE_MS of it per frame into the
+// BACK buffer of a double buffer {S: Float32 for the CPU twin sunVisibility(), half: Uint16 + DataTexture for the shaders};
+// when the last line is done the buffers are swapped in one go, so readers never see a half-written map. A new sweep starts
+// only when the sun has moved more than SHADOW_MIN_MOVE since the one in use (plus once when a blend settles), never while
+// another is running.
+const SHADOW_SLICE_MS = 2, SHADOW_MIN_MOVE = 0.5 * DEG, SHADOW_NONE = -5000;
+const shadowBufs = [];                                   // [{ S, half, tex }, ...] double buffer, allocated by the first sweep
+let shadowS = null, shadowFront = -1, shadowJob = null;  // shadowS = Float32 map of the front buffer (read by sunVisibility)
+let shadowRowA = null, shadowRowB = null;                // running max(terrain, shadow) of the upstream line (ping-pong)
+const shadowSun = new THREE.Vector3();                   // sun direction the front map was computed for
+function shadowBegin() {
+  const w = ctx.world, W = w.W, H = w.H, sun = SUN_DIR, hx = Math.hypot(sun.x, sun.z);
+  if (!shadowBufs.length) {
+    for (let b = 0; b < 2; b++) {
+      const half = new Uint16Array(W * H), tex = new THREE.DataTexture(half, W, H, THREE.RedFormat, THREE.HalfFloatType);
+      tex.magFilter = tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
+      tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+      shadowBufs.push({ S: new Float32Array(W * H), half, tex });
+    }
+    shadowRowA = new Float32Array(Math.max(W, H)); shadowRowB = new Float32Array(Math.max(W, H));
     ATM_UNIFORMS.atmShadowXf.value.set(1 / w.WM, 1 / w.DM, 0.5, 0.5);
   }
-  const S = shadowS, hx = Math.hypot(SUN_DIR.x, SUN_DIR.z);
-  if (SUN_DIR.y <= 0.002 || hx < 1e-4) S.fill(SUN_DIR.y <= 0.002 ? 9000 : -5000);
+  const bi = shadowFront === 0 ? 1 : 0, job = { bi, buf: shadowBufs[bi], sun: sun.clone(), fill: null, t: 0 };
+  if (sun.y <= 0.002 || hx < 1e-4) job.fill = sun.y <= 0.002 ? 9000 : SHADOW_NONE;   // sun set: all shadow; straight overhead: none
   else {
-    const tanEl = SUN_DIR.y / hx, sx = SUN_DIR.x / hx, sz = SUN_DIR.z / hx, NONE = -5000;
-    const xMajor = Math.abs(sx) >= Math.abs(sz);
-    // step one cell along the major axis towards the sun; fractional step along the minor axis
-    const dMaj = xMajor ? Math.sign(sx) : Math.sign(sz), dMin = xMajor ? sz / Math.abs(sx) : sx / Math.abs(sz);
-    const drop = cell * Math.hypot(1, dMin) * tanEl;
-    const nMaj = xMajor ? W : H, nMin = xMajor ? H : W;
-    const idx = (maj, min) => xMajor ? min * W + maj : maj * W + min;
-    for (let t = 0; t < nMaj; t++) {   // start at the sun side so the upstream line is already done
-      const maj = dMaj > 0 ? nMaj - 1 - t : t, up = maj + dMaj;
-      for (let mi = 0; mi < nMin; mi++) {
-        if (up < 0 || up >= nMaj) { S[idx(maj, mi)] = NONE; continue; }
-        const f = mi + dMin, i0 = Math.floor(f), a = f - i0;
-        if (i0 < 0 || i0 + 1 >= nMin) { S[idx(maj, mi)] = NONE; continue; }
-        const k0 = idx(up, i0), k1 = idx(up, i0 + 1);
-        S[idx(maj, mi)] = Math.max(h[k0], S[k0]) * (1 - a) + Math.max(h[k1], S[k1]) * a - drop;
-      }
-    }
+    const tanEl = sun.y / hx, sx = sun.x / hx, sz = sun.z / hx, xMajor = Math.abs(sx) >= Math.abs(sz);
+    // step one cell along the major axis towards the sun; fractional step along the minor axis (floor(mi + dMin) = mi + io)
+    const dMin = xMajor ? sz / Math.abs(sx) : sx / Math.abs(sz), io = Math.floor(dMin);
+    Object.assign(job, {
+      nMaj: xMajor ? W : H, nMin: xMajor ? H : W, sMaj: xMajor ? 1 : W, sMin: xMajor ? W : 1,
+      dMaj: xMajor ? Math.sign(sx) : Math.sign(sz), io, fr: dMin - io, drop: w.cell * Math.hypot(1, dMin) * tanEl,
+    });
   }
-  const toHalf = THREE.DataUtils.toHalfFloat;
-  for (let k = 0; k < S.length; k++) shadowHalf[k] = toHalf(Math.max(-5000, Math.min(9000, S[k])));
-  shadowTex.needsUpdate = true;
+  shadowJob = job;
+}
+// advance the running sweep by ~budgetMs (Infinity = to the end); swaps the buffers when it is complete
+function shadowStep(budgetMs) {
+  const job = shadowJob, { S, half } = job.buf, toHalf = THREE.DataUtils.toHalfFloat;
+  if (job.fill !== null) { S.fill(job.fill); half.fill(toHalf(job.fill)); return shadowSwap(); }
+  const h = ctx.world.hts, { nMaj, nMin, sMaj, sMin, dMaj, io, fr, drop } = job, a0 = 1 - fr, NONE = SHADOW_NONE, hNone = toHalf(NONE);
+  const lo = Math.max(0, -io), hi = Math.min(nMin - 1, nMin - 2 - io);   // cells whose two upstream samples both exist
+  const t0 = performance.now();
+  let prev = job.t & 1 ? shadowRowB : shadowRowA, next = job.t & 1 ? shadowRowA : shadowRowB, t = job.t;
+  do {   // line by line, starting at the sun side so the upstream line is already done
+    const maj = dMaj > 0 ? nMaj - 1 - t : t, up = maj + dMaj, edge = up < 0 || up >= nMaj;
+    for (let mi = 0, k = maj * sMaj; mi < nMin; mi++, k += sMin) {
+      const s = Math.fround(edge || mi < lo || mi > hi ? NONE : prev[mi + io] * a0 + prev[mi + io + 1] * fr - drop);
+      S[k] = s; half[k] = s === NONE ? hNone : toHalf(s > 9000 ? 9000 : s < NONE ? NONE : s);
+      const hk = h[k]; next[mi] = hk > s ? hk : s;   // max(terrain, shadow height) = what the next line sees
+    }
+    const sw = prev; prev = next; next = sw;
+  } while (++t < nMaj && performance.now() - t0 < budgetMs);
+  job.t = t;
+  if (t >= nMaj) shadowSwap();
+}
+function shadowSwap() {
+  const job = shadowJob; shadowJob = null;
+  shadowFront = job.bi; shadowS = job.buf.S; shadowSun.copy(job.sun);
+  job.buf.tex.needsUpdate = true;
+  ATM_UNIFORMS.atmShadowTex.value = job.buf.tex;
+}
+// synchronous full sweep (first frame, instant time-of-day jumps)
+function computeShadowNow() { shadowBegin(); shadowStep(Infinity); }
+// per frame: start a sweep when the sun has moved enough (or once more when a blend settles), then advance the running one
+function shadowUpdate(settled) {
+  if (!shadowJob) {
+    const moved = SUN_DIR.angleTo(shadowSun);
+    if (moved > SHADOW_MIN_MOVE || (settled && moved > 1e-4)) shadowBegin();
+  }
+  if (shadowJob) shadowStep(SHADOW_SLICE_MS);
 }
 // direct-sun visibility (0..1) of a world point, from the terrain shadow map (CPU twin of atmSunVis)
 export function sunVisibility(x, y, z) {
@@ -331,7 +375,7 @@ function buildHeightTex() {
 
 // ---- time of day state
 const cur = {};
-let fromP = null, toP = PRESETS[0], todIdx = 0, blend = 1, shadowT = 0, envDirty = true, transSecs = 3;
+let fromP = null, toP = PRESETS[0], todIdx = 0, blend = 1, envT = 0, envDirty = true, transSecs = 3;
 const lerpP = (a, b, t) => {
   const o = {};
   for (const k in b) {
@@ -351,7 +395,7 @@ export function setTimeOfDay(which, secs = 3) {
     : PRESETS.findIndex(p => p.name.toLowerCase().replace(/\s/g, '').startsWith(String(which).toLowerCase().replace(/[\s_-]/g, '')));
   if (i < 0) return;
   fromP = { ...cur }; toP = PRESETS[i]; todIdx = i; transSecs = secs; blend = secs > 0 ? 0 : 1;
-  if (secs <= 0) { applyPreset(toP); computeShadow(); envDirty = true; }
+  if (secs <= 0) { applyPreset(toP); shadowJob = null; computeShadowNow(); envDirty = true; }
   timeOfDay.index = i;
 }
 export const cycleTimeOfDay = () => { setTimeOfDay(todIdx + 1, 3); return PRESETS[todIdx].name; };
@@ -371,6 +415,7 @@ function applyPreset(p) {
   U.atmLight.value.fromArray(p.light);
   U.atmCloud.value.fromArray(p.cloud);
   U.atmCirrus.value.x = p.cirrus[0]; U.atmCirrus.value.y = p.cirrus[1];
+  U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, 0, 0);
   timeOfDay.name = p.name; timeOfDay.nightFactor = p.night; timeOfDay.exposure = p.exposure; timeOfDay.envIntensity = p.env;
   const hz = p.horSun.map((v, i) => (v + p.horAnti[i]) / 2);   // legacy fog colour: horizon haze 90° from the sun (sRGB)
   FOG.setRGB(hz[0], hz[1], hz[2], THREE.LinearSRGBColorSpace);
@@ -383,7 +428,7 @@ export function initSky() {
   const qi = q ? PRESETS.findIndex(p => p.name.toLowerCase().replace(/\s/g, '').startsWith(q.toLowerCase().replace(/[\s_-]/g, ''))) : -1;
   todIdx = qi >= 0 ? qi : 0; timeOfDay.index = todIdx;
   applyPreset(PRESETS[todIdx]); toP = PRESETS[todIdx];
-  computeShadow(); buildHeightTex();
+  computeShadowNow(); buildHeightTex();
   scene.fog = new THREE.Fog(FOG, 7000, 34000);   // only switches USE_FOG on; colour/range are ignored by our chunks
   hemi = new THREE.HemisphereLight(0xcfe0ff, 0x56604a, 1.0);
   scene.add(hemi);
@@ -420,8 +465,9 @@ export function updateSky() {
     blend = Math.min(1, blend + dt / transSecs);
     const t = blend * blend * (3 - 2 * blend);
     applyPreset(lerpP(fromP, toP, t));
-    if ((shadowT -= dt) <= 0 || blend >= 1) { computeShadow(); shadowT = 0.35; envDirty = true; }
+    if ((envT -= dt) <= 0 || blend >= 1) { envT = 0.35; envDirty = true; }   // graphics.js rebuilds the env map (throttled)
   }
+  shadowUpdate(blend >= 1);
   ATM_UNIFORMS.atmCirrus.value.z += dt;
   sky.position.copy(cam.position);
   updateLights();

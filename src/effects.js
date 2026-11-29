@@ -6,7 +6,7 @@ import { ctx, THREE } from './ctx.js';
 const N = 90, LIFE = 1.3;
 const TIPS = [new THREE.Vector3(-5.5, -0.22, 4.7), new THREE.Vector3(5.5, -0.22, 4.7)];
 const NOZZLE = new THREE.Vector3(0, -0.3, 9);   // afterburner light position, jet-local (right, up, back)
-const AB_GLOW = 5;                              // HDR gain of the afterburner halo at full afterburner (x1 at dry thrust): bloom only sees luminance > ~1.4
+const AB_GLOW = 2.5;                            // HDR gain of the afterburner halo at full afterburner (x1 at dry thrust): bloom only sees luminance > ~1.4
 const trails = [];
 const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _c = new THREE.Vector3(), _s = new THREE.Vector3();
 let sheets = [], cone, light, glowSprite, emitAcc = 0;
@@ -32,10 +32,11 @@ function softTex() {
   x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
   const t = new THREE.CanvasTexture(cv); return t;
 }
-function radialTex(inner, outer) {
+function radialTex(stops) {   // stops: [[offset 0..1, css colour], ...]
   const cv = document.createElement('canvas'); cv.width = cv.height = 64;
   const x = cv.getContext('2d'), gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
-  gr.addColorStop(0, inner); gr.addColorStop(1, outer); x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
+  for (const [o, c] of stops) gr.addColorStop(o, c);
+  x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
   return new THREE.CanvasTexture(cv);
 }
 
@@ -58,11 +59,13 @@ export async function init() {
   const cg = new THREE.CylinderGeometry(1.3, 4.2, 6, 24, 1, true).rotateX(Math.PI / 2);
   const cm = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, map: softTex() });
   cone = new THREE.Mesh(cg, cm); cone.position.set(0, 0, 0.5); cone.visible = false; cone.renderOrder = 4; jet.add(cone);
-  // afterburner glow: sprite halo (HDR colour, see update) + a warm point light. The light lives in the scene root, NOT under the jet,
-  // and is never hidden: hiding the jet (cockpit view, crash) or switching quality must not change the scene's light count, or every
-  // lit material recompiles (hitch). Only its intensity changes; its position follows the nozzle each frame.
-  glowSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: radialTex('rgba(255,190,110,1)', 'rgba(255,120,40,0)'), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0, fog: false }));
+  // afterburner glow: sprite halo + a warm point light.
+  // Halo: HDR colour (see update) with a peaked, roughly gaussian falloff = a hot core that blooms, without the hard-edged disc a linear falloff shows at gain > 1.
+  const glowMap = radialTex([[0, 'rgba(255,190,110,1)'], [0.25, 'rgba(255,170,95,0.62)'], [0.5, 'rgba(255,145,65,0.2)'], [0.75, 'rgba(255,125,45,0.04)'], [1, 'rgba(255,120,40,0)']]);
+  glowSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowMap, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, opacity: 0, fog: false }));
   glowSprite.position.set(0, -0.12, 7.6); glowSprite.scale.set(4, 4, 1); jet.add(glowSprite);
+  // Light: lives in the scene root, NOT under the jet, and is never hidden: hiding the jet (cockpit view, crash) or switching quality must not
+  // change the scene's light count, or every lit material recompiles (hitch). Only its intensity changes; its position follows the nozzle each frame.
   light = new THREE.PointLight(0xff8a40, 0, 70, 2); light.position.copy(NOZZLE); ctx.scene.add(light);
 }
 

@@ -6,13 +6,18 @@
 // Shader (MeshStandardMaterial + onBeforeCompile): windows per floor with frames/shutters/reflections, Tyrolean wood
 // gables + balconies with geraniums, roof tile courses, AO at the ground / corners / under the eaves, distance fade,
 // night: random lit windows + warm street glow (ctx.timeOfDay.nightFactor).
+// Blast damage (cosmetic only, geometry + collisions unchanged): the latest 32 circles of ctx.damage.areas (damage.js)
+// arrive as uniforms -> soot on facades / roofs falling off with distance, blown-out dark windows (some with fire inside
+// while fresh), missing tiles and holes on the roofs closest to the impact. Roof fires / smoke are emitted by damage.js.
 // Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots).
 import { ctx, THREE, DEG } from './ctx.js';
 import * as SKY from './sky.js';
 
 const CELL = 3000;
 const SMALL_AREA = 130;    // small buildings (area < this, low) sink into the ground beyond the LOD range
-const uniforms = { uNight: { value: 0 }, uSinkR: { value: 4500 } };
+const MAX_DMG = 32;
+const uniforms = { uNight: { value: 0 }, uSinkR: { value: 4500 },
+  uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 } };
 const meshes = [];
 let records = [];
 
@@ -312,9 +317,26 @@ const SINK_VERT = /* glsl */`
 `;
 const SHADER_FRAG_PARS = /* glsl */`
 uniform float uNight;
+uniform vec4 uDmg[32]; uniform int uDmgN; uniform float uDmgNow;   // blast circles (x, z, r, t) from damage.js
 varying vec4 vBA; varying vec4 vBC; varying vec3 vBW;
 float bHash(vec3 p) { p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 float bBox(vec2 p, vec2 lo, vec2 hi, vec2 aa) { vec2 a = smoothstep(lo - aa, lo + aa, p) * (1.0 - smoothstep(hi - aa, hi + aa, p)); return a.x * a.y; }
+float bNoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(bHash(i), bHash(i + vec3(1, 0, 0)), f.x), mix(bHash(i + vec3(0, 1, 0)), bHash(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(bHash(i + vec3(0, 0, 1)), bHash(i + vec3(1, 0, 1)), f.x), mix(bHash(i + vec3(0, 1, 1)), bHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+// x = damage 0..1 (1 at the impact, 0 beyond ~0.6 r), y = x while the blast is fresh (fires, ~1 min)
+vec2 bDamage(vec3 w) {
+  vec2 o = vec2(0.0);
+  for (int i = 0; i < 32; i++) {
+    if (i >= uDmgN) break;
+    vec4 a = uDmg[i];
+    float s = 1.0 - smoothstep(0.05, 0.6, length(w.xz - a.xy) / a.z);
+    o.x = max(o.x, s); o.y = max(o.y, s * (1.0 - smoothstep(40.0, 90.0, uDmgNow - a.w)));
+  }
+  return o;
+}
 vec3 bSky(vec3 r) {
 #ifdef B_ATMOS
   return atmSky(r, 0.0);
@@ -337,6 +359,8 @@ const SHADER_FRAG_MAIN = /* glsl */`
   float rough = 0.9, hAG = vBA.z * 0.1, eRel = vBA.w * 0.1;
   vec3 emis = vec3(0.0);
   float day = 1.0 - uNight;
+  vec2 bDm = uDmgN > 0 ? bDamage(vBW) : vec2(0.0);
+  float dmg = bDm.x, flick = 0.75 + 0.25 * sin(uDmgNow * 11.0 + vBW.x * 0.7) * sin(uDmgNow * 6.3 + vBW.z * 0.9);
   if (part < 0.5) {
     // ================= wall =================
     float u = vBA.x * 0.1, L = max(vBA.y * 0.1, 0.01);
@@ -390,6 +414,9 @@ const SHADER_FRAG_MAIN = /* glsl */`
     // glass: dark, glossy, reflects the sky; some curtains
     vec3 glass = mix(vec3(0.012, 0.016, 0.02), vec3(0.25, 0.22, 0.18), step(0.8, bHash(vec3(ci + 3.1, fi, seed * 31.0))) * 0.35);
     c = mix(c, glass, win);
+    float blown = win * step(bHash(vec3(ci + 7.3, fi + 1.7, seed * 41.0)), dmg * 1.25 - 0.1);   // blown-out windows
+    c = mix(c, vec3(0.006, 0.005, 0.004), blown);
+    emis += vec3(2.4, 0.8, 0.2) * blown * step(0.55, dmg) * step(bHash(vec3(ci, fi + 9.0, seed * 7.0)), 0.45) * bDm.y * flick * (1.0 + uNight);
     float balRail = 0.8 + 0.4 * step(0.5, fract(u * 6.0));
     c = mix(c, vec3(0.1, 0.055, 0.028) * balRail, balc);
     vec3 flowerCol = mix(vec3(0.75, 0.04, 0.03), vec3(0.85, 0.15, 0.35), step(0.75, bHash(vec3(floor(u * 5.0), 1.0, seed))));
@@ -397,12 +424,13 @@ const SHADER_FRAG_MAIN = /* glsl */`
     // reflections in the glass
     vec3 Rv = reflect(V, wN);
     float fres = 0.04 + 0.96 * pow(1.0 - max(dot(-V, wN), 0.0), 5.0);
-    emis += bSky(Rv) * (0.06 + 0.5 * fres) * win * (1.0 - balc) * day * detail;
+    emis += bSky(Rv) * (0.06 + 0.5 * fres) * (win - blown) * (1.0 - balc) * day * detail;
     rough = mix(rough, 0.12, win);
     // distance: windows become an average darkening
     float cover = style > 0.5 && style < 8.5 && !tower ? 0.16 : 0.0;
     vec3 far = mix(col, vec3(0.03), cover);
     far = mix(far, woodCol, wood);
+    far = mix(far, vec3(0.006), cover * dmg);
     col = mix(far, c, detail);
     // ---- ambient occlusion: ground contact, corners, under the eaves
     float ao = mix(0.5, 1.0, smoothstep(-0.8, 2.6, hAG));
@@ -416,7 +444,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
       float lit = step(lr, litP);
       vec3 lc = mix(vec3(1.0, 0.55, 0.22), vec3(1.0, 0.8, 0.52), bHash(vec3(ci, fi * 3.0, seed)));
       if (bHash(vec3(ci, fi, seed + 4.0)) > 0.93) lc = vec3(0.45, 0.6, 1.0);
-      float wl = mix(cover * litP * 1.4, win * lit, detailE);
+      float wl = mix(cover * litP * 1.4, win * lit, detailE) * (1.0 - blown);
       if (shop) wl = win * 0.9;
       emis += lc * wl * uNight * (1.6 + 1.6 * lr / litP);
       emis += vec3(1.0, 0.5, 0.18) * 0.22 * uNight * exp(-max(hAG + 0.8, 0.0) / 2.0);
@@ -452,9 +480,23 @@ const SHADER_FRAG_MAIN = /* glsl */`
     rough = mix(0.88, 0.75, slope);
     // ridge / eave lines a touch lighter/darker
     col *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.35, abs(eRel))) * slope;
+    if (dmg > 0.35) {   // missing tiles (battens showing) and a few holes on the roofs nearest the impact
+      float hn = bNoise(vBW * 0.45 + seed * 17.0);
+      float bare = step(1.0 - (dmg - 0.35) * 0.9, hn + 0.1);
+      float hole = step(1.0 - (dmg - 0.5) * 1.1, hn) * step(0.5, dmg);
+      col = mix(col, vec3(0.2, 0.12, 0.06) * (0.6 + 0.4 * step(0.5, fract(hAG / 0.34))), bare);
+      col = mix(col, vec3(0.006), hole);
+      emis += vec3(2.2, 0.7, 0.16) * hole * bDm.y * flick * step(0.75, bHash(floor(vBW * 0.25))) * (1.0 + uNight);
+    }
   } else {
     // ================= soffit =================
     col *= 0.55; rough = 0.95;
+  }
+  if (dmg > 0.0) {   // soot: streaky, falls off with distance from the impact
+    float sn = bNoise(vBW * vec3(0.35, 0.12, 0.35) + seed * 5.0);
+    float soot = clamp(dmg * 1.35 - 0.45 * sn, 0.0, 1.0) * 0.85;
+    col = mix(col, col * vec3(0.1, 0.09, 0.085) + vec3(0.01, 0.009, 0.008), soot);
+    rough = mix(rough, 1.0, soot);
   }
   diffuseColor.rgb = col;
   roughnessFactor = rough;
@@ -468,6 +510,7 @@ function makeMaterial(sink = false) {
   const atm = typeof SKY.ATMOS_GLSL === 'string' && SKY.ATMOS_GLSL.includes('atmSky') ? SKY.ATMOS_GLSL : null;
   m.onBeforeCompile = sh => {
     sh.uniforms.uNight = uniforms.uNight; sh.uniforms.uSinkR = uniforms.uSinkR;
+    sh.uniforms.uDmg = uniforms.uDmg; sh.uniforms.uDmgN = uniforms.uDmgN; sh.uniforms.uDmgNow = uniforms.uDmgNow;
     if (sink) sh.vertexShader = '#define B_SINK\n' + sh.vertexShader;
     if (SKY.ATM_UNIFORMS && atm && !sh.fragmentShader.includes('#define ATM_U')) {   // live time-of-day atmosphere uniforms
       Object.assign(sh.uniforms, SKY.ATM_UNIFORMS); sh.fragmentShader = '#define ATM_U\n' + sh.fragmentShader;
@@ -480,7 +523,7 @@ function makeMaterial(sink = false) {
       .replace('#include <common>', '#include <common>\n' + (atm ? '#define B_ATMOS\n' + atm : '') + SHADER_FRAG_PARS)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n' + SHADER_FRAG_MAIN);
   };
-  m.customProgramCacheKey = () => 'tirol-buildings-v1' + (sink ? 's' : '');
+  m.customProgramCacheKey = () => 'tirol-buildings-v2' + (sink ? 's' : '');
   m.userData.atmWrapped = true;   // we inject the atmosphere uniforms ourselves
   return m;
 }
@@ -671,6 +714,14 @@ export function update(dt, now) {
   const det = q?.buildingDetail ?? (lvl === 'low' ? 0 : lvl === 'medium' ? 1 : 2);
   const nearR = [1500, 3000, 4500][Math.max(0, Math.min(2, det | 0))];   // full roofs / overhangs inside, boxes outside
   uniforms.uSinkR.value = sinkR;
+  // blast damage circles (damage.js): newest first, near the camera only
+  const Dm = ctx.damage; let nd = 0;
+  if (Dm?.areas?.length) for (let i = Dm.areas.length - 1; i >= 0 && nd < MAX_DMG; i--) {
+    const a = Dm.areas[i];
+    if (Math.abs(a.x - cam.position.x) > 12000 || Math.abs(a.z - cam.position.z) > 12000) continue;
+    uniforms.uDmg.value[nd++].set(a.x, a.z, a.r, a.t);
+  }
+  uniforms.uDmgN.value = nd; uniforms.uDmgNow.value = Dm?.now ?? 0;
   for (const m of meshes) {
     const c = m.userData.center;
     const dx = Math.max(0, Math.abs(c.x - cam.position.x) - CELL / 2), dz = Math.max(0, Math.abs(c.z - cam.position.z) - CELL / 2);

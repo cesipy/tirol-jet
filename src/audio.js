@@ -111,8 +111,8 @@ export function initAudio() {
   lim.threshold.value = -3; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.002; lim.release.value = 0.1;
   const comp = ac.createDynamicsCompressor();
   comp.threshold.value = -14; comp.knee.value = 10; comp.ratio.value = 3.5; comp.attack.value = 0.005; comp.release.value = 0.3;
-  comp.connect(lim).connect(A.master);
-  A.mix = G(0.6);   // the compressor adds ~+5 dB auto make-up gain A.mix.connect(comp);
+  comp.connect(lim).connect(A.master); A.comp = comp; A.lim = lim;
+  A.mix = G(0.6); A.mix.connect(comp);   // mix 0.6: the compressor adds ~+5 dB auto make-up gain
   A.gate = G(0); A.gate.connect(A.mix);
   A.fx = G(1); A.fx.connect(A.gate);
   A.duck = G(1); A.duck.connect(A.gate);
@@ -401,8 +401,11 @@ function updateListener(dt) {
   const fx = -e[8], fy = -e[9], fz = -e[10], ux = e[4], uy = e[5], uz = e[6];
   if (L.positionX) {
     S(L.positionX, x, 0.03); S(L.positionY, y, 0.03); S(L.positionZ, z, 0.03);
-    S(L.forwardX, fx, 0.03); S(L.forwardY, fy, 0.03); S(L.forwardZ, fz, 0.03);
-    S(L.upX, ux, 0.03); S(L.upY, uy, 0.03); S(L.upZ, uz, 0.03);
+    // orientation is set exactly (never smoothed): interpolated forward/up vectors can pass through zero / become
+    // parallel, which makes the HRTF panners emit NaN – and one NaN poisons the compressor state for good
+    const t = A.t;
+    L.forwardX.setValueAtTime(fx, t); L.forwardY.setValueAtTime(fy, t); L.forwardZ.setValueAtTime(fz, t);
+    L.upX.setValueAtTime(ux, t); L.upY.setValueAtTime(uy, t); L.upZ.setValueAtTime(uz, t);
   } else { L.setPosition(x, y, z); L.setOrientation(fx, fy, fz, ux, uy, uz); }
 }
 

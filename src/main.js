@@ -4,7 +4,7 @@ import './input.js';
 import { initAudio, toggleAudio, updateAudio } from './audio.js';
 import { world } from './world.js';
 import { initSky, updateSky } from './sky.js';
-import { plane, initFlight, resetPlane, stepPlane, updateCamera, setView, updateJetModel, headingTo } from './flight.js';
+import { plane, initFlight, resetPlane, stepPlane, updateCamera, setView, updateJetModel, headingTo, respawnAirborne } from './flight.js';
 import { initWeapons, updateWeapons, balloons } from './weapons.js';
 import { initRace, updateRace, rings, race } from './race.js';
 import { initLabels, updateLabels, drawHUD, updateStats, resizeHud, setMiniImage } from './hud.js';
@@ -60,7 +60,7 @@ perf.mark('core modules');
 // optional modules (added by feature work); each exports init() and update(dt, now). All are fetched in parallel, then
 // initialised in this order. DEFERRED ones (heavy geometry builds) are initialised after the menu is on screen, so the
 // loading screen does not wait for them; they join the update loop (in list order) once ready.
-const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'photostream'];
+const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'combat'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
 const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));
@@ -106,6 +106,7 @@ ctx.showMsg = (t, secs) => { msgEl.innerHTML = t; game.msgT = secs; };
 ctx.missionText = () => {
   if (game.mode === 'race') return `Ring ${Math.min(race.idx + 1, rings.length)} / ${rings.length} · ${ctx.fmt(game.t)}`;
   if (game.mode === 'free') return `🎈 ${game.score} / ${balloons.length} · ${ctx.fmt(game.t)}`;
+  if (game.mode === 'combat') return ctx.combat?.missionText?.() || '';
   return '';
 };
 // start position: a module may set ctx.spawnPlane = (mode) => {...}; default = airborne west of Innsbruck
@@ -115,13 +116,22 @@ function startGame(mode) {
   game.mode = mode; game.t = 0; game.done = false;
   ctx.resetHooks.forEach(f => f(mode));
   ctx.spawnPlane(mode);
-  ctx.showMsg(mode === 'race' ? 'Los geht\'s — fly through the rings!' : 'Los geht\'s — pop the balloons, hunt the drones!', 3);
+  ctx.timeScale = 1;
+  ctx.showMsg(mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!', 3);
   game.paused = false; $('menu').style.display = 'none';
 }
 function respawn() {
   if (game.mode === 'race' && race.lastSafe) {
     const r = race.lastSafe, nx = rings[race.idx] || r;
     resetPlane(r.p, nx === r ? ctx.SPAWN.hdg : headingTo(r.p, nx.p), 190);
+  } else if (game.mode === 'free') {
+    // free flight: back in the air at the last safe spot (~10-15 s before the crash); the runway only if there is none (crash during take-off)
+    if (!respawnAirborne()) ctx.spawnPlane(game.mode);
+    ctx.showMsg('Neuer Versuch', 2);
+  } else if (game.mode === 'combat') {
+    // combat: no respawn after the last jet (debrief card, Esc -> menu); otherwise a replacement jet in the air
+    if (game.done) return;
+    if (!respawnAirborne()) ctx.spawnPlane(game.mode);
   } else ctx.spawnPlane(game.mode);
 }
 function openMenu() {
@@ -129,11 +139,13 @@ function openMenu() {
   $('menu').style.display = 'flex';
   $('resume').style.display = game.mode && !game.done ? 'block' : 'none';
   const best = localStorage.getItem('tiroljet_best');
-  $('best').textContent = best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '';
+  const cbest = +localStorage.getItem('tiroljet_combat_best') || 0;
+  $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}` : ''].filter(Boolean).join(' · ');
 }
 const resume = () => { initAudio(); game.paused = false; $('menu').style.display = 'none'; };
 $('btnFree').onclick = () => { initAudio(); startGame('free'); };
 $('btnRace').onclick = () => { initAudio(); startGame('race'); };
+if ($('btnCombat')) $('btnCombat').onclick = () => { initAudio(); startGame('combat'); };
 $('resume').onclick = resume;
 ctx.input.onPress(code => {
   if (code === 'Escape') { game.paused ? (game.mode && !game.done && resume()) : openMenu(); }
@@ -158,7 +170,8 @@ function frame(tRaf) {
   requestAnimationFrame(frame);
   if (!perf.beginFrame(tRaf)) return;
   const t0 = performance.now();
-  const dt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime;
+  // ctx.timeScale (combat kill cam slow motion) scales the simulation dt; UI timers (messages, warning beeps, stats) use real time
+  const rdt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime, dt = rdt * (ctx.timeScale ?? 1);
   if (!game.paused && game.mode) {
     if (!game.done) game.t += dt;
     if (plane.alive) stepPlane(dt);
@@ -186,14 +199,14 @@ function frame(tRaf) {
   updateAudio();
   world.updateTerrainLod(camera.position, quality.terrainLod);   // after the modules: debug cameras may move the camera
 
-  if (game.msgT > 0 && (game.msgT -= dt) <= 0) msgEl.innerHTML = '';
+  if (game.msgT > 0 && (game.msgT -= rdt) <= 0) msgEl.innerHTML = '';
   let warn = ctx.warning?.() || '';
   if (!warn && plane.alive && !game.paused && game.mode) {
     if (plane.danger) warn = 'PULL UP';
     else if (plane.stall) warn = 'STALL';
     else if (plane.out) warn = 'LEAVING AREA – TURNING BACK';
   }
-  if (warn && !warn.startsWith('LEAVING') && (warnT -= dt) <= 0) { ctx.audio.tone(950, 950, 0.18, 0.1, 'square'); warnT = 0.45; }
+  if (warn && !warn.startsWith('LEAVING') && (warnT -= rdt) <= 0) { ctx.audio.tone(950, 950, 0.18, 0.1, 'square'); warnT = 0.45; }
   const wt = warn && (Math.floor(now * 3) % 2 || warn.startsWith('LEAVING')) ? warn : '';
   if (wt !== warnTxt) warnEl.textContent = warnTxt = wt;   // no DOM write unless it changed
 
@@ -201,14 +214,14 @@ function frame(tRaf) {
   perf.addTime('misc', t1 - tb);
   ctx.render();
   const t2 = performance.now();
-  drawHUD(); updateStats(dt); updateLabels();
+  drawHUD(); updateStats(rdt); updateLabels();
   const t3 = performance.now();
   perf.addTime('render', t2 - t1); perf.addTime('hud', t3 - t2);
   perf.endFrame(t1 - t0 + t3 - t2, t2 - t1);
 }
 $('loading').remove();
 perf.mark('menu shown');
-if (location.hash === '#race' || location.hash === '#free') startGame(location.hash.slice(1)); else openMenu();
+if (location.hash === '#race' || location.hash === '#free' || location.hash === '#combat') startGame(location.hash.slice(1)); else openMenu();
 requestAnimationFrame(frame);
 // deferred heavy modules: start once a few frames of the menu are on screen; each one's shaders are compiled
 // in parallel before its meshes are drawn for the first time

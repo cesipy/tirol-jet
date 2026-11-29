@@ -1,8 +1,8 @@
 // Water (optional module): OSM rivers / lakes / ponds as real water surfaces + Inn bridges.
 // Data: window.WATER from data/water.js (tools/build_water.py). Built asynchronously after init() (does not block boot).
 //
-// Surface mesh: every OSM water area is ear-clipped (THREE.ShapeUtils) and refined (conforming edge splits) to ~14 m
-// triangles so per-vertex attributes can vary across the river:
+// Surface mesh: every OSM water area is meshed on a world-aligned 14 m grid (inner cells = quads, boundary cells = the
+// polygon clipped to the cell and ear-clipped) so per-vertex attributes can vary across the river:
 //   aW.x  distance to the real bank (m; seams between adjacent OSM polygons and the map edge are not banks)
 //   aW.yz flow velocity (m/s) from the nearest river centreline (OSM ways point downstream), 0 for lakes / ponds
 //   aPier offset from the vertex to the nearest bridge pier (affine -> exact per fragment) for pier wakes
@@ -22,9 +22,9 @@ import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
 
 const D = window.WATER;
-const REFINE_RIVER = 14, REFINE_LAKE = 28;   // max triangle edge (m)
+const CELL_RIVER = 14, CELL_LAKE = 24;        // mesh grid cell size (m)
 const FLOW_SPEED = [1.9, 1.2, 0.7];           // m/s by centreline kind: river, stream, canal
-const DRAPE = 1.0;                            // water may lie at most this far below the terrain at its vertices
+const DRAPE = 0.6;                            // water may lie at most this far below the terrain at its vertices
 const srgb = hex => new THREE.Color(hex);     // THREE.Color(hex) converts sRGB -> linear (ColorManagement on)
 
 // ------------------------------------------------------------------------------------------------ decode
@@ -97,41 +97,72 @@ function isotonicDown(y) {
   return out;
 }
 
-// refine a triangle list so that no edge is longer than L (conforming: midpoints are shared per edge -> no T-junctions)
-function refine(vx, vz, tris, L) {
-  const L2 = L * L;
-  for (let it = 0; it < 14; it++) {
-    const mid = new Map(), out = [];
-    let any = false;
-    const long = (a, b) => (vx[a] - vx[b]) ** 2 + (vz[a] - vz[b]) ** 2 > L2;
-    const m = (a, b) => {
-      const k = a < b ? a * 4194304 + b : b * 4194304 + a;
-      let r = mid.get(k);
-      if (r === undefined) { r = vx.length; vx.push((vx[a] + vx[b]) / 2); vz.push((vz[a] + vz[b]) / 2); mid.set(k, r); }
-      return r;
-    };
-    for (let t = 0; t < tris.length; t += 3) {
-      let a = tris[t], b = tris[t + 1], c = tris[t + 2];
-      let sab = long(a, b), sbc = long(b, c), sca = long(c, a);
-      const n = sab + sbc + sca;
-      if (!n) { out.push(a, b, c); continue; }
-      any = true;
-      if (n === 3) { const m1 = m(a, b), m2 = m(b, c), m3 = m(c, a); out.push(a, m1, m3, m1, b, m2, m3, m2, c, m1, m2, m3); continue; }
-      // rotate so that: n=1 -> the split edge is ab; n=2 -> the unsplit edge is ca
-      for (let r = 0; r < 3; r++) {
-        if ((n === 1 && sab) || (n === 2 && !sca)) break;
-        [a, b, c] = [b, c, a]; [sab, sbc, sca] = [sbc, sca, sab];
-      }
-      if (n === 1) { const m1 = m(a, b); out.push(a, m1, c, m1, b, c); continue; }
-      const m1 = m(a, b), m2 = m(b, c);
-      out.push(m1, b, m2);
-      if ((vx[a] - vx[m2]) ** 2 + (vz[a] - vz[m2]) ** 2 < (vx[m1] - vx[c]) ** 2 + (vz[m1] - vz[c]) ** 2) out.push(a, m1, m2, a, m2, c);
-      else out.push(a, m1, c, m1, m2, c);
+// grid mesher: cells of size L aligned to the world grid. Cells away from the boundary (scanline parity) -> 2 triangles;
+// cells crossed by a ring edge -> every ring clipped to the cell square (Sutherland-Hodgman) and ear-clipped.
+// Vertices are shared by position, so adjacent cells / pieces and adjacent polygons (same global grid) meet without cracks.
+function clipSquare(ring, x0, z0, x1, z1) {
+  let r = ring;
+  const pass = (inside, inter) => {
+    const out = [];
+    for (let i = 0; i < r.length; i++) {
+      const p = r[i ? i - 1 : r.length - 1], q = r[i];
+      if (inside(q)) { if (!inside(p)) out.push(inter(p, q)); out.push(q); } else if (inside(p)) out.push(inter(p, q));
     }
-    tris = out;
-    if (!any) break;
+    r = out;
+  };
+  const ix = xc => (p, q) => [xc, p[1] + (q[1] - p[1]) * (xc - p[0]) / (q[0] - p[0])];
+  const iz = zc => (p, q) => [p[0] + (q[0] - p[0]) * (zc - p[1]) / (q[1] - p[1]), zc];
+  pass(p => p[0] >= x0, ix(x0)); if (r.length) pass(p => p[0] <= x1, ix(x1));
+  if (r.length) pass(p => p[1] >= z0, iz(z0)); if (r.length) pass(p => p[1] <= z1, iz(z1));
+  return r;
+}
+function segHitsBox(ax, az, bx, bz, x0, z0, x1, z1) {   // Liang-Barsky
+  let t0 = 0, t1 = 1; const dx = bx - ax, dz = bz - az;
+  for (const [pp, q] of [[-dx, ax - x0], [dx, x1 - ax], [-dz, az - z0], [dz, z1 - az]]) {
+    if (pp === 0) { if (q < 0) return false; continue; }
+    const t = q / pp;
+    if (pp < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; }
   }
-  return tris;
+  return true;
+}
+function meshPoly(p, L) {
+  const vx = [], vz = [], tris = [], vmap = new Map();
+  const V = (x, z) => { const k = Math.round(x * 64) * 4194304 + Math.round(z * 64); let i = vmap.get(k); if (i === undefined) { i = vx.length; vx.push(x); vz.push(z); vmap.set(k, i); } return i; };
+  const i0 = Math.floor(p.x0 / L), i1 = Math.floor(p.x1 / L), j0 = Math.floor(p.z0 / L), j1 = Math.floor(p.z1 / L);
+  const NX = i1 - i0 + 1, NZ = j1 - j0 + 1, touched = new Uint8Array(NX * NZ);
+  for (const r of p.rings) for (let k = 0; k < r.length; k++) {
+    const [ax, az] = r[k], [bx, bz] = r[(k + 1) % r.length];
+    for (let j = Math.floor(Math.min(az, bz) / L); j <= Math.floor(Math.max(az, bz) / L); j++)
+      for (let i = Math.floor(Math.min(ax, bx) / L); i <= Math.floor(Math.max(ax, bx) / L); i++)
+        if (segHitsBox(ax, az, bx, bz, i * L, j * L, (i + 1) * L, (j + 1) * L)) touched[(j - j0) * NX + (i - i0)] = 1;
+  }
+  for (let j = j0; j <= j1; j++) {
+    const zc = (j + 0.5) * L, xs = [];
+    for (const r of p.rings) for (let k = 0; k < r.length; k++) {
+      const [ax, az] = r[k], [bx, bz] = r[(k + 1) % r.length];
+      if ((az > zc) !== (bz > zc)) xs.push(ax + (bx - ax) * (zc - az) / (bz - az));
+    }
+    xs.sort((a, b) => a - b);
+    let ptr = 0;
+    for (let i = i0; i <= i1; i++) {
+      const cx0 = i * L, cz0 = j * L, cx1 = cx0 + L, cz1 = cz0 + L, xc = cx0 + L / 2;
+      while (ptr < xs.length && xs[ptr] < xc) ptr++;
+      if (!touched[(j - j0) * NX + (i - i0)]) {
+        if (ptr & 1) { const a = V(cx0, cz0), b = V(cx1, cz0), c = V(cx1, cz1), d = V(cx0, cz1); tris.push(a, b, c, a, c, d); }
+        continue;
+      }
+      const outer = clipSquare(p.rings[0], cx0, cz0, cx1, cz1);
+      if (outer.length < 3) continue;
+      const holes = [];
+      for (let h = 1; h < p.rings.length; h++) { const c = clipSquare(p.rings[h], cx0, cz0, cx1, cz1); if (c.length >= 3) holes.push(c); }
+      const all = outer.concat(...holes), ids = all.map(([x, z]) => V(x, z));
+      try {
+        const f = THREE.ShapeUtils.triangulateShape(outer.map(([x, z]) => new THREE.Vector2(x, z)), holes.map(hh => hh.map(([x, z]) => new THREE.Vector2(x, z))));
+        for (const t of f) if (ids[t[0]] !== ids[t[1]] && ids[t[1]] !== ids[t[2]] && ids[t[0]] !== ids[t[2]]) tris.push(ids[t[0]], ids[t[1]], ids[t[2]]);
+      } catch (e) { /* skip degenerate piece */ }
+    }
+  }
+  return { vx, vz, tris };
 }
 
 // ------------------------------------------------------------------------------------------------ textures
@@ -275,8 +306,11 @@ void main() {
   // foam: banks + pier wakes, advected with the flow
   float fn = texture2D(atmNoise, (p - o0) / 37.0).a * w0 + texture2D(atmNoise, (p - o1) / 37.0 + 0.41).a * w1;
   fn = fn * 0.7 + texture2D(atmNoise, (p - o0 * 0.8) / 11.0).b * 0.3;
-  float fa = (1.0 - smoothstep(0.3, 3.0 + 2.5 * (1.0 - still), edge)) * mix(0.85, 0.3, still) + wake * 0.9;
-  float foam = smoothstep(0.62 - fa * 0.45, 0.78 - fa * 0.4, fn) * clamp(fa * 1.4, 0.0, 1.0) * (1.0 - smoothstep(1500.0, 6000.0, dist));
+  // bank foam only in patches (eddies behind groynes / rough stretches), not as a continuous outline
+  float patchN = texture2D(atmNoise, p / 900.0 + vec2(0.17, 0.53)).g;
+  float patches = smoothstep(0.45, 0.7, patchN) * (1.0 - still) + 0.15 * still;
+  float fa = (1.0 - smoothstep(0.3, 2.0 + 2.0 * patches, edge)) * patches * 0.8 + wake * 0.9;
+  float foam = smoothstep(0.62 - fa * 0.45, 0.78 - fa * 0.4, fn) * clamp(fa * 1.4, 0.0, 1.0) * (1.0 - smoothstep(400.0, 3000.0, dist));
   col = mix(col, uFoam * E, foam * 0.8);
   float alpha = smoothstep(0.0, 1.4, edge) * mix(0.8, 1.0, smoothstep(1.4, 7.0, edge));
   col = atmApply(col, cameraPosition, off);
@@ -373,6 +407,13 @@ function buildBridges(raw, polys, st) {
   const out = [], pos = [], col = [];
   const C_TOP = [0.10, 0.10, 0.105], C_SIDE = [0.42, 0.41, 0.39], C_UNDER = [0.2, 0.2, 0.19], C_PIER = [0.36, 0.35, 0.33];
   const quad = (a, b, c, d, cl) => { for (const v of [a, b, c, a, c, d]) { pos.push(v[0], v[1], v[2]); col.push(...cl); } };
+  // box column: long axis (ux, uz) half-length L, half-thickness H, from y0 to y1
+  const column = (x, z, ux, uz, L, H, y0, y1, land = false) => {
+    const vx = -uz, vz = ux;
+    const c = [[-L, -H], [L, -H], [L, H], [-L, H]].map(([a, bb]) => [x + ux * a + vx * bb, z + uz * a + vz * bb]);
+    for (let e = 0; e < 4; e++) { const f = (e + 1) % 4; quad([c[e][0], y0, c[e][1]], [c[f][0], y0, c[f][1]], [c[f][0], y1, c[f][1]], [c[e][0], y1, c[e][1]], C_PIER); }
+    return { x, z, ux, uz, L, H, y0, y1, land };
+  };
   for (const b of raw) {
     // densify every 4 m
     const P = [];
@@ -391,7 +432,7 @@ function buildBridges(raw, polys, st) {
     const par = b.kind === 1 ? 0.7 : 1.05, pt = 0.3, w = Math.max(2.5, b.width), hw = w / 2;
     let top = P.map(p => Math.max(hAt(p[0], p[1]) + 0.6, lvl + clear + b.layer * 0 ));
     top = top.map((_, i) => { let s = 0, c = 0; for (let k = Math.max(0, i - 2); k <= Math.min(top.length - 1, i + 2); k++) { s += top[k]; c++; } return Math.max(top[i], s / c); });
-    const bot = P.map((p, i) => { const h = hAt(p[0], p[1]); return !wet[i] && h > top[i] - th - 2.5 ? h - 1.5 : top[i] - th; });
+    const bot = P.map((p, i) => { const h = hAt(p[0], p[1]), end = i === 0 || i === P.length - 1; return !wet[i] && (end || h > top[i] - th - 2.5) ? Math.min(h - 1.5, top[i] - th) : top[i] - th; });   // abutments at the ends
     // across vectors (averaged segment normals)
     const N = P.map((p, i) => {
       const a = P[Math.max(0, i - 1)], c = P[Math.min(P.length - 1, i + 1)], dx = c[0] - a[0], dz = c[1] - a[1], L = Math.hypot(dx, dz) || 1;
@@ -424,12 +465,16 @@ function buildBridges(raw, polys, st) {
         const x = P[i0][0] * (1 - t) + P[i1][0] * t, z = P[i0][1] * (1 - t) + P[i1][1] * t;
         const fl = st.nearest(x, z, 300);
         let ux = fl ? fl.dx : N[i0][0], uz = fl ? fl.dz : N[i0][1];
-        const y1 = top[i0] - th, y0 = lvl - 4, L = (w + 2) / 2, H = 1.2, vx = -uz, vz = ux;
-        const c = [[-L, -H], [L, -H], [L, H], [-L, H]].map(([a, bb]) => [x + ux * a + vx * bb, z + uz * a + vz * bb]);
-        for (let e = 0; e < 4; e++) { const f2 = (e + 1) % 4; quad([c[e][0], y0, c[e][1]], [c[f2][0], y0, c[f2][1]], [c[f2][0], y1, c[f2][1]], [c[e][0], y1, c[e][1]], C_PIER); }
-        piers.push({ x, z, ux, uz, L, H, y0, y1 });
+        const y1 = top[i0] - th, y0 = lvl - 4, L = (w + 2) / 2, H = 1.2;
+        piers.push(column(x, z, ux, uz, L, H, y0, y1));
       }
       i = j + 1;
+    }
+    // support columns where the deck runs high over dry ground (approach viaducts), every ~24 m
+    for (let i = 3; i < P.length - 3; i += 6) {
+      if (wet[i] || wet[i - 1] || wet[i + 1]) continue;
+      const h = hAt(P[i][0], P[i][1]);
+      if (bot[i] - h > 3) piers.push(column(P[i][0], P[i][1], N[i][0], N[i][1], Math.max(0.8, hw - 0.8), 0.7, h - 1, bot[i], true));
     }
     let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
     for (const [x, z] of P) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); z0 = Math.min(z0, z); z1 = Math.max(z1, z); }
@@ -461,7 +506,7 @@ async function build() {
   const br = buildBridges(rawBridges, polys, st);
   water.bridges = br.bridges;
   const pierGrid = new Grid(100);
-  for (const b of br.bridges) for (const p of b.piers) pierGrid.add(p.x, p.z, p.x, p.z, p);
+  for (const b of br.bridges) for (const p of b.piers) if (!p.land) pierGrid.add(p.x, p.z, p.x, p.z, p);
   await yieldMaybe();
 
   // bank segments: polygon edges that are not seams with another water polygon and not on the map border
@@ -483,13 +528,8 @@ async function build() {
   let nTri = 0;
   for (const p of polys) {
     const river = p.kind === 0 || p.kind === 3;
-    const contour = p.rings[0].map(([x, z]) => new THREE.Vector2(x, z)), holes = p.rings.slice(1).map(r => r.map(([x, z]) => new THREE.Vector2(x, z)));
-    let faces;
-    try { faces = THREE.ShapeUtils.triangulateShape(contour, holes); } catch (e) { continue; }
-    const all = contour.concat(...holes), vx = all.map(v => v.x), vz = all.map(v => v.y);
-    let tris = [];
-    for (const f of faces) tris.push(f[0], f[1], f[2]);
-    tris = refine(vx, vz, tris, river ? REFINE_RIVER : REFINE_LAKE);
+    const { vx, vz, tris } = meshPoly(p, (river ? CELL_RIVER : CELL_LAKE) * (ctx.quality?.level === 'low' ? 1.5 : 1));
+    if (!tris.length) continue;
     const n = vx.length, ys = new Float32Array(n), hs = new Float32Array(n), attr = new Float32Array(n * 4), pier = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) {
       const x = vx[i], z = vz[i];
@@ -525,22 +565,38 @@ async function build() {
     nTri += tris.length / 3;
     await yieldMaybe();
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
-  geo.setAttribute('aW', new THREE.Float32BufferAttribute(A, 4));
-  geo.setAttribute('aPier', new THREE.Float32BufferAttribute(PI, 2));
-  geo.setIndex(P.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(IDX, 1) : new THREE.Uint16BufferAttribute(IDX, 1));
-  geo.computeBoundingSphere(); geo.computeBoundingBox();
+  // split into 1.5 km tiles (by triangle centroid) -> frustum culling; each tile has its own compact vertex buffer
   mat = makeMaterial(ctx.quality?.level === 'low');
-  mesh = new THREE.Mesh(geo, mat);
-  mesh.name = 'water'; mesh.renderOrder = 1;
+  mesh = new THREE.Group(); mesh.name = 'water';
+  const TILE = 1500, tiles = new Map();
+  for (let t = 0; t < IDX.length; t += 3) {
+    const a = IDX[t], b = IDX[t + 1], c = IDX[t + 2];
+    const k = Math.floor((P[3 * a] + P[3 * b] + P[3 * c]) / 3 / TILE) * 1000 + Math.floor((P[3 * a + 2] + P[3 * b + 2] + P[3 * c + 2]) / 3 / TILE);
+    let l = tiles.get(k); if (!l) tiles.set(k, l = []); l.push(a, b, c);
+  }
+  for (const idx of tiles.values()) {
+    const remap = new Map(), pos = [], aw = [], ap = [], ix = new Uint32Array(idx.length);
+    idx.forEach((v, n) => {
+      let r = remap.get(v);
+      if (r === undefined) { r = remap.size; remap.set(v, r); pos.push(P[3 * v], P[3 * v + 1], P[3 * v + 2]); aw.push(A[4 * v], A[4 * v + 1], A[4 * v + 2], A[4 * v + 3]); ap.push(PI[2 * v], PI[2 * v + 1]); }
+      ix[n] = r;
+    });
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('aW', new THREE.Float32BufferAttribute(aw, 4));
+    geo.setAttribute('aPier', new THREE.Float32BufferAttribute(ap, 2));
+    geo.setIndex(remap.size > 65535 ? new THREE.BufferAttribute(ix, 1) : new THREE.BufferAttribute(Uint16Array.from(ix), 1));
+    geo.computeBoundingSphere(); geo.computeBoundingBox();
+    const m = new THREE.Mesh(geo, mat); m.renderOrder = 1; m.matrixAutoUpdate = false;
+    mesh.add(m);
+  }
   if (br.geo) {
     bridgeMesh = new THREE.Mesh(br.geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0, side: THREE.DoubleSide }));
     bridgeMesh.name = 'bridges';
   }
   Object.assign(water, { mesh, bridgeMesh });
-  water.stats = { polys: polys.length, chains: st.chains.length, vertices: P.length / 3, triangles: nTri, bridges: br.bridges.length,
-    piers: br.bridges.reduce((s, b) => s + b.piers.length, 0), ms: Math.round(performance.now() - t0) };
+  water.stats = { polys: polys.length, tiles: mesh.children.length, chains: st.chains.length, vertices: P.length / 3, triangles: nTri, bridges: br.bridges.length,
+    piers: br.bridges.reduce((s, b) => s + b.piers.filter(q => !q.land).length, 0), ms: Math.round(performance.now() - t0) };
   updateHorizon(ctx.camera.position.x, ctx.camera.position.z);
   // compile off the critical path, then show
   try {
@@ -559,6 +615,7 @@ async function build() {
   ctx.scene.add(mesh); if (bridgeMesh) ctx.scene.add(bridgeMesh);
   water.ready = true;
   ctx.perf?.mark?.('water ready');
+  if (/[?&]cam=/.test(location.search)) console.log('water', JSON.stringify(water.stats));
 }
 
 // ------------------------------------------------------------------------------------------------ collision

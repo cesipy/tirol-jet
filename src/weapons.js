@@ -60,7 +60,8 @@ export function popBalloon(bl) {
   if (!bl.alive) return;
   bl.alive = false; bl.target.alive = false; bl.g.visible = false;
   explode(bl.g.position, 70, 14, bl.color, 60);
-  ctx.audio.burst(0.5, 900, 'lowpass', 0.8); ctx.audio.tone(700, 1200, 0.15, 0.12);
+  if (ctx.audio.at) ctx.audio.at(bl.g.position, 'pop'); else ctx.audio.burst(0.5, 900, 'lowpass', 0.8);
+  ctx.audio.tone(700, 1200, 0.15, 0.12);
   const game = ctx.game; game.score++;
   if (game.score === balloons.length) { game.done = true; ctx.showMsg(`🎈 All balloons popped!<br><span style="font-size:22px">Time ${ctx.fmt(game.t)}</span>`, 6); }
   else ctx.showMsg(`🎈 ${game.score} / ${balloons.length}`, 1);
@@ -114,13 +115,13 @@ export function updateWeapons(dt, now) {
     b.m.position.addScaledVector(b.v, dt);
     if (b.life <= 0) { b.m.visible = false; continue; }
     if (b.m.position.y < world.heightAt(b.m.position.x, b.m.position.z)) {
-      explode(b.m.position, 8, 8, 0xc8b89a, 15); b.life = 0; b.m.visible = false; continue;
+      explode(b.m.position, 8, 8, 0xc8b89a, 15); ctx.audio.at?.(b.m.position, 'impact', 0.4); b.life = 0; b.m.visible = false; continue;
     }
     d.copy(b.m.position).sub(segP); const len = d.length(); d.divideScalar(len);
     for (const tg of ctx.targets) {
       if (!tg.alive) continue;
       const c = tg.pos, t = THREE.MathUtils.clamp(tmp.copy(c).sub(segP).dot(d), 0, len);
-      if (tmp.copy(segP).addScaledVector(d, t).distanceTo(c) < tg.radius + 4) { tg.hit('gun'); b.life = 0; b.m.visible = false; break; }
+      if (tmp.copy(segP).addScaledVector(d, t).distanceTo(c) < tg.radius + 4) { tg.hit('gun'); ctx.audio.at?.(tg.pos, 'impact'); b.life = 0; b.m.visible = false; break; }
     }
   }
 }

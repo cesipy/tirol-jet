@@ -42,7 +42,7 @@ function snapToPeak(p, r) {
 }
 
 // ---- Innsbruck Airport runway 08/26 (measured from the orthophoto). Terrain is flattened under it.
-const rwA = ll2world(47.25914, 11.33154), rwB = ll2world(47.26176, 11.35763);   // west (08) and east (26) thresholds
+const rwA = ll2world(47.25887, 11.33160), rwB = ll2world(47.26163, 11.35711);   // west (08) and east (26) thresholds
 const RUNWAY = { a: rwA, b: rwB, width: 45, elev: 0, hdg: 0, length: rwA.distanceTo(rwB) };
 {
   const dir = rwB.clone().sub(rwA).normalize(), n = new THREE.Vector3(-dir.z, 0, dir.x);

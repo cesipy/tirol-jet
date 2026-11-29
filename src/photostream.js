@@ -1,0 +1,477 @@
+// Live photo + elevation streaming around the camera ("virtual texture light"), optional module (auto-loaded by main.js).
+//
+//  · Photo clipmap rings: up to 3 rings of basemap.at orthophoto tiles (CC BY 4.0, same source as the baked ORTHO/HIRES, so
+//    colours match), e.g. z15 (3.2 m/px) / z16 (1.6 m/px) / z17 (0.8 m/px). Each ring is one GPU texture of N×N tiles
+//    (256 px each) with TOROIDAL addressing: tile (tx,ty) lives in slot (tx mod N, ty mod N), so moving the window by one
+//    tile only replaces one row/column. The texture is sampled with REPEAT wrapping at uv = tile/N (continuous -> correct
+//    derivatives, no seam at the wrap). Mipmaps are rebuilt per uploaded tile by GPU blits (tiles are 2^k aligned, so a
+//    tile's mip chain never depends on its neighbours). Levels 0..8, the shader fades a ring out before it would need
+//    mip ≥ 6 (where neighbouring, possibly stale, slots could bleed in).
+//  · Per ring a tiny N×N RGBA mask texture (linear filtered, repeat): R = slot holds the right tile (0/1),
+//    G = soft weight (window-edge ramp × 0.5 s fade-in). Shader weight = clamp((R-0.75)*4) * G: never shows a stale or
+//    missing slot, ramps smoothly over ≥ ¼ tile towards missing tiles, the window edge and new tiles. Coarser ring /
+//    baked photo underneath, so nothing pops.
+//  · Elevation ring: AWS Terrarium z14 PNGs (~6.5 m/px, source in Austria = 10 m OGD DEM) decoded in a Worker to Float32,
+//    stored in an R32F toroidal texture. The terrain shader takes central differences (offset = max(1 texel, pixel
+//    footprint) -> no normal aliasing) for a crisp lighting normal, blended to the vertex normal by footprint and validity.
+//    Geometry, world.heightAt and physics are untouched.
+//  · Streaming: priority = distance in tiles, ×0.65 ahead of the camera / ×1.3 behind; ≤ 6 fetches in flight (≤ 2 for
+//    elevation); decoded tiles go to a small LRU; uploads are time-budgeted per frame (quality: 1/2/3 ms).
+//    The HTTP cache (basemap: max-age 14 d) handles revisits. Failures/404: slot stays empty (coarser layer shows), retried
+//    after 60 s.
+// URL: ?ps=0 disables, ?psdebug = tinted ring coverage on the terrain (blue z15 / green z16 / red z17), coverage on the
+// minimap, console counters every 2 s. ctx.photostream = { stats, rings, config } for tests.
+import { ctx, THREE, DEG } from './ctx.js';
+
+const Q = new URLSearchParams(location.search);
+const DEBUG = Q.has('psdebug');
+const PHOTO_URL = (z, x, y) => `https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/${z}/${y}/${x}.jpeg`;
+const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+const TS = 256;                 // tile size (px)
+const PHOTO_LEVELS = 9;         // mip levels per tile: 256 .. 1 px
+const MAX_INFLIGHT = 6, MAX_INFLIGHT_ELEV = 2, RETRY_S = 60, FADE_S = 0.5;
+const SLOTS = 3;                // photo ring slots in the shader (0 = coarsest)
+
+// per quality level: photo rings coarse -> fine ({z, n}: zoom, tiles per side), elevation ring, upload budget (ms/frame)
+const CONFIG = {
+  low: { photo: [{ z: 16, n: 8 }], elev: { z: 14, n: 4 }, budget: 1, lru: 32 },
+  medium: { photo: [{ z: 15, n: 10 }, { z: 16, n: 10 }, { z: 17, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, lru: 64 },
+  high: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 16 }], elev: { z: 14, n: 8 }, budget: 3, lru: 96 },
+};
+
+// ------------------------------------------------------------------------------------------------ shader extension
+const U = { psGain: { value: new THREE.Vector3(1, 1, 1) }, psRelief: { value: 1 } };
+for (let i = 0; i < SLOTS; i++) {
+  U['psTex' + i] = { value: null }; U['psMask' + i] = { value: null };
+  U['psXf' + i] = { value: new THREE.Vector4() }; U['psWin' + i] = { value: new THREE.Vector4() };
+}
+U.psHt = { value: null }; U.psHtMask = { value: null }; U.psHXf = { value: new THREE.Vector4() }; U.psHWin = { value: new THREE.Vector4() };
+const DBG_TINT = ['vec3(0.2, 0.4, 1.0)', 'vec3(0.2, 1.0, 0.3)', 'vec3(1.0, 0.25, 0.2)'];
+
+function shaderExt() {
+  let pars = `
+uniform vec3 psGain; uniform float psRelief;
+uniform sampler2D psHt, psHtMask; uniform vec4 psHXf, psHWin;
+// weight of a toroidal ring at uv from its mask: R = valid (hard 0/1, linear filtered), G = soft weight
+float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return clamp((k.r - 0.75) * 4.0, 0.0, 1.0) * k.g; }
+`;
+  let albedo = '';
+  for (let i = 0; i < SLOTS; i++) {
+    pars += `uniform sampler2D psTex${i}, psMask${i}; uniform vec4 psXf${i}, psWin${i};\n`;
+    // xf: uv = world.xz * xf.xy + xf.zw (uv = tile / N, relative to a multiple of N); win: window origin uv, log2(size), on
+    albedo += `
+  if (psWin${i}.w > 0.0) {
+    vec2 uv = vW.xz * psXf${i}.xy + psXf${i}.zw, q = uv - psWin${i}.xy;
+    if (min(q.x, q.y) > 0.0 && max(q.x, q.y) < 1.0) {
+      vec2 gx = dWx.xz * psXf${i}.xy, gy = dWy.xz * psXf${i}.xy;
+      float lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20)) + psWin${i}.z;
+      float w = psMaskW(psMask${i}, uv) * (1.0 - smoothstep(4.5, 5.5, lod));
+      if (w > 0.0) {
+        alb = mix(alb, textureGrad(psTex${i}, uv, gx, gy).rgb * psGain, w);
+        #ifdef PS_DEBUG
+        alb = mix(alb, ${DBG_TINT[i]} * dot(alb, vec3(0.33)) * 1.6, 0.45 * w);
+        #endif
+      }
+    }
+  }`;
+  }
+  const normal = `
+  if (psHWin.w > 0.0) {
+    vec2 uv = vW.xz * psHXf.xy + psHXf.zw, q = uv - psHWin.xy;
+    if (min(q.x, q.y) > 0.0 && max(q.x, q.y) < 1.0) {
+      vec2 gx = dWx.xz * psHXf.xy, gy = dWy.xz * psHXf.xy;
+      float fp = sqrt(max(dot(gx, gx), dot(gy, gy))) * psHWin.z;          // height texels per pixel
+      float w = psMaskW(psHtMask, uv) * (1.0 - smoothstep(4.0, 9.0, fp)) * psRelief;
+      if (w > 0.0) {
+        float e = max(1.0, fp) / psHWin.z;                                // offset (uv) = max(1 texel, footprint)
+        float hL = textureLod(psHt, uv - vec2(e, 0.0), 0.0).r, hR = textureLod(psHt, uv + vec2(e, 0.0), 0.0).r;
+        float hU = textureLod(psHt, uv - vec2(0.0, e), 0.0).r, hD = textureLod(psHt, uv + vec2(0.0, e), 0.0).r;
+        vec3 nd = normalize(vec3(hL - hR, 2.0 * e / psHXf.x, hU - hD));
+        n = normalize(mix(n, nd, w));
+      }
+    }
+  }`;
+  return { pars, albedo, normal, uniforms: U, defines: DEBUG ? { PS_DEBUG: '' } : {} };
+}
+
+// ------------------------------------------------------------------------------------------------ tile geometry
+const mercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * DEG / 2));
+// world (x, z) <-> global tile coordinates at zoom z (Web Mercator is linear in both, like the world frame)
+function tileXf(z) {
+  const w = ctx.world, T = w.bounds, n = 2 ** z;
+  const tW = (T.west + 180) / 360 * n, tE = (T.east + 180) / 360 * n;
+  const tN = (1 - mercY(T.north) / Math.PI) / 2 * n, tS = (1 - mercY(T.south) / Math.PI) / 2 * n;
+  return { kx: (tE - tW) / w.WM, bx: (tW + tE) / 2, kz: (tS - tN) / w.DM, bz: (tN + tS) / 2, tW, tE, tN, tS };
+}
+const mod = (a, n) => ((a % n) + n) % n;
+
+// ------------------------------------------------------------------------------------------------ GL helpers
+let gl = null, fbR = null, fbD = null, anisoExt = null, floatLinear = false;
+const tmpTexProps = tex => ctx.renderer.properties.get(tex);
+// a THREE.Texture that three binds but never uploads (version stays 0): we own the GL texture
+function wrapGLTexture(glTex) { const t = new THREE.Texture(); tmpTexProps(t).__webglTexture = glTex; return t; }
+
+class Ring {
+  constructor(kind, z, n, slot) {
+    this.kind = kind; this.z = z; this.n = n; this.slot = slot; this.size = n * TS; this.alive = true;
+    this.xf = tileXf(z); this.tileM = 1 / this.xf.kx;
+    const nn = n * n;
+    this.cTx = new Int32Array(nn).fill(-1); this.cTy = new Int32Array(nn).fill(-1);   // tile currently in the slot
+    this.rTx = new Int32Array(nn).fill(-1); this.rTy = new Int32Array(nn).fill(-1);   // tile requested for the slot
+    this.state = new Uint8Array(nn);   // 0 empty · 1 loading · 2 queued for upload · 3 ready · 4 failed · 5 outside the map
+    this.retry = new Float64Array(nn);
+    this.valid = new Uint8Array(nn); this.gCur = new Float32Array(nn); this.gTgt = new Float32Array(nn);
+    this.maskData = new Uint8Array(nn * 4);
+    this.mask = new THREE.DataTexture(this.maskData, n, n, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.mask.magFilter = this.mask.minFilter = THREE.LinearFilter; this.mask.generateMipmaps = false;
+    this.mask.wrapS = this.mask.wrapT = THREE.RepeatWrapping; this.mask.needsUpdate = true;
+    this.ox = null; this.oy = null; this.dirty = true; this.ready = 0;
+    this.uXf = new THREE.Vector4(); this.uWin = new THREE.Vector4();
+    // GPU texture
+    const st = ctx.renderer.state;
+    this.glTex = gl.createTexture();
+    st.bindTexture(gl.TEXTURE_2D, this.glTex);
+    if (kind === 'photo') {
+      gl.texStorage2D(gl.TEXTURE_2D, PHOTO_LEVELS, gl.SRGB8_ALPHA8, this.size, this.size);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, PHOTO_LEVELS - 1);
+      this.setAniso();
+      // clear all levels to a neutral ground colour (empty slots may bleed a little into coarse mips)
+      st.setScissorTest(false); st.buffers.color.setMask(true); st.buffers.color.setClear(0.12, 0.14, 0.09, 1);
+      st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbD);
+      for (let k = 0; k < PHOTO_LEVELS; k++) {
+        gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.glTex, k);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
+      st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    } else {
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R32F, this.size, this.size);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    this.tex = wrapGLTexture(this.glTex);
+    this.bytes = kind === 'photo' ? this.size * this.size * 4 * 4 / 3 : this.size * this.size * 4;
+  }
+  setAniso() {
+    if (!anisoExt || this.kind !== 'photo') return;
+    ctx.renderer.state.bindTexture(gl.TEXTURE_2D, this.glTex);
+    const a = Math.min(ctx.quality?.anisotropy || 4, ctx.renderer.capabilities.getMaxAnisotropy());
+    gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, a);
+  }
+  bind() {
+    if (this.kind === 'photo') {
+      const i = this.slot;
+      U['psTex' + i].value = this.tex; U['psMask' + i].value = this.mask; U['psXf' + i].value = this.uXf; U['psWin' + i].value = this.uWin;
+    } else { U.psHt.value = this.tex; U.psHtMask.value = this.mask; U.psHXf.value = this.uXf; U.psHWin.value = this.uWin; }
+  }
+  dispose() {
+    this.alive = false;
+    gl.deleteTexture(this.glTex); this.mask.dispose();
+    tmpTexProps(this.tex).__webglTexture = undefined;
+  }
+  wantX(s) { return this.ox + mod(s % this.n - this.ox, this.n); }
+  wantY(s) { return this.oy + mod(((s / this.n) | 0) - this.oy, this.n); }
+  inMap(tx, ty) { const X = this.xf; return tx + 1 > X.tW && tx < X.tE && ty + 1 > X.tN && ty < X.tS; }
+  edgeW(tx, ty) {
+    const n = this.n, a = tx - this.ox, b = ty - this.oy, e = Math.min(a, n - 1 - a, b, n - 1 - b);
+    return e <= 0 ? 0 : e === 1 ? 0.5 : 1;
+  }
+  // keep the window centred on (cx, cz) (world): shift by whole tiles once the centre is > 0.75 tile off
+  track(cx, cz) {
+    const X = this.xf, n = this.n;
+    const tx = cx * X.kx + X.bx - n / 2, ty = cz * X.kz + X.bz - n / 2;
+    if (this.ox === null) { this.ox = Math.round(tx); this.oy = Math.round(ty); this.reassign(); return; }
+    const dx = tx - this.ox, dy = ty - this.oy;
+    if (Math.abs(dx) <= 0.75 && Math.abs(dy) <= 0.75) return;
+    if (Math.abs(dx) > 0.75) this.ox += Math.round(dx);
+    if (Math.abs(dy) > 0.75) this.oy += Math.round(dy);
+    this.reassign();
+  }
+  reassign() {
+    const n = this.n, X = this.xf;
+    const orx = Math.floor(this.ox / n) * n, ory = Math.floor(this.oy / n) * n;
+    this.uXf.set(X.kx / n, X.kz / n, (X.bx - orx) / n, (X.bz - ory) / n);
+    this.uWin.set((this.ox - orx) / n, (this.oy - ory) / n, this.kind === 'photo' ? Math.log2(this.size) : this.size, 1);
+    let ready = 0;
+    for (let s = 0; s < n * n; s++) {
+      const tx = this.wantX(s), ty = this.wantY(s), st = this.state[s];
+      const ok = st === 3 && this.cTx[s] === tx && this.cTy[s] === ty;
+      if (ok) { this.gTgt[s] = this.edgeW(tx, ty); ready++; continue; }
+      this.valid[s] = 0; this.gCur[s] = 0; this.gTgt[s] = 0;
+      const same = this.rTx[s] === tx && this.rTy[s] === ty;
+      if ((st === 1 || st === 2 || st === 4) && same) continue;
+      this.state[s] = this.inMap(tx, ty) ? 0 : 5;
+    }
+    this.ready = ready; this.dirty = true;
+  }
+  animate(dt) {
+    if (!this.dirty) return;
+    let still = false;
+    const step = dt / FADE_S, M = this.maskData;
+    for (let s = 0; s < this.n * this.n; s++) {
+      let g = this.gCur[s]; const t = this.gTgt[s];
+      if (g !== t) { g = g < t ? Math.min(t, g + step) : Math.max(t, g - step); this.gCur[s] = g; if (g !== t) still = true; }
+      M[4 * s] = this.valid[s] ? 255 : 0; M[4 * s + 1] = Math.round(g * 255);
+    }
+    this.mask.needsUpdate = true; this.dirty = still;
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ elevation worker
+const WORKER_SRC = `
+let cv = null, g = null;
+self.onmessage = async (e) => {
+  const { id, url } = e.data;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const blob = await r.blob();
+    const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    if (!cv) { cv = new OffscreenCanvas(256, 256); g = cv.getContext('2d', { willReadFrequently: true }); }
+    g.clearRect(0, 0, 256, 256); g.drawImage(bmp, 0, 0); bmp.close();
+    const d = g.getImageData(0, 0, 256, 256).data, f = new Float32Array(65536);
+    for (let k = 0; k < 65536; k++) f[k] = d[4 * k] * 256 + d[4 * k + 1] + d[4 * k + 2] / 256 - 32768;
+    self.postMessage({ id, f, bytes: blob.size }, [f.buffer]);
+  } catch (err) { self.postMessage({ id, err: String(err) }); }
+};`;
+let worker = null, workerId = 0;
+const workerCb = new Map();
+function fetchElev(url) {
+  return new Promise((res, rej) => {
+    const id = ++workerId;
+    workerCb.set(id, { res, rej });
+    worker.postMessage({ id, url });
+  });
+}
+async function fetchPhoto(url) {
+  const r = await fetch(url, { mode: 'cors' });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const blob = await r.blob();
+  const bmp = await createImageBitmap(blob);
+  stats.bytes += blob.size;
+  return bmp;
+}
+
+// ------------------------------------------------------------------------------------------------ state
+let cfg = null, level = null, photoRings = [], elevRing = null, allRings = [], active = false;
+let inflight = 0, inflightElev = 0;
+const uploads = [];                 // {ring, s, tx, ty, data}
+const lru = new Map();              // key -> ImageBitmap | Float32Array (insertion order = age)
+const stats = { loaded: 0, failed: 0, uploaded: 0, bytes: 0, bytesElev: 0, uploadMs: 0, uploadMsMax: 0, frames: 0, gpuMB: 0 };
+const _fwd = new THREE.Vector3();
+let camX = 0, camZ = 0, fwdX = 0, fwdZ = 0;
+
+function lruGet(key) { const v = lru.get(key); if (v !== undefined) { lru.delete(key); lru.set(key, v); } return v; }
+function lruPut(key, v) {
+  if (lru.has(key)) { lru.delete(key); lru.set(key, v); return; }
+  lru.set(key, v);
+  while (lru.size > (cfg?.lru || 64)) {
+    const [k, old] = lru.entries().next().value;
+    lru.delete(k); if (old && old.close) old.close();
+  }
+}
+const keyOf = (ring, tx, ty) => `${ring.kind}${ring.z}/${tx}/${ty}`;
+
+function build(lv) {
+  for (const r of allRings) r.dispose();
+  for (const [, v] of lru) if (v && v.close) v.close();
+  lru.clear(); uploads.length = 0;
+  level = lv; cfg = CONFIG[lv] || CONFIG.medium;
+  photoRings = cfg.photo.map((c, k) => new Ring('photo', c.z, c.n, SLOTS - cfg.photo.length + k));
+  elevRing = floatLinear && worker ? new Ring('elev', cfg.elev.z, cfg.elev.n, 0) : null;
+  allRings = elevRing ? [...photoRings, elevRing] : photoRings.slice();
+  for (let i = 0; i < SLOTS; i++) U['psWin' + i].value = new THREE.Vector4();   // disabled unless a ring binds it
+  U.psHWin.value = new THREE.Vector4();
+  for (const r of allRings) r.bind();
+  stats.gpuMB = allRings.reduce((a, r) => a + r.bytes, 0) / 1048576;
+  ctx.perf?.holdDynRes?.(1);
+  if (ctx.photostream) Object.assign(ctx.photostream, { rings: allRings, config: cfg, level });
+}
+
+// ------------------------------------------------------------------------------------------------ scheduling
+// best missing slot over all rings: distance (in tiles of that ring) from the camera, cheaper ahead, dearer behind
+let pickR = null, pickS = -1;
+function pickNext(elevAllowed) {
+  let best = null, bestS = -1, bestP = Infinity;
+  const now = performance.now() / 1000;
+  for (const r of allRings) {
+    if (r.kind === 'elev' && !elevAllowed) continue;
+    const n = r.n, X = r.xf, bias = r.kind === 'elev' ? 0.7 : 1;
+    for (let s = 0; s < n * n; s++) {
+      const st = r.state[s];
+      if (st !== 0 && !(st === 4 && now > r.retry[s])) continue;
+      const tx = r.wantX(s), ty = r.wantY(s);
+      const dx = (tx + 0.5 - X.bx) / X.kx - camX, dz = (ty + 0.5 - X.bz) / X.kz - camZ;
+      const d = Math.sqrt(dx * dx + dz * dz) + 1e-3;
+      let p = d / r.tileM * (1 - 0.35 * (dx * fwdX + dz * fwdZ) / d) * bias;
+      if (r.edgeW(tx, ty) === 0) p += 2;
+      if (p < bestP) { bestP = p; best = r; bestS = s; }
+    }
+  }
+  pickR = best; pickS = bestS;
+  return best !== null;
+}
+function schedule() {
+  let guard = 0;
+  while (inflight < MAX_INFLIGHT && guard++ < 12) {
+    if (!pickNext(inflightElev < MAX_INFLIGHT_ELEV)) return;
+    const r = pickR, s = pickS, tx = r.wantX(s), ty = r.wantY(s), key = keyOf(r, tx, ty);
+    r.rTx[s] = tx; r.rTy[s] = ty;
+    const cached = lruGet(key);
+    if (cached) { lru.delete(key); r.state[s] = 2; uploads.push({ r, s, tx, ty, data: cached, key }); continue; }
+    r.state[s] = 1; inflight++;
+    const isElev = r.kind === 'elev';
+    if (isElev) inflightElev++;
+    const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(PHOTO_URL(r.z, tx, ty));
+    p.then(data => {
+      inflight--; if (isElev) inflightElev--;
+      stats.loaded++;
+      if (!r.alive) { if (data.close) data.close(); return; }
+      if (r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 2; uploads.push({ r, s, tx, ty, data, key }); }
+      else lruPut(key, data);
+      if (active) schedule();   // refill the pipe right away (not only once per frame)
+    }, err => {
+      inflight--; if (isElev) inflightElev--;
+      stats.failed++;
+      if (DEBUG) console.warn('[ps] tile failed', key, String(err));
+      if (r.alive && r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + RETRY_S; }
+    });
+  }
+}
+
+// ------------------------------------------------------------------------------------------------ uploads
+function uploadPhoto(r, s, bmp) {
+  const st = ctx.renderer.state, n = r.n, sx = s % n, sy = (s / n) | 0;
+  st.bindTexture(gl.TEXTURE_2D, r.glTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, sx * TS, sy * TS, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+  // mip chain of this tile only: blit level k-1 -> k (linear = 2x2 box, in linear light for sRGB)
+  st.setScissorTest(false);
+  st.bindFramebuffer(gl.READ_FRAMEBUFFER, fbR); st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbD);
+  for (let k = 1; k < PHOTO_LEVELS; k++) {
+    const a = TS >> (k - 1), b = TS >> k;
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, r.glTex, k - 1);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, r.glTex, k);
+    gl.blitFramebuffer(sx * a, sy * a, sx * a + a, sy * a + a, sx * b, sy * b, sx * b + b, sy * b + b, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+  }
+  st.bindFramebuffer(gl.READ_FRAMEBUFFER, null); st.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+}
+function uploadElev(r, s, f) {
+  const n = r.n, sx = s % n, sy = (s / n) | 0;
+  ctx.renderer.state.bindTexture(gl.TEXTURE_2D, r.glTex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, sx * TS, sy * TS, TS, TS, gl.RED, gl.FLOAT, f);
+}
+function processUploads() {
+  if (!uploads.length) return;
+  const t0 = performance.now(), budget = cfg.budget;
+  let k = 0;
+  while (k < uploads.length) {
+    const it = uploads[k++], r = it.r, s = it.s;
+    if (!r.alive) continue;
+    if (r.state[s] !== 2 || r.wantX(s) !== it.tx || r.wantY(s) !== it.ty) { lruPut(it.key, it.data); continue; }
+    if (r.kind === 'photo') {
+      if (it.data.width !== TS || it.data.height !== TS) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + 1e6; continue; }
+      uploadPhoto(r, s, it.data);
+    } else uploadElev(r, s, it.data);
+    lruPut(it.key, it.data);
+    r.cTx[s] = it.tx; r.cTy[s] = it.ty; r.state[s] = 3; r.valid[s] = 1; r.gTgt[s] = r.edgeW(it.tx, it.ty); r.ready++;
+    r.dirty = true; stats.uploaded++;
+    if (performance.now() - t0 > budget) break;
+  }
+  uploads.splice(0, k);
+  const ms = performance.now() - t0;
+  stats.uploadMs += ms; stats.uploadMsMax = Math.max(stats.uploadMsMax, ms);
+}
+
+// ------------------------------------------------------------------------------------------------ debug
+function drawMini(mx, toMini) {
+  const colors = ['rgba(80,120,255,', 'rgba(60,220,90,', 'rgba(255,80,60,', 'rgba(255,220,80,'];
+  for (const r of allRings) {
+    const X = r.xf, c = r.kind === 'elev' ? colors[3] : colors[r.slot];
+    const w2 = (tx, ty) => toMini({ x: (tx - X.bx) / X.kx, z: (ty - X.bz) / X.kz });
+    for (let s = 0; s < r.n * r.n; s++) {
+      const tx = r.wantX(s), ty = r.wantY(s), st = r.state[s];
+      if (r.kind === 'elev' && st === 3) continue;
+      const [a, b] = w2(tx, ty), [a2, b2] = w2(tx + 1, ty + 1);
+      mx.fillStyle = st === 3 ? c + (0.10 + 0.25 * r.gCur[s]) + ')' : st === 4 ? 'rgba(255,0,0,0.6)' : st === 1 || st === 2 ? 'rgba(255,255,255,0.35)' : 'rgba(0,0,0,0)';
+      mx.fillRect(a, b, a2 - a, b2 - b);
+    }
+    const [a, b] = w2(r.ox, r.oy), [a2, b2] = w2(r.ox + r.n, r.oy + r.n);
+    mx.strokeStyle = c + '0.95)'; mx.lineWidth = 1.2; mx.strokeRect(a, b, a2 - a, b2 - b);
+  }
+}
+let logT = 0, lastLoaded = 0, lastBytes = 0, lastBytesE = 0;
+function debugLog(now) {
+  if (now - logT < 2) return;
+  const secs = now - logT || 2; logT = now;
+  const rings = allRings.map(r => `${r.kind === 'elev' ? 'H' : 'P'}z${r.z}:${r.ready}/${r.n * r.n}`).join(' ');
+  let hcmp = '';
+  if (elevRing && elevRing.ready) {   // sanity: streamed elevation vs the game's terrain at the camera
+    const hs = sampleElev(camX, camZ);
+    if (hs !== null) hcmp = ` · DEM@cam ${hs.toFixed(0)} m vs world ${ctx.world.heightAt(camX, camZ).toFixed(0)} m`;
+  }
+  console.log(`[ps] ${level} · ${((stats.loaded - lastLoaded) / secs).toFixed(1)} tiles/s · ${((stats.bytes - lastBytes) / secs / 1024).toFixed(0)} KB/s photo + ${((stats.bytesElev - lastBytesE) / secs / 1024).toFixed(0)} KB/s DEM · queue ${uploads.length} · inflight ${inflight} · upload ${(stats.uploadMs / Math.max(1, stats.frames)).toFixed(2)} ms/frame (max ${stats.uploadMsMax.toFixed(2)}) · failed ${stats.failed} · ${rings} · GPU ${stats.gpuMB.toFixed(0)} MB${hcmp}`);
+  lastLoaded = stats.loaded; lastBytes = stats.bytes; lastBytesE = stats.bytesElev; stats.uploadMs = 0; stats.uploadMsMax = 0; stats.frames = 0;
+}
+// CPU lookup of a streamed elevation sample (debug only: reads from the LRU copy)
+function sampleElev(x, z) {
+  const r = elevRing, X = r.xf, tx = x * X.kx + X.bx, ty = z * X.kz + X.bz, ix = Math.floor(tx), iy = Math.floor(ty);
+  const f = lru.get(keyOf(r, ix, iy));
+  if (!f) return null;
+  const px = Math.min(255, Math.floor((tx - ix) * TS)), py = Math.min(255, Math.floor((ty - iy) * TS));
+  return f[py * TS + px];
+}
+
+// ------------------------------------------------------------------------------------------------ init / update
+export async function init() {
+  if (Q.get('ps') === '0' || !ctx.terrainExt) return;
+  const r = ctx.renderer;
+  gl = r.getContext();
+  if (!(gl instanceof WebGL2RenderingContext)) return;
+  anisoExt = r.extensions.get('EXT_texture_filter_anisotropic');
+  floatLinear = !!r.extensions.get('OES_texture_float_linear');
+  fbR = gl.createFramebuffer(); fbD = gl.createFramebuffer();
+  try {
+    if (typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined') {
+      worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' })));
+      worker.onmessage = e => {
+        const cb = workerCb.get(e.data.id); if (!cb) return;
+        workerCb.delete(e.data.id);
+        if (e.data.err) cb.rej(e.data.err); else { stats.bytesElev += e.data.bytes || 0; cb.res(e.data.f); }
+      };
+    }
+  } catch (e) { worker = null; }
+  ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG };
+  build(ctx.quality?.level || 'medium');
+  ctx.terrainExt.set(shaderExt());
+  ctx.onQualityChange?.push(q => {
+    if ((q.level || 'medium') !== level) build(q.level);
+    else for (const rr of photoRings) rr.setAniso();
+  });
+  if (DEBUG) ctx.miniHooks.push(drawMini);
+  active = true;
+}
+
+export function update(dt, now) {
+  if (!active) return;
+  const cam = ctx.camera;
+  cam.getWorldDirection(_fwd);
+  const hl = Math.hypot(_fwd.x, _fwd.z);
+  fwdX = hl > 1e-4 ? _fwd.x / hl : 0; fwdZ = hl > 1e-4 ? _fwd.z / hl : 0;
+  camX = cam.position.x; camZ = cam.position.z;
+  // windows are centred a little ahead of the camera (most of what is seen lies ahead); less when looking down
+  for (const r of allRings) {
+    const ahead = 0.2 * r.n * r.tileM * hl;
+    r.track(camX + fwdX * ahead, camZ + fwdZ * ahead);
+  }
+  schedule();
+  processUploads();
+  for (const r of allRings) r.animate(dt);
+  stats.frames++;
+  if (DEBUG) debugLog(now);
+}

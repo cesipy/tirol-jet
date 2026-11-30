@@ -1092,9 +1092,7 @@ function drawHud(hx, w, h) {
     hx.fillStyle = HS.red; hx.fillRect(w - 20 - 90 * S.comboT / COMBO_T, y + 12, 90 * S.comboT / COMBO_T, 3);
     y += 30;
   }
-  if (S.phase === 'fight' && !S.over) {
-    hx.font = `700 13px ${HS.font}`; txt(hx, `FEIND ${waveLeft()}`, w - 20, y + 4, HS.amberDim || HS.amber);
-  }
+  if (!S.over && !cam.on) drawObjectives(hx, w, Math.max(y + 10, h * 0.2));
   // hit marker at the gun cross
   if (S.marker > 0 && P.alive && !cam.on) {
     const s = proj(_a.copy(P.pos).addScaledVector(P.fwd, 700), w, h);
@@ -1117,6 +1115,60 @@ function drawHud(hx, w, h) {
   if (fallbackMissileOnPlayer() && P.alive) {
     hx.textAlign = 'center'; hx.font = `900 22px ${HS.font}`;
     if (Math.floor(S.simT * 4) % 2) txt(hx, 'MISSILE — BEAM / TERRAIN', w / 2, h * 0.62, HS.red);
+  }
+}
+// ---- persistent mission panel (right side): what is left in this wave, where it is and how to kill it, so a missed
+// banner / radio line never leaves the player guessing
+const COMPASS = ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'];
+function whereIs(list) {   // distance + compass direction from the jet to the nearest unit of the list
+  const P = ctx.plane; let best = null, bd = Infinity;
+  for (const u of list) { const d = Math.hypot(u.pos.x - P.pos.x, u.pos.z - P.pos.z); if (d < bd) { bd = d; best = u; } }
+  if (!best) return '';
+  const a = (Math.atan2(best.pos.x - P.pos.x, -(best.pos.z - P.pos.z)) / DEG + 360) % 360;
+  return bd < 1500 ? 'in der Nähe' : `${(bd / 1000).toFixed(bd < 10000 ? 1 : 0).replace('.', ',')} km ${COMPASS[Math.round(a / 45) % 8]}`;
+}
+function objectives() {
+  const live = units.filter(u => u.active && u.alive && u.wave === S.wave && !(u.kind === 'heli' && u.falling));
+  const of = f => live.filter(f), rows = [];
+  const boss = of(u => u.boss);
+  if (boss.length) {
+    const radar = boss.filter(u => u.kind === 'radar').length, sam = boss.filter(u => u.kind === 'sam').length, aa = boss.filter(u => u.kind === 'aa').length;
+    const parts = [radar && 'Radar', sam && `${sam} SAM`, aa && `${aa} Flak`].filter(Boolean).join(' · ');
+    rows.push([`Stellung ${S.region} zerstören`, `${parts} · ${whereIs(boss)}`, radar ? 'Radar zuerst (führt die SAMs) · Bombe V, Rakete X' : 'Bombe V, Rakete X, Kanone']);
+  }
+  const ft = of(u => u.kind === 'fighter'), nf = ft.length + (S.fighterQueue || 0);
+  if (nf) rows.push([`${nf === 1 ? 'Bandit' : nf + ' Banditen'} abschießen`, ft.length ? whereIs(ft) : 'kommen aus Nord', 'Tab: Ziel wählen · X: Rakete · Leer: Kanone']);
+  const he = of(u => u.kind === 'heli');
+  if (he.length) rows.push([`${he.length === 1 ? 'Hubschrauber' : he.length + ' Hubschrauber'} im ${he[0].route?.name || 'Tal'}`, whereIs(he), 'fliegen tief an den Hängen · Kanone oder Rakete']);
+  const cv = of(u => !u.boss && (u.kind === 'vehicle' || u.kind === 'aa'));
+  if (cv.length) rows.push([`Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`, whereIs(cv), 'Tiefangriff: Bombe V oder Kanone · Achtung Flak']);
+  return rows;
+}
+function drawObjectives(hx, w, y0) {
+  const x1 = w - 20;
+  let head, rows = [];
+  if (S.phase === 'wait') { head = 'AUFTRAG · STARTEN'; rows = [['Abheben von Piste 08', '', 'Vollgas (Shift) · ab ~280 km/h mit S ziehen · Feind kommt im Flug']]; }
+  else if (S.phase === 'brief') head = `WELLE ${S.wave + 1} · GLEICH`;
+  else if (S.phase === 'clear') { head = `WELLE ${S.wave} GESCHAFFT`; rows = [[`Nächste Welle in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`, '', 'Reparieren / aufmunitionieren: auf der Piste anhalten']]; }
+  else if (S.phase === 'fight') { head = `AUFTRAG · WELLE ${S.wave} · ${waveLeft()} FEINDE`; rows = objectives(); }
+  else return;
+  let hgt = 28, wd = 0;
+  hx.font = `900 13px ${HS.font}`; wd = hx.measureText(head).width;
+  for (const r of rows) {
+    hgt += r[1] ? 58 : 40;
+    hx.font = `800 15px ${HS.font}`; wd = Math.max(wd, hx.measureText('▸ ' + r[0]).width);
+    hx.font = `600 13px ${HS.font}`; wd = Math.max(wd, hx.measureText(r[2]).width + 14);
+  }
+  wd = Math.min(Math.ceil(wd) + 26, w * 0.42);
+  hx.fillStyle = 'rgba(7,12,23,0.7)'; hx.fillRect(x1 - wd, y0, wd + 8, hgt);
+  hx.fillStyle = HS.red; hx.fillRect(x1 - wd, y0, 3, hgt);
+  hx.textAlign = 'left'; hx.textBaseline = 'alphabetic';
+  const x = x1 - wd + 14; let y = y0 + 20;
+  hx.font = `900 13px ${HS.font}`; txt(hx, head, x, y, HS.red); y += 22;
+  for (const [title, where, how] of rows) {
+    hx.font = `800 15px ${HS.font}`; txt(hx, '▸ ' + title, x, y, HS.cream); y += 18;
+    if (where) { hx.font = `700 13px ${HS.font}`; txt(hx, where, x + 14, y, HS.amber); y += 17; }
+    hx.font = `600 13px ${HS.font}`; txt(hx, how, x + 14, y, HS.cream); y += 23;
   }
 }
 const DIAG = [[-0.707, -0.707], [0.707, -0.707], [-0.707, 0.707], [0.707, 0.707]];
@@ -1311,7 +1363,7 @@ export function update(dt, now) {
   for (const e of feed) e.t += dt;
   if (S.comboT > 0) S.comboT -= dt; else S.combo = 0;
   if (S.marker > 0) S.marker -= dt;
-  if ((radioT -= dt) <= 0 && radio.length) { radioCur = radio.shift(); radioT = 5; ctx.audio.burst?.(0.06, 2500, 'bandpass', 0.12); }
+  if ((radioT -= dt) <= 0 && radio.length) { radioCur = radio.shift(); radioT = 8; ctx.audio.burst?.(0.06, 2500, 'bandpass', 0.12); }
   trackShots(dt); rearm();
   const t0 = performance.now();
   for (let i = 0; i < FAST; i++) sim(dt);

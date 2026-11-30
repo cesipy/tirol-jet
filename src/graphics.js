@@ -421,6 +421,7 @@ uniform sampler2D tDepth;
 uniform mat4 uProjInv, uCamWorld;
 uniform vec3 uCamPos;
 uniform float uLogF, uTime, uPix;
+uniform vec2 uUV, uUVMax;   // valid part of the scene depth (dynamic resolution, postfx.js)
 varying vec2 vUv;
 ${ATMOS_GLSL}
 float cLod;
@@ -437,7 +438,7 @@ void main() {
   vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
   vec3 vd = normalize(v.xyz / v.w);
   vec3 rd = normalize(mat3(uCamWorld) * vd), ro = uCamPos;
-  float dz = texture2D(tDepth, vUv).x;
+  float dz = texture2D(tDepth, min(vUv * uUV, uUVMax)).x;
   float sceneDist = dz >= 0.99999 ? 1e9 : (exp2(dz * uLogF) - 1.0) / max(-vd.z, 1e-4);
   float H = atmCloud.y + atmCloud.z * 0.3;
   float t = abs(rd.y) < 1e-4 ? -1.0 : (H - ro.y) / rd.y;
@@ -466,13 +467,14 @@ void main() {
   gl_FragColor = vec4(col * a, a);
 }`;
 const COMP_FS = /* glsl */`
-uniform sampler2D tScene, tCloud; uniform vec2 uTexel; varying vec2 vUv;
+uniform sampler2D tScene, tCloud; uniform vec2 uTexel, uUV, uUVMax, uCUV, uCUVMax; varying vec2 vUv;
+vec4 C(vec2 o) { return texture2D(tCloud, min(vUv * uCUV + uTexel * o, uCUVMax)); }
 void main() {
   // 5-tap tent filter of the low-res cloud buffer: upsamples and removes the march jitter noise
-  vec4 c = texture2D(tCloud, vUv) * 0.28;
-  c += texture2D(tCloud, vUv + uTexel * vec2(1.1, 0.4)) * 0.18 + texture2D(tCloud, vUv + uTexel * vec2(-0.4, 1.1)) * 0.18;
-  c += texture2D(tCloud, vUv + uTexel * vec2(-1.1, -0.4)) * 0.18 + texture2D(tCloud, vUv + uTexel * vec2(0.4, -1.1)) * 0.18;
-  vec4 s = texture2D(tScene, vUv);
+  vec4 c = C(vec2(0.0)) * 0.28;
+  c += C(vec2(1.1, 0.4)) * 0.18 + C(vec2(-0.4, 1.1)) * 0.18;
+  c += C(vec2(-1.1, -0.4)) * 0.18 + C(vec2(0.4, -1.1)) * 0.18;
+  vec4 s = texture2D(tScene, min(vUv * uUV, uUVMax));
   gl_FragColor = vec4(s.rgb * (1.0 - c.a) + c.rgb, 1.0);
 }`;
 const QUAD_VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
@@ -485,17 +487,28 @@ class CloudPass extends Pass {
     this.mat = new THREE.ShaderMaterial({
       defines: { ATM_U: '' }, vertexShader: QUAD_VS, fragmentShader: CLOUD_FS, depthTest: false, depthWrite: false,
       uniforms: { ...ATM_UNIFORMS, tDepth: { value: null }, uProjInv: { value: new THREE.Matrix4() }, uCamWorld: { value: new THREE.Matrix4() },
-        uCamPos: { value: new THREE.Vector3() }, uLogF: { value: 1 }, uTime: timeUniform, uPix: { value: 0.002 } },
+        uCamPos: { value: new THREE.Vector3() }, uLogF: { value: 1 }, uTime: timeUniform, uPix: { value: 0.002 }, uUV: { value: new THREE.Vector2(1, 1) }, uUVMax: { value: new THREE.Vector2(1, 1) } },
     });
     this.comp = new THREE.ShaderMaterial({ vertexShader: QUAD_VS, fragmentShader: COMP_FS, depthTest: false, depthWrite: false,
-      uniforms: { tScene: { value: null }, tCloud: { value: this.rt.texture }, uTexel: { value: new THREE.Vector2() } } });
+      uniforms: { tScene: { value: null }, tCloud: { value: this.rt.texture }, uTexel: { value: new THREE.Vector2() }, uUV: this.mat.uniforms.uUV, uUVMax: this.mat.uniforms.uUVMax,
+        uCUV: { value: new THREE.Vector2(1, 1) }, uCUVMax: { value: new THREE.Vector2(1, 1) } } });
     this.q1 = new FullScreenQuad(this.mat); this.q2 = new FullScreenQuad(this.comp);
-    this.w = 1; this.h = 1;
+    this.w = 1; this.h = 1; this.view = 1; this.ch = 1;
   }
   setSize(w, h) {
     this.w = w; this.h = h;
     const cw = Math.max(1, Math.round(w * this.scale)), ch = Math.max(1, Math.round(h * this.scale));
     this.rt.setSize(cw, ch); this.comp.uniforms.uTexel.value.set(1 / cw, 1 / ch);
+    this.setView(null, null, this.view);
+  }
+  // dynamic resolution (postfx.js): scene uv extent; the cloud buffer uses the same fraction of its own size (viewport only)
+  setView(uv, uvMax, s) {
+    const U = this.comp.uniforms;
+    if (uv) { U.uUV.value.copy(uv); U.uUVMax.value.copy(uvMax); }
+    this.view = s;
+    const cw = this.rt.width, ch = this.rt.height, vw = Math.max(1, Math.round(cw * s)), vh = Math.max(1, Math.round(ch * s));
+    this.rt.viewport.set(0, 0, vw, vh); this.ch = vh;
+    U.uCUV.value.set(vw / cw, vh / ch); U.uCUVMax.value.set((vw - 0.5) / cw, (vh - 0.5) / ch);
   }
   setScale(s) { if (s !== this.scale) { this.scale = s; this.setSize(this.w, this.h); } }
   render(renderer, writeBuffer, readBuffer) {
@@ -503,7 +516,7 @@ class CloudPass extends Pass {
     U.tDepth.value = readBuffer.depthTexture;
     U.uProjInv.value.copy(cam.projectionMatrixInverse); U.uCamWorld.value.copy(cam.matrixWorld);
     U.uCamPos.value.copy(cam.position); U.uLogF.value = Math.log2(cam.far + 1);
-    U.uPix.value = 2 * Math.tan(cam.fov * Math.PI / 360) / Math.max(1, this.rt.height);
+    U.uPix.value = 2 * Math.tan(cam.fov * Math.PI / 360) / Math.max(1, this.ch);
     renderer.setRenderTarget(this.rt); this.q1.render(renderer);
     this.comp.uniforms.tScene.value = readBuffer.texture;
     renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer); this.q2.render(renderer);
@@ -704,7 +717,7 @@ function makeCumulus() {
     vertexShader: CU_VS, fragmentShader: CU_FS, transparent: true, depthWrite: false, fog: false,
   });
   cu.mesh = new THREE.Mesh(g, mat);
-  cu.mesh.frustumCulled = false; cu.mesh.renderOrder = -5; cu.mesh.name = 'cumulus';
+  cu.mesh.frustumCulled = false; cu.mesh.renderOrder = -5; cu.mesh.name = 'cumulus';   // after the ground light points (-6: traffic, airport), before every other transparent
   ctx.scene.add(cu.mesh);
 }
 const CU_N = { low: 150, medium: 220, high: 300 };
@@ -749,8 +762,14 @@ function updateCumulus(lvl, time) {
   // back-to-front order, no allocations: insertion sort in place, starting from last frame's order (nearly sorted);
   // re-sorted every 3rd frame or after the camera moved > 150 m (puffs drift slowly)
   const order = cu.order;
-  if (n !== cu.prevN || --cu.sortT <= 0 || cu.sortCam.distanceToSquared(cam) > 150 * 150) {
-    if (n !== cu.prevN) for (let k = 0; k < n; k++) order[k] = idx[k];
+  // (when the puff count changed - clusters wrapping round the camera, frequent in fast flight - the old order is invalid:
+  // a full O(n log n) sort then; insertion sort from scratch would be O(n^2), several ms for ~2-3k puffs)
+  if (n !== cu.prevN) {
+    for (let k = 0; k < n; k++) order[k] = idx[k];
+    cu.sortSub = cu.sortSub?.length === n ? cu.sortSub : order.subarray(0, n);
+    cu.sortSub.sort(cu.byKey ??= (a, b) => cu.key[b] - cu.key[a]);
+    cu.prevN = n; cu.sortT = 3; cu.sortCam.copy(cam);
+  } else if (--cu.sortT <= 0 || cu.sortCam.distanceToSquared(cam) > 150 * 150) {
     for (let k = 1; k < n; k++) {
       const v = order[k], kv = key[v]; let j = k - 1;
       while (j >= 0 && key[order[j]] < kv) { order[j + 1] = order[j]; j--; }
@@ -783,7 +802,7 @@ function cumulusTransmittance(o, d) {
 }
 
 // ------------------------------------------------------------------------------------------------ post-processing
-let pipe, flare, clouds, pmrem, envScene, envRT = null, post = true;
+let pipe, flare, clouds, pmrem, envScene, envRT = null, post = true, pmremKept = null;
 let sunVisSm = 0, envT = 0;
 const _v = new THREE.Vector3(), _o = new THREE.Vector3();
 
@@ -810,7 +829,12 @@ function updateEnv() {
     envScene = new THREE.Scene();
     envScene.add(new THREE.Mesh(new THREE.SphereGeometry(50, 32, 16), makeSkyMaterial(0, true)));
   }
-  const rt = pmrem.fromScene(envScene, 0.02, 0.1, 200);
+  // three.js makes + disposes a 'PMREM.Background' material in every fromScene(): the first one is kept (never disposed) so its
+  // program stays cached - else every env rebuild (time of day / weather change) relinks it during the game
+  const md = THREE.Material.prototype.dispose;
+  if (!pmremKept) THREE.Material.prototype.dispose = function () { if (!pmremKept && this.name === 'PMREM.Background') { pmremKept = this; return; } md.call(this); };
+  let rt;
+  try { rt = pmrem.fromScene(envScene, 0.02, 0.1, 200); } finally { THREE.Material.prototype.dispose = md; }
   ctx.scene.environment = rt.texture;
   envRT?.dispose(); envRT = rt;
 }

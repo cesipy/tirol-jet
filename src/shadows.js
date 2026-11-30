@@ -242,7 +242,7 @@ function fit(i, n0, n1, cam, L, ext) {
 export function initShadows() {
   configure();
   ctx.onQualityChange?.push(q => configure(q));
-  ctx.shadows = { glsl: SHADOW_GLSL, uniforms: SHADOW_UNIFORMS, state: S, layer: LAYER, configure, scan, render: () => renderShadows() };
+  ctx.shadows = { glsl: SHADOW_GLSL, uniforms: SHADOW_UNIFORMS, state: S, layer: LAYER, configure, scan, warm: warmShadows, render: () => renderShadows() };
 }
 
 // per frame (graphics.update): strength 0 until render() runs (the hangar renders its own scene instead)
@@ -250,6 +250,27 @@ export function updateShadows(dt) {
   SHADOW_UNIFORMS.tjShTexel.value.w = 0;
   if (!S.on) return;
   if ((S.scanT -= dt) <= 0) { S.scanT = 0.5; scan(); }
+}
+
+// pipeline warm-up (main.js precompile, inside perf.warmDraw: every object visible, no culling): draw all casters once with
+// their depth twins into an 8x8 corner of the atlas, so the first real cascade frame creates no GPU pipeline state
+export function warmShadows() {
+  if (!S.on || !S.rt) return;
+  scan();
+  const { renderer, scene } = ctx, sc = S.cams[0] || new THREE.OrthographicCamera();
+  for (const o of S.casters) { _saved.push(o.material); o.material = Array.isArray(o.material) ? o.material.map(depthMaterial) : depthMaterial(o.material); }
+  const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear;
+  try {
+    renderer.autoClear = false;
+    S.rt.viewport.set(0, 0, 8, 8); S.rt.scissor.set(0, 0, 8, 8);
+    renderer.setRenderTarget(S.rt);
+    sc.layers.set(LAYER); sc.layers.enable(LAYER_TREES);
+    renderer.render(proxyScene(scene), sc);
+  } finally {
+    for (let k = 0; k < S.casters.length; k++) S.casters[k].material = _saved[k];
+    _saved.length = 0; S.valid = 0;
+    renderer.autoClear = prevAuto; renderer.setRenderTarget(prevRT);
+  }
 }
 
 // last cascade: the near-LOD building cells (3 km) cast with their simple far twin
@@ -265,8 +286,20 @@ function lodSwap(on) {
 }
 
 // render the cascades for ctx.camera; call right before the main scene render
+// The cascades render a proxy scene that shares the main scene's children array: three.js keeps the light setup per scene,
+// and the shadow cameras see no lights (caster layers only). Rendering ctx.scene itself would flip the light-state
+// version twice per frame, which makes three.js re-derive the program parameters + cache key of EVERY lit material every
+// frame (~1 MB of garbage per frame -> frequent GC pauses). Same environment -> same depth-twin programs as before.
 const _saved = [];
-export function renderShadows() {
+let proxy = null;
+function proxyScene(scene) {
+  if (!proxy) { proxy = new THREE.Scene(); proxy.matrixWorldAutoUpdate = false; proxy.matrixAutoUpdate = false; }
+  proxy.children = scene.children;   // shared array (never mutated through the proxy)
+  proxy.environment = scene.environment; proxy.fog = scene.fog; proxy.background = null;
+  return proxy;
+}
+// fresh = the caller already ran scene.updateMatrixWorld() this frame (postfx.js: one scene-graph update per frame, not two)
+export function renderShadows(fresh = false) {
   if (!S.on || !S.rt) return;
   const el = Math.asin(Math.max(-1, Math.min(1, SUN_DIR.y))) / DEG;
   const strength = Math.max(0, Math.min(1, (el + 1) / 3.5)) * (ctx.timeOfDay?.nightFactor > 0.8 ? 0 : 1);
@@ -290,7 +323,9 @@ export function renderShadows() {
   const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevAutoUpd = scene.matrixWorldAutoUpdate;
   const prevBg = scene.background;
   renderer.autoClear = false; scene.background = null;
-  scene.updateMatrixWorld(); scene.matrixWorldAutoUpdate = false;
+  if (!fresh) scene.updateMatrixWorld();
+  scene.matrixWorldAutoUpdate = false;
+  const shScene = proxyScene(scene);
   try {
     for (let i = 0; i < S.n; i++) {
       if ((i === lastI && skipLast) || i === S.dbg.skip) continue;
@@ -300,7 +335,7 @@ export function renderShadows() {
       renderer.clear(false, true, false);
       sc.layers.set(LAYER); if (i < S.treeCascades) sc.layers.enable(LAYER_TREES);
       if (i === Math.max(1, S.n - 1)) lodSwap(true);   // last cascade (texels of metres): simple building boxes
-      renderer.render(scene, sc);
+      renderer.render(shScene, sc);
     }
   } finally {
     lodSwap(false);

@@ -90,7 +90,11 @@ const yieldNow = () => new Promise(r => {
 });
 
 // ------------------------------------------------------------------ frame pacing / dynamic resolution
-const dyn = { pr: quality.pixelRatio, ema: 16.7, cpu: 4, over: 0, under: 0, hold: 6, upWait: 4, lastUp: -1e9, changes: 0 };
+// Dynamic resolution scales only the post pipeline's internal render targets (perf.renderScale, read by postfx.js every
+// frame: viewport sub-rectangles, no reallocation): the canvas, its drawing buffer and every onResize hook stay untouched,
+// so a step costs nothing and can be small (1/16) and quick. dyn.pr = effective pixel ratio = quality.pixelRatio x scale.
+const SCALE_STEP = 1 / 16;
+const dyn = { pr: quality.pixelRatio, scale: 1, ema: 16.7, cpu: 4, over: 0, under: 0, hold: 6, upWait: 4, lastUp: -1e9, changes: 0 };
 let lastFrameT = 0, lastRenderT = 0, frameN = 0, hiddenReset = true;
 const stats = { fps: 0, frameMs: 0, updateMs: 0, renderMs: 0, cpuLast: 4, skipped: 0 };
 const modT = new Map();   // name -> accumulated ms in the current window
@@ -124,28 +128,31 @@ function setPR(pr) {
   r.setSize(innerWidth, innerHeight);
   for (const f of ctx.onResize || []) { try { f(); } catch (e) { console.warn('onResize', e); } }
 }
+function setScale(sc) {
+  sc = Math.round(Math.max(0.25, Math.min(1, sc)) * 1000) / 1000;
+  dyn.scale = sc; dyn.pr = quality.pixelRatio * sc; perf.renderScale = sc;
+}
 function dynStep(interval, cap) {
   const budget = 1000 / (cap > 0 ? cap : 60);
   dyn.ema += (Math.min(interval, budget * 2) - dyn.ema) * 0.08;   // clamped: single hitches (uploads, GC) must not trigger it
   dyn.cpu += (stats.cpuLast - dyn.cpu) * 0.08;
   const sec = interval / 1000, now = performance.now();
   if ((dyn.hold -= sec) > 0) return;
-  const target = quality.pixelRatio, floor = Math.min(MIN_PR, target);
-  const step = dyn.pr > 1.25 ? 0.25 : 0.125;
-  // too slow (> ~18 ms at 60 fps) for 0.75 s -> lower the resolution
+  const floor = Math.min(1, MIN_PR / quality.pixelRatio);
+  // too slow (> ~18 ms at 60 fps) for 1.5 s -> one small step down
   // (only if the GPU is the likely bottleneck: when the JS work alone eats the budget, fewer pixels would not help)
   if (dyn.ema > budget * 1.12 && dyn.cpu < budget * 0.8) { dyn.over += sec; dyn.under = 0; } else { dyn.over = 0; }
-  if (dyn.over > 1.25 && dyn.pr > floor + 1e-3) {
-    dyn.pr = Math.max(floor, dyn.pr - step); setPR(dyn.pr); dyn.changes++;
-    if (now - dyn.lastUp < 5000) dyn.upWait = Math.min(60, dyn.upWait * 2);   // the last raise did not hold: back off
-    dyn.over = 0; dyn.hold = 1.5; dyn.ema = budget; return;
+  if (dyn.over > 1.5 && dyn.scale > floor + 1e-3) {
+    setScale(Math.max(floor, dyn.scale - SCALE_STEP)); dyn.changes++;
+    if (now - dyn.lastUp < 8000) dyn.upWait = Math.min(60, dyn.upWait * 2);   // the last raise did not hold: back off (anti-churn)
+    dyn.over = 0; dyn.hold = 2; dyn.ema = budget * 1.06; return;
   }
   // headroom: clearly fast (< ~12 ms) or vsync-locked with a light CPU load -> probe one step up
   const fast = dyn.ema < budget * 0.72 || (dyn.ema < budget * 1.04 && dyn.cpu < budget * 0.45);
-  if (fast && dyn.pr < target - 1e-3) dyn.under += sec; else dyn.under = 0;
+  if (fast && dyn.scale < 1 - 1e-3) dyn.under += sec; else dyn.under = 0;
   if (dyn.under > dyn.upWait) {
-    dyn.pr = Math.min(target, dyn.pr + step); setPR(dyn.pr); dyn.changes++;
-    dyn.lastUp = now; dyn.under = 0; dyn.hold = 1.5;
+    setScale(Math.min(1, dyn.scale + SCALE_STEP)); dyn.changes++;
+    dyn.lastUp = now; dyn.under = 0; dyn.hold = 2;
   }
 }
 // main.js calls this at the end of a rendered frame with its own measurements
@@ -165,6 +172,71 @@ function endFrame(updateMs, renderMs) {
 const addTime = (name, ms) => modT.set(name, (modT.get(name) || 0) + ms);
 function time(name, fn) { const t = performance.now(); try { return fn(); } finally { addTime(name, performance.now() - t); } }
 
+// ------------------------------------------------------------------ geometry pre-upload
+// three.js uploads a geometry's buffers the first time the object passes frustum culling. Large meshes that exist long
+// before they are seen (building cells, terrain LOD index buffers) would otherwise all upload in the frame the camera turns
+// towards them (10-20 MB in one frame when rolling / yawing quickly). preupload(obj) queues the object; pumpPreupload()
+// (main loop, once per frame) uploads at most ~UPLOAD_BYTES per frame (at least one object) by drawing the queued
+// objects with a trivial override material into a 1x1 target (no culling, temporarily visible).
+const UPLOAD_BYTES = 3e6;
+const upQ = [], upDone = new WeakSet();
+let upHead = 0, up = null;
+const geoBytes = g => { let b = g.index ? g.index.array.byteLength : 0; for (const k in g.attributes) b += g.attributes[k].array?.byteLength || 0; return b; };
+function preupload(obj) { if (obj?.geometry && !upDone.has(obj.geometry)) upQ.push(obj); }
+const _upList = [], _upSaved = [];
+function pumpPreupload(budget = UPLOAD_BYTES) {
+  if (upHead >= upQ.length) { if (upHead) { upQ.length = 0; upHead = 0; } return 0; }
+  const r = ctx.renderer, T = ctx.THREE; if (!r) return 0;
+  if (!up) {
+    up = { scene: new T.Scene(), cam: new T.OrthographicCamera(-1, 1, 1, -1, 0, 1), rt: new T.WebGLRenderTarget(1, 1, { depthBuffer: false }) };
+    up.scene.overrideMaterial = new T.MeshBasicMaterial({ colorWrite: false, depthTest: false, depthWrite: false });
+    up.scene.matrixWorldAutoUpdate = false; up.cam.layers.enableAll(); up.cam.matrixAutoUpdate = false;
+  }
+  let bytes = 0;
+  while (upHead < upQ.length && (!_upList.length || bytes < budget)) {
+    const o = upQ[upHead++], g = o.geometry;
+    if (!g || upDone.has(g)) continue;
+    upDone.add(g); bytes += geoBytes(g); _upList.push(o);
+  }
+  if (!_upList.length) return 0;
+  for (const o of _upList) { _upSaved.push(o.visible, o.frustumCulled); o.visible = true; o.frustumCulled = false; }
+  const prevRT = r.getRenderTarget(), prevAuto = r.autoClear;
+  up.scene.children = _upList;   // proxy: the objects keep their real parent
+  try { r.autoClear = false; r.setRenderTarget(up.rt); r.render(up.scene, up.cam); }
+  catch (e) { console.warn('preupload', e); }
+  finally {
+    for (let k = 0; k < _upList.length; k++) { _upList[k].visible = _upSaved[2 * k]; _upList[k].frustumCulled = _upSaved[2 * k + 1]; }
+    up.scene.children = []; _upList.length = 0; _upSaved.length = 0;
+    r.setRenderTarget(prevRT); r.autoClear = prevAuto;
+  }
+  return bytes;
+}
+
+// ------------------------------------------------------------------ pipeline warm-up
+// renderer.compileAsync() only links programs. ANGLE (Metal / D3D) builds the GPU pipeline state of a program at its FIRST
+// DRAW with a given target format / blend / vertex layout: 10-100 ms stalls when a missile, explosion, weather layer or
+// combat unit first appears. warmDraw(scene, draw) makes every object drawable for one call of draw() - hidden objects and
+// all LOD levels visible, no frustum culling, empty instanced / ranged buffers drawn with one element - and restores it.
+// draw() renders into tiny viewports of the real targets (main.js: HDR scene target + shadow atlas). Large geometry that is
+// not uploaded yet (> maxBytes) is skipped: its material variants are the ones on screen anyway (terrain, building cells).
+function warmDraw(scene, draw, maxBytes = 1.5e6) {
+  const undo = [];
+  const set = (o, k, v) => { undo.push(o, k, o[k]); o[k] = v; };
+  scene.traverse(o => {
+    if (o.isLOD) set(o, 'autoUpdate', false);
+    if (!o.visible) set(o, 'visible', true);
+    const g = o.geometry;
+    if (!g || !(o.isMesh || o.isPoints || o.isLine || o.isSprite)) return;
+    if (!o.isSprite && geoBytes(g) > maxBytes && !upDone.has(g)) { set(o, 'visible', false); return; }
+    if (o.frustumCulled) set(o, 'frustumCulled', false);
+    if (o.isInstancedMesh && o.count === 0) set(o, 'count', 1);
+    if (g.isInstancedBufferGeometry && g.instanceCount === 0) set(g, 'instanceCount', 1);
+    if (g.drawRange.count === 0) { undo.push(g.drawRange, 'count', 0); g.drawRange.count = 3; }
+  });
+  try { draw(); } catch (e) { console.warn('warmDraw', e); }
+  finally { for (let i = undo.length - 3; i >= 0; i -= 3) undo[i][undo[i + 1]] = undo[i + 2]; }
+}
+
 // ------------------------------------------------------------------ quality changes
 function setQuality(level, { save = true, msg = true } = {}) {
   if (!LEVELS.includes(level)) return;
@@ -172,8 +244,8 @@ function setQuality(level, { save = true, msg = true } = {}) {
   Object.assign(quality, fromLevel(level), { auto: false });
   if (save) { try { localStorage.setItem(STORE, level); } catch (e) { /* ignore */ } }
   // live: pixel ratio (restart dynamic resolution at the new target), frame cap, terrain LOD, particle budget, anisotropy
-  dyn.pr = quality.pixelRatio; dyn.hold = 2; dyn.upWait = 4; dyn.over = dyn.under = 0;
-  setPR(dyn.pr);
+  dyn.hold = 2; dyn.upWait = 4; dyn.over = dyn.under = 0;
+  setScale(1); setPR(quality.pixelRatio);
   for (const f of ctx.onQualityChange) { try { f(quality, prev); } catch (e) { console.warn('onQualityChange', e); } }
   syncMenu();
   if (msg) {
@@ -226,7 +298,7 @@ function drawOverlay() {
     `CPU update ${f1(stats.updateMs)} ms · render ${f1(stats.renderMs)} ms`,
     info ? `calls ${info.render.calls}  tris ${fK(info.render.triangles)}  pts ${fK(info.render.points)}` : '',
     info ? `geo ${info.memory.geometries}  tex ${info.memory.textures}  programs ${info.programs?.length ?? '?'}` : '',
-    `quality ${q.level}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} / ${q.pixelRatio}  dpr ${dpr()}`,
+    `quality ${q.level}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
     db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ema ${f1(dyn.ema)})` : '',
     w?.lodStats ? `terrain LOD 1/2/4: ${w.lodStats.join(' / ')}` : '',
     '— per frame (ms) —',
@@ -241,7 +313,7 @@ let _v2 = null;
 export function initPerf() {
   _v2 = new ctx.THREE.Vector2();
   ctx.renderer.info.autoReset = false;   // reset once per frame in beginFrame(): counts every composer pass, not just the last
-  dyn.pr = quality.pixelRatio;
+  setScale(1);
   hookMenu();
   ctx.input?.onPress((code, e) => {
     if (e?.target?.tagName === 'SELECT' || e?.target?.tagName === 'INPUT') return;
@@ -253,6 +325,7 @@ export function initPerf() {
 
 export const perf = {
   quality, boot, mark, time, addTime, beginFrame, endFrame, setQuality, cycleQuality, toggleOverlay, setPixelRatio: setPR,
-  shouldYield, yield: yieldNow, holdDynRes: secs => { dyn.hold = Math.max(dyn.hold, secs); dyn.over = dyn.under = 0; }, stats, dyn, modAvg: () => modAvg, detectLevel, PRESETS,
+  renderScale: 1, renderPR: () => (ctx.renderer?.getPixelRatio() ?? 1) * dyn.scale,
+  shouldYield, yield: yieldNow, preupload, pumpPreupload, warmDraw, holdDynRes: secs => { dyn.hold = Math.max(dyn.hold, secs); dyn.over = dyn.under = 0; }, stats, dyn, modAvg: () => modAvg, detectLevel, PRESETS,
 };
 ctx.perf = perf;

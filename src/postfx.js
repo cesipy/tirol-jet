@@ -8,6 +8,9 @@
 //      + exposure (preset x gentle auto) + ACES + sRGB + dither
 //   -> AA: FXAA (low) | SMAA (medium, high) -> screen
 // Quality fields (perf.js): bloom, bloomRes, ao, aa ('fxaa' | 'smaa'), msaa (samples). Applied live on quality change.
+// Dynamic resolution (ctx.perf.renderScale, 0.5..1): the scene / cloud / AO passes draw into the top-left sub-rectangle of
+// their full-size targets (viewport only: no reallocation, no canvas resize); the passes read them through uv scales and the
+// final pass upsamples bilinearly to the full canvas (bloom, AA stay at full size). At scale 1 the output is unchanged.
 // Debug: ?ao=0 ?aa=fxaa|smaa|none ?autoexp=0
 import { ctx, THREE } from './ctx.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
@@ -21,10 +24,10 @@ const QUAD_VS = `varying vec2 vUv; void main(){ vUv = uv; gl_Position = vec4(pos
 // ---- bloom: dual-filter pyramid (Bjørge 2015) - prefilter (soft threshold) + 3 downsamples + 3 upsamples = 7 small passes
 // (the former UnrealBloomPass took 13 plus a full-resolution additive blend). The final pass reads the top level.
 const BLOOM_PRE_FS = /* glsl */`
-uniform sampler2D tSrc; uniform vec2 uTexel; uniform float uThreshold, uKnee; varying vec2 vUv;
+uniform sampler2D tSrc; uniform vec2 uTexel, uSrcUV, uSrcMax; uniform float uThreshold, uKnee; varying vec2 vUv;
+vec3 S(vec2 o) { return texture2D(tSrc, min(vUv * uSrcUV + uTexel * o, uSrcMax)).rgb; }
 void main() {
-  vec3 c = texture2D(tSrc, vUv + uTexel * vec2(-1.0, -1.0)).rgb + texture2D(tSrc, vUv + uTexel * vec2(1.0, -1.0)).rgb
-         + texture2D(tSrc, vUv + uTexel * vec2(-1.0, 1.0)).rgb + texture2D(tSrc, vUv + uTexel * vec2(1.0, 1.0)).rgb;
+  vec3 c = S(vec2(-1.0, -1.0)) + S(vec2(1.0, -1.0)) + S(vec2(-1.0, 1.0)) + S(vec2(1.0, 1.0));
   c *= 0.25;
   float l = max(c.r, max(c.g, c.b));
   float soft = clamp(l - uThreshold + uKnee, 0.0, 2.0 * uKnee); soft = soft * soft / (4.0 * uKnee + 1e-4);
@@ -55,7 +58,7 @@ class Bloom {
     this.down = Array.from({ length: this.levels }, () => new THREE.WebGLRenderTarget(1, 1, o));
     this.up = Array.from({ length: this.levels - 1 }, () => new THREE.WebGLRenderTarget(1, 1, o));
     const u = () => ({ tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
-    this.pre = mat(BLOOM_PRE_FS, { ...u(), uThreshold: { value: 1 }, uKnee: { value: 0.5 } });
+    this.pre = mat(BLOOM_PRE_FS, { ...u(), uThreshold: { value: 1 }, uKnee: { value: 0.5 }, uSrcUV: { value: new THREE.Vector2(1, 1) }, uSrcMax: { value: new THREE.Vector2(1, 1) } });
     this.dn = Array.from({ length: this.levels - 1 }, () => mat(BLOOM_DOWN_FS, u()));
     this.upM = Array.from({ length: this.levels - 1 }, () => mat(BLOOM_UP_FS, { ...u(), tAdd: { value: null }, uMix: { value: 1 } }));
     this.srcW = 1; this.srcH = 1;
@@ -65,11 +68,12 @@ class Bloom {
     let w = Math.max(4, Math.round(srcW * res / 2)), h = Math.max(4, Math.round(srcH * res / 2));
     for (let i = 0; i < this.levels; i++) { this.down[i].setSize(w, h); if (i < this.levels - 1) this.up[i].setSize(w, h); w = Math.max(2, w >> 1); h = Math.max(2, h >> 1); }
   }
-  render(pipe, src) {
+  render(pipe, src, uv = _one, uvMax = _one) {   // uv: valid part of the source (dynamic resolution)
     const d = this.down, U = this.pre.uniforms;
+    U.uSrcUV.value.copy(uv); U.uSrcMax.value.copy(uvMax);
     // prefilter: 4 bilinear taps spread over the source footprint of one level-0 texel
     U.tSrc.value = src.texture; U.uThreshold.value = this.threshold; U.uKnee.value = this.threshold * 0.5;
-    U.uTexel.value.set(0.25 / d[0].width, 0.25 / d[0].height);
+    U.uTexel.value.set(0.25 / d[0].width * uv.x, 0.25 / d[0].height * uv.y);
     pipe.blit(this.pre, d[0]);
     for (let i = 1; i < this.levels; i++) {
       const m = this.dn[i - 1]; m.uniforms.tSrc.value = d[i - 1].texture; m.uniforms.uTexel.value.set(0.5 / d[i - 1].width, 0.5 / d[i - 1].height);
@@ -91,9 +95,10 @@ class Bloom {
 // distance (contact shading on the jet, street canyons / building feet in town), fades out by ~1.6 km. Output: R = AO,
 // G = linear depth (for the depth-aware blur and upsample). Sky / far pixels -> AO 1.
 const AO_FS = /* glsl */`
-uniform sampler2D tDepth; uniform mat4 uProjInv; uniform float uLogF, uProjScale, uTime; uniform vec2 uTexel;
+uniform sampler2D tDepth; uniform mat4 uProjInv; uniform float uLogF, uProjScale, uTime; uniform vec2 uTexel, uUV, uUVMax;
 varying vec2 vUv;
-float linZ(vec2 uv) { float d = texture2D(tDepth, uv).x; return d >= 0.99999 ? 1e6 : exp2(d * uLogF) - 1.0; }
+// uv = view uv 0..1; the depth lives in the [0, uUV] part of its texture (dynamic resolution)
+float linZ(vec2 uv) { float d = texture2D(tDepth, min(clamp(uv, 0.0, 1.0) * uUV, uUVMax)).x; return d >= 0.99999 ? 1e6 : exp2(d * uLogF) - 1.0; }
 vec3 viewPos(vec2 uv, float z) { vec4 v = uProjInv * vec4(uv * 2.0 - 1.0, 1.0, 1.0); vec3 r = v.xyz / v.w; return r / -r.z * z; }
 void main() {
   float z = linZ(vUv);
@@ -125,12 +130,13 @@ void main() {
 }`;
 // 4x4 depth-aware box blur (matches the 4x4 noise period)
 const AO_BLUR_FS = /* glsl */`
-uniform sampler2D tAO; uniform vec2 uTexel; varying vec2 vUv;
+uniform sampler2D tAO; uniform vec2 uTexel, uUV, uUVMax; varying vec2 vUv;
 void main() {
-  vec2 c = texture2D(tAO, vUv).rg;
+  vec2 T = vUv * uUV;
+  vec2 c = texture2D(tAO, T).rg;
   float s = 0.0, w = 0.0;
   for (int j = -2; j < 2; j++) for (int i = -2; i < 2; i++) {
-    vec2 t = texture2D(tAO, vUv + (vec2(i, j) + 0.5) * uTexel).rg;
+    vec2 t = texture2D(tAO, min(T + (vec2(i, j) + 0.5) * uTexel, uUVMax)).rg;
     float k = max(0.0, 1.0 - abs(t.g - c.g) / (c.g * 0.03));
     s += t.r * k; w += k;
   }
@@ -139,9 +145,9 @@ void main() {
 
 // ---- auto exposure: log-luma at 64x32 (+ mips), then a 1x1 temporal adaptation
 const LUM_FS = /* glsl */`
-uniform sampler2D tScene; varying vec2 vUv;
+uniform sampler2D tScene; uniform vec2 uUV; varying vec2 vUv;
 void main() {
-  vec3 c = texture2D(tScene, vUv).rgb;
+  vec3 c = texture2D(tScene, vUv * uUV).rgb;
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   vec2 d = (vUv - 0.5) * vec2(1.0, 1.4);
   float w = 1.0 - 0.5 * smoothstep(0.1, 0.6, length(d));   // centre-weighted
@@ -159,7 +165,7 @@ void main() {
 // ---- final merged pass (flare + grade + exposure + ACES + sRGB + dither + AO + bloom)
 const FINAL_FS = /* glsl */`
 uniform sampler2D tScene, tBloom, tAO, tDepth, tExp;
-uniform vec2 uSun, uAOSize; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure;
+uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure;
 uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto;
 varying vec2 vUv;
 float disc(vec2 p, float r, float soft) { return 1.0 - smoothstep(r * (1.0 - soft), r, length(p)); }
@@ -172,20 +178,21 @@ vec3 aces(vec3 c) {
 vec3 srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
 // AO: joint-bilateral upsample of the half-res buffer (taps whose depth differs > ~3 % are ignored -> no halos)
 float aoUp(float z) {
-  vec2 st = vUv * uAOSize - 0.5, b = floor(st), f = st - b;
+  vec2 st = vUv * uAOUV * uAOSize - 0.5, b = floor(st), f = st - b, bm = uAOUV * uAOSize - 1.0;
   float s = 1e-3, w = 1e-3;
   for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
     vec2 o = vec2(float(i), float(j));
-    vec2 t = texture2D(tAO, (b + o + 0.5) / uAOSize).rg;
+    vec2 t = texture2D(tAO, (min(b + o, bm) + 0.5) / uAOSize).rg;
     float k = mix(1.0 - f.x, f.x, o.x) * mix(1.0 - f.y, f.y, o.y) * max(0.0, 1.0 - abs(t.g - z) / (z * 0.03));
     s += t.r * k; w += k;
   }
   return s / w;
 }
 void main() {
-  vec3 col = texture2D(tScene, vUv).rgb;
+  vec2 sUv = min(vUv * uUV, uUVMax);   // (dynamic resolution: bilinear upsample of the valid part)
+  vec3 col = texture2D(tScene, sUv).rgb;
   if (uAOOn > 0.5) {
-    float d = texture2D(tDepth, vUv).x;
+    float d = texture2D(tDepth, sUv).x;
     if (d < 0.99999) col *= mix(1.0, aoUp(exp2(d * uLogF) - 1.0), uAOStr);
   }
   if (uBloomOn > 0.5) col += texture2D(tBloom, vUv).rgb * uBloomStr;
@@ -228,6 +235,7 @@ void main() {
   gl_FragColor = vec4(col, 1.0);
 }`;
 
+const _one = new THREE.Vector2(1, 1);
 const mat = (fs, uniforms, defines = {}) => new THREE.ShaderMaterial({ vertexShader: QUAD_VS, fragmentShader: fs, uniforms, defines, depthTest: false, depthWrite: false });
 
 export class PostPipeline {
@@ -245,16 +253,20 @@ export class PostPipeline {
     this.expRT = [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false }));
     this.expI = 0; this.expFirst = true;
     this.bloom = new Bloom();
+    // dynamic resolution: valid uv extent of the scene targets / AO targets (+ clamps half a texel inside)
+    this.uv = new THREE.Vector2(1, 1); this.uvMax = new THREE.Vector2(1, 1); this.aoUV = new THREE.Vector2(1, 1); this.aoUVMax = new THREE.Vector2(1, 1);
+    this.scale = 1; this.sw = 1; this.sh = 1; this.asw = 1; this.ash = 1;
     this.aoMat = mat(AO_FS, { tDepth: { value: this.sceneRT.depthTexture }, uProjInv: { value: new THREE.Matrix4() }, uLogF: { value: 1 },
-      uProjScale: { value: 1 }, uTime: { value: 0 }, uTexel: { value: new THREE.Vector2() } });
-    this.aoBlurMat = mat(AO_BLUR_FS, { tAO: { value: this.aoRT.texture }, uTexel: { value: new THREE.Vector2() } });
-    this.lumMat = mat(LUM_FS, { tScene: { value: null } });
+      uProjScale: { value: 1 }, uTime: { value: 0 }, uTexel: { value: new THREE.Vector2() }, uUV: { value: this.uv }, uUVMax: { value: this.uvMax } });
+    this.aoBlurMat = mat(AO_BLUR_FS, { tAO: { value: this.aoRT.texture }, uTexel: { value: new THREE.Vector2() }, uUV: { value: this.aoUV }, uUVMax: { value: this.aoUVMax } });
+    this.lumMat = mat(LUM_FS, { tScene: { value: null }, uUV: { value: this.uv } });
     this.adaptMat = mat(ADAPT_FS, { tLum: { value: this.lumRT.texture }, tPrev: { value: null }, uK: { value: 1 } });
     this.final = mat(FINAL_FS, {
       tScene: { value: null }, tBloom: { value: null }, tAO: { value: this.aoRT2.texture }, tDepth: { value: this.sceneRT.depthTexture }, tExp: { value: null },
       uSun: { value: new THREE.Vector2(0.5, 0.5) }, uVis: { value: 0 }, uSunCol: { value: new THREE.Vector3(1, 1, 1) }, uAspect: { value: 1.6 },
       uGrade: { value: new THREE.Vector4(0.97, 1.05, 0.3, 0.14) }, uNight: { value: 0 }, uTint: { value: new THREE.Vector3(1, 1, 1) },
       uAOSize: { value: new THREE.Vector2(1, 1) }, uLogF: { value: 1 }, uBloomOn: { value: 1 }, uBloomStr: { value: 0.1 }, uAOOn: { value: 1 }, uAOStr: { value: 0.75 },
+      uUV: { value: this.uv }, uUVMax: { value: this.uvMax }, uAOUV: { value: this.aoUV },
       uExposure: { value: 1 }, uAuto: { value: new THREE.Vector4(0.2, Q.get('autoexp') === '0' ? 0 : 0.4, 0.72, 1.4) },
     });
     this.uniforms = this.final.uniforms;   // graphics.js drives the flare / grade uniforms (same names as the old FlareShader)
@@ -283,7 +295,6 @@ export class PostPipeline {
     for (const rt of [this.sceneRT, this.pingRT, this.ldrRT]) rt.setSize(w, h);
     const aw = Math.max(1, w >> 1), ah = Math.max(1, h >> 1);
     this.aoRT.setSize(aw, ah); this.aoRT2.setSize(aw, ah);
-    this.aoMat.uniforms.uTexel.value.set(1 / w, 1 / h);
     this.aoBlurMat.uniforms.uTexel.value.set(1 / aw, 1 / ah);
     this.final.uniforms.uAOSize.value.set(aw, ah);
     this.final.uniforms.uAspect.value = innerWidth / innerHeight;
@@ -291,25 +302,50 @@ export class PostPipeline {
     this.clouds?.setSize?.(w, h);
     this.fxaa.uniforms.resolution.value.set(1 / w, 1 / h);
     this.smaa?.setSize(w, h);
+    this.applyScale(this.scale, true);
   }
+  // dynamic resolution: viewports + uv extents only (no reallocation)
+  applyScale(s, force = false) {
+    s = Math.max(0.25, Math.min(1, s));
+    if (s === this.scale && !force) return;
+    this.scale = s;
+    const { w, h } = this, aw = this.aoRT.width, ah = this.aoRT.height;
+    this.sw = Math.max(1, Math.round(w * s)); this.sh = Math.max(1, Math.round(h * s));
+    this.asw = Math.max(1, Math.round(aw * s)); this.ash = Math.max(1, Math.round(ah * s));
+    this.uv.set(this.sw / w, this.sh / h); this.uvMax.set((this.sw - 0.5) / w, (this.sh - 0.5) / h);
+    this.aoUV.set(this.asw / aw, this.ash / ah); this.aoUVMax.set((this.asw - 0.5) / aw, (this.ash - 0.5) / ah);
+    for (const rt of [this.sceneRT, this.pingRT]) rt.viewport.set(0, 0, this.sw, this.sh);
+    for (const rt of [this.aoRT, this.aoRT2]) rt.viewport.set(0, 0, this.asw, this.ash);
+    this.aoMat.uniforms.uTexel.value.set(1 / this.sw, 1 / this.sh);   // one scene pixel in view uv
+    this.clouds?.setView?.(this.uv, this.uvMax, s);
+  }
+  // (draws into the target's own viewport: the sub-rectangle for the scaled scene / AO targets)
   blit(material, target) { this.quad.material = material; this.renderer.setRenderTarget(target); this.quad.render(this.renderer); this.stats.passes++; }
   render(dt = 1 / 60) {
     const { renderer, scene, camera } = this, U = this.final.uniforms;
     this.stats.passes = 0;
-    renderShadows();
-    renderer.setRenderTarget(this.sceneRT);
-    renderer.render(scene, camera);
+    // one scene-graph matrix update per frame for the shadow cascades AND the main pass (~1.7 k objects incl. hidden pools)
+    const au = scene.matrixWorldAutoUpdate;
+    if (au) scene.updateMatrixWorld();
+    scene.matrixWorldAutoUpdate = false;
+    try {
+      renderShadows(au);
+      const rs = ctx.perf?.renderScale ?? 1;
+      if (rs !== this.scale) this.applyScale(rs);
+      renderer.setRenderTarget(this.sceneRT);
+      renderer.render(scene, camera);
+    } finally { scene.matrixWorldAutoUpdate = au; }
     let cur = this.sceneRT;
     if (this.clouds && this.clouds.enabled !== false) { this.clouds.render(renderer, this.pingRT, this.sceneRT, dt, false); cur = this.pingRT; this.stats.passes++; }
     const logF = Math.log2(camera.far + 1);
     if (this.aoOn) {
       const A = this.aoMat.uniforms;
       A.uProjInv.value.copy(camera.projectionMatrixInverse); A.uLogF.value = logF;
-      A.uProjScale.value = (this.h >> 1) / (2 * Math.tan(camera.fov * Math.PI / 360));
+      A.uProjScale.value = this.ash / (2 * Math.tan(camera.fov * Math.PI / 360));
       this.blit(this.aoMat, this.aoRT);
       this.blit(this.aoBlurMat, this.aoRT2);
     }
-    if (this.bloomOn) this.bloom.render(this, cur);
+    if (this.bloomOn) this.bloom.render(this, cur, this.uv, this.uvMax);
     if (U.uAuto.value.y > 0) {
       this.lumMat.uniforms.tScene.value = cur.texture;
       this.blit(this.lumMat, this.lumRT);
@@ -327,6 +363,15 @@ export class PostPipeline {
     this.blit(this.final, this.ldrRT);
     if (this.aa === 'smaa' && this.smaa) { this.smaa.renderToScreen = true; this.smaa.render(renderer, null, this.ldrRT); this.stats.passes += 3; }
     else { this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, null); }
+  }
+  // pipeline warm-up (main.js precompile): run the passes that are off right now once, so turning them on later (the
+  // overcast cloud pass in Schneefall / Gewitter, the other AA variant) links no program during the game
+  warm() {
+    const r = this.renderer, prev = r.getRenderTarget();
+    try {
+      if (this.clouds) this.clouds.render(r, this.pingRT, this.sceneRT, 0, false);
+      this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, this.pingRT);
+    } catch (e) { console.warn('post warm', e); } finally { r.setRenderTarget(prev); }
   }
   // debug: adapted average scene luminance (before exposure)
   readLum() {

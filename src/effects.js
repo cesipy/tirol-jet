@@ -19,7 +19,7 @@ const TIPS = [new THREE.Vector3(-5.5, -0.22, 4.7), new THREE.Vector3(5.5, -0.22,
 const NOZZLE = new THREE.Vector3(0, -0.3, 9);   // afterburner light position, jet-local (right, up, back)
 const AB_GLOW = 2.5;                            // HDR gain of the afterburner halo at full afterburner (x1 at dry thrust): bloom only sees luminance > ~1.4
 const trails = [];
-const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _c = new THREE.Vector3(), _s = new THREE.Vector3();
+const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _c = new THREE.Vector3(), _s = new THREE.Vector3(), _f = new THREE.Vector3();
 let sheets = [], cone, light, glowSprite, emitAcc = 0;
 
 function makeTrail() {
@@ -96,40 +96,50 @@ export async function init() {
 function updateTrail(tr, tipLocal, inten, dt, emit, plane, cam) {
   // age points
   for (let i = 0; i < tr.n; i++) tr.age[i] += dt;
+  _p.copy(tipLocal).applyQuaternion(plane.q).add(plane.pos);
+  // discontinuity (respawn, teleport, replay jump): a segment far longer than one emission step at Mach 2 -> start a new trail
+  if (tr.n && Math.hypot(_p.x - tr.pts[0], _p.y - tr.pts[1], _p.z - tr.pts[2]) > 60) tr.n = 0;
   if (emit) {
     // shift (newest at index 0)
     tr.pts.copyWithin(3, 0, (N - 1) * 3); tr.age.copyWithin(1, 0, N - 1); tr.inten.copyWithin(1, 0, N - 1);
-    _p.copy(tipLocal).applyQuaternion(plane.q).add(plane.pos);
     tr.pts[0] = _p.x; tr.pts[1] = _p.y; tr.pts[2] = _p.z; tr.age[0] = 0; tr.inten[0] = inten;
     tr.n = Math.min(N, tr.n + 1);
   } else if (tr.n) {
     // keep the head attached to the wing tip between emissions
-    _p.copy(tipLocal).applyQuaternion(plane.q).add(plane.pos);
     tr.pts[0] = _p.x; tr.pts[1] = _p.y; tr.pts[2] = _p.z; tr.inten[0] = inten;
   }
-  let alive = false;
+  let alive = false, cut = tr.n;
   const w = ctx.wind;
+  cam.getWorldDirection(_f);
+  const cp = cam.position;
   for (let i = 0; i < N; i++) {
     const k = i * 3, j = i * 6, c = i * 8;
-    if (i >= tr.n) {   // unused tail: collapse onto the last live pair (zeros would stretch a triangle to the world origin)
+    if (i < tr.n && i < cut) {
+      // the chase camera flies in the jet's own wake: from the first point that is close to the camera or behind its view
+      // plane on, the rest of the ribbon is not drawn (a segment crossing the near plane projects to a screen-filling wedge)
+      const dx = tr.pts[k] - cp.x, dy = tr.pts[k + 1] - cp.y, dz = tr.pts[k + 2] - cp.z;
+      if (dx * _f.x + dy * _f.y + dz * _f.z < 8 || dx * dx + dy * dy + dz * dz < 18 * 18) cut = i;
+    }
+    if (i >= tr.n || i >= cut) {   // unused / cut tail: collapse onto the last drawn pair (zeros would stretch a triangle to the world origin)
       tr.col[c + 3] = tr.col[c + 7] = 0;
-      if (tr.n > 0) tr.pos.copyWithin(j, (tr.n - 1) * 6, tr.n * 6); else tr.pos.fill(0, j, j + 6);
+      const last = Math.min(tr.n, cut) - 1;
+      if (last >= 0) { for (let q = 0; q < 6; q++) tr.pos[j + q] = tr.pts[last * 3 + (q % 3)]; } else tr.pos.fill(0, j, j + 6);
       continue;
     }
     if (i > 0 && w) { tr.pts[k] += w.x * dt; tr.pts[k + 1] += w.y * dt; tr.pts[k + 2] += w.z * dt; }
     // ribbon direction & camera-facing side vector
     const a = Math.max(0, i - 1), b = Math.min(tr.n - 1, i + 1);
     _d.set(tr.pts[b * 3] - tr.pts[a * 3], tr.pts[b * 3 + 1] - tr.pts[a * 3 + 1], tr.pts[b * 3 + 2] - tr.pts[a * 3 + 2]);
-    _c.set(cam.x - tr.pts[k], cam.y - tr.pts[k + 1], cam.z - tr.pts[k + 2]);
+    _c.set(cp.x - tr.pts[k], cp.y - tr.pts[k + 1], cp.z - tr.pts[k + 2]);
     const camD = _c.length();
     _s.crossVectors(_d, _c); const l = _s.length();
-    const t = tr.age[i] / LIFE, half = 0.25 + t * 1.4;
+    const t = tr.age[i] / LIFE, half = Math.min(0.25 + t * 1.4, camD * 0.012);   // width cap: <= ~1.4 deg on screen
     if (l > 1e-6) _s.multiplyScalar(half / l); else _s.set(0, half, 0);
     tr.pos[j] = tr.pts[k] + _s.x; tr.pos[j + 1] = tr.pts[k + 1] + _s.y; tr.pos[j + 2] = tr.pts[k + 2] + _s.z;
     tr.pos[j + 3] = tr.pts[k] - _s.x; tr.pos[j + 4] = tr.pts[k + 1] - _s.y; tr.pos[j + 5] = tr.pts[k + 2] - _s.z;
     // fade out right next to the camera: in a hard pull the lagging chase camera sits in the jet's own wake, and a ribbon
     // passing within a few metres would fill the screen with a white wedge
-    const al = Math.max(0, 1 - t) * tr.inten[i] * 0.75 * Math.min(1, i / 2 + 0.3) * THREE.MathUtils.smoothstep(camD, 10, 35);
+    const al = Math.max(0, 1 - t) * tr.inten[i] * 0.75 * Math.min(1, i / 2 + 0.3) * THREE.MathUtils.smoothstep(camD, 18, 45);
     if (al > 0.002) alive = true;
     tr.col[c] = tr.col[c + 1] = tr.col[c + 2] = tr.col[c + 4] = tr.col[c + 5] = tr.col[c + 6] = 1;   // vapour stays <= 1: never reaches the bloom threshold (~1.4)
     tr.col[c + 3] = tr.col[c + 7] = al;
@@ -155,7 +165,7 @@ export function update(dt, now) {
   const vapC = live && !p.onGround && p.speed > 90 ? 0.8 * THREE.MathUtils.smoothstep(p.gLoad, 5, 8) * humid : 0;
   for (let i = 0; i < trails.length; i++) {
     const v = i < 2 ? vap : vapC;
-    updateTrail(trails[i], TIPS[i], v, dt, emit && (v > 0 || trails[i].n > 0), p, ctx.camera.position);
+    updateTrail(trails[i], TIPS[i], v, dt, emit && (v > 0 || trails[i].n > 0), p, ctx.camera);
   }
   if (!sheets.length) return;
   // over-wing condensation flickers with G

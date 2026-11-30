@@ -498,6 +498,13 @@ export async function init() {
   let saved = null; try { saved = localStorage.getItem(STORE); } catch (e) {}
   const start = find(qs) || find(saved) || WEATHERS[0];
   setWeather(start, 0, false);
+  // build every weather's meshes now (hidden until needed): main.js precompiles their programs behind the menu, so switching
+  // the weather in flight never links a shader or builds geometry (it used to cost 100-300 ms frames)
+  if (!fogMesh) makeFog();
+  if (!lensGroup) makeFoehnClouds();
+  if (!cbGroup) { makeCb(); makeBolt(); }
+  if (!precip) makePrecip();
+  fogMesh.visible = lensGroup.visible = wallGroup.visible = cbGroup.visible = precip.visible = false;
   ctx.input.onPress(code => {
     if (!KEYS.includes(code)) return;
     const name = cycle();
@@ -538,12 +545,12 @@ export function update(dt, now) {
   }
   if (lensGroup) {
     lensGroup.visible = c.lentic > 0.003; wallGroup.visible = c.wall > 0.003;
-    for (const m of lensMats) m.uniforms.uOpacity.value = c.lentic * 0.95;
-    for (const m of wallMats) m.uniforms.uOpacity.value = c.wall * 0.97;
+    if (lensGroup.visible) for (const m of lensMats) m.uniforms.uOpacity.value = c.lentic * 0.95;
+    if (wallGroup.visible) for (const m of wallMats) m.uniforms.uOpacity.value = c.wall * 0.97;
   }
   if (cbGroup) {
     cbGroup.visible = c.cb > 0.003;
-    for (const m of cbMats) { m.uniforms.uOpacity.value = c.cb; m.uniforms.uFlash.value = flash * 3; }
+    if (cbGroup.visible) for (const m of cbMats) { m.uniforms.uOpacity.value = c.cb; m.uniforms.uFlash.value = flash * 3; }
   }
   if (precip) {
     const amt = Math.max(c.snowfall, c.rain), rain = c.rain > c.snowfall;

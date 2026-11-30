@@ -1016,7 +1016,7 @@ export function update(dt, now) {
   if (!sitesRef) buildEmitters();
   if (!game.mode) return;
   applyQuality();
-  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * 0.5;
+  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   fireSprite.visible = false;
   cMat.uniforms.uPx.value = pMat.uniforms.uPx.value;
   if (game.paused) { flushParticles(); flushChaff(); return; }

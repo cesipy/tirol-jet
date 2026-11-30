@@ -728,5 +728,8 @@ export function update(dt, now) {
     const d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
     const v = m.userData.variant;
     m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : d >= nearR && d < farR;
+    // upload the cell's geometry one cell before it can become visible (perf.js budgets the bytes per frame), not in the
+    // frame it first enters the view (turning towards a new town = 10+ MB of buffers in one frame)
+    if (!m.userData.pre && d < (v === 'small' ? sinkR : v === 'near' ? nearR : farR) + CELL) { m.userData.pre = true; ctx.perf?.preupload?.(m); }
   }
 }

@@ -13,6 +13,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const V3 = THREE.Vector3, DEG = Math.PI / 180;
 const URLQ = new URLSearchParams(location.search);
+const BATCH = URLQ.get('jetbatch') !== '0';   // ?jetbatch=0: the unbatched scene graph (debug / A-B)
 
 // afterburner HDR colours / gains: same values as jet.js (bloom threshold ~1.4, the additive layers stack)
 const C_FLAME = new THREE.Color(0xff8a30), C_CORE = new THREE.Color(0xbfe0ff), C_DIA = new THREE.Color(0xffe0b0);
@@ -570,17 +571,17 @@ function makeAtlases(scale, L = LIVERIES[0]) {
 // skin material: MeshStandardMaterial + projected atlas (colour, roughness, bump)
 // (MeshPhysicalMaterial so a livery can add clearcoat; with clearcoat 0 it compiles to the same lighting as Standard)
 const SKIN_U = { tPlan: { value: null }, tSide: { value: null }, uBump: { value: 0.0016 } };   // shared by every program variant
-function skinMaterial(tex) {
-  const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, metalness: 0.28, roughness: 0.5 });
-  SKIN_U.tPlan.value = tex.plan; SKIN_U.tSide.value = tex.side;
-  m.onBeforeCompile = function (sh, r) {
-    sh.uniforms.tPlan = SKIN_U.tPlan; sh.uniforms.tSide = SKIN_U.tSide; sh.uniforms.uBump = SKIN_U.uBump;
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 aJet;\nvarying vec3 vJ;\nvarying vec3 vJN;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvJ = aJet; vJN = objectNormal;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform sampler2D tPlan, tSide;\nuniform float uBump;\nvarying vec3 vJ;\nvarying vec3 vJN;')
-      .replace('#include <map_fragment>', `#include <map_fragment>
+// skinPatch(sh, parts): the projected-atlas paint. parts = batched mesh (see batchLevel): the vertex shader also applies the
+// moving part's matrix; vJN stays the part-local normal (exactly what the unbatched meshes used for the triplanar weights)
+function skinPatch(sh, parts) {
+  sh.uniforms.tPlan = SKIN_U.tPlan; sh.uniforms.tSide = SKIN_U.tSide; sh.uniforms.uBump = SKIN_U.uBump;
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nattribute vec3 aJet;\nvarying vec3 vJ;\nvarying vec3 vJN;')
+    .replace('#include <begin_vertex>', `#include <begin_vertex>\nvJ = aJet; vJN = ${parts ? 'tjN0' : 'objectNormal'};`);
+  if (parts) partPatch(sh, { normals: true });
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nuniform sampler2D tPlan, tSide;\nuniform float uBump;\nvarying vec3 vJ;\nvarying vec3 vJN;')
+    .replace('#include <map_fragment>', `#include <map_fragment>
   vec3 efN = normalize(vJN);
   vec3 efW = pow(abs(efN), vec3(4.0)); efW /= dot(efW, vec3(1.0));
   vec2 efP = vec2((vJ.x - (${PLAN.x0.toFixed(2)})) / ${PLAN.xw.toFixed(2)}, (vJ.z - (${PLAN.z0.toFixed(2)})) / ${PLAN.zl.toFixed(2)});
@@ -592,19 +593,51 @@ function skinMaterial(tex) {
   vec4 efC = efCP * (efW.y + 0.5 * efW.z) + efCS * (efW.x + 0.5 * efW.z);
   diffuseColor.rgb *= efC.rgb;
   float efH = efC.a;`)
-      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = clamp(roughnessFactor + (1.0 - efH) * 0.22 + (0.5 - dot(efC.rgb, vec3(0.333))) * 0.12, 0.05, 1.0);')
-      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+    .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = clamp(roughnessFactor + (1.0 - efH) * 0.22 + (0.5 - dot(efC.rgb, vec3(0.333))) * 0.12, 0.05, 1.0);')
+    .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
   { float hh = -(1.0 - efH) * uBump; vec2 dH = vec2(dFdx(hh), dFdy(hh));
     vec3 sx = dFdx(-vViewPosition), sy = dFdy(-vViewPosition);
     vec3 R1 = cross(sy, normal), R2 = cross(normal, sx);
     float det = dot(sx, R1) * (gl_FrontFacing ? 1.0 : -1.0);
     vec3 grd = sign(det) * (dH.x * R1 + dH.y * R2);
     normal = normalize(abs(det) * normal - grd); }`);
+}
+function skinMaterial(tex) {
+  const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, metalness: 0.28, roughness: 0.5 });
+  SKIN_U.tPlan.value = tex.plan; SKIN_U.tSide.value = tex.side;
+  m.onBeforeCompile = function (sh, r) {
+    skinPatch(sh, false);
     THREE.Material.prototype.onBeforeCompile.call(this, sh, r);   // sky.js: aerial perspective + terrain shadow on every material
   };
   m.customProgramCacheKey = () => 'ef-skin-v2';
   m.userData.atmWrapped = true;
   return m;
+}
+
+// ---- part transforms for batched meshes: attribute aPart -> uniform mat4 tjPart[] (relative to the level root; zero = hidden).
+// opt.normals: also rotate objectNormal (tjN0 = the part-local normal); opt.morph: + aMD / aND deltas x tjMorph (nozzle petals);
+// opt.slots: per-vertex material slot -> vTjCol (+ vTjRM roughness / metalness) from uniform arrays
+const PART_N = 24, SLOT_N = 24;
+function partPatch(sh, opt) {
+  let pre = `attribute float aPart;\nuniform mat4 tjPart[${PART_N}];\n`;
+  if (opt.morph) pre += 'attribute vec3 aMD, aND;\nuniform float tjMorph;\n';
+  if (opt.slots) pre += `attribute float aSlot;\nuniform vec3 tjCol[${SLOT_N}];\nvarying vec3 vTjCol;\n` + (opt.rm ? `uniform vec2 tjRM[${SLOT_N}];\nvarying vec2 vTjRM;\n` : '');
+  let vs = sh.vertexShader.replace('#include <common>', '#include <common>\n' + pre);
+  const M = 'mat4 tjM = tjPart[int(aPart + 0.5)];\n';
+  if (opt.normals) vs = vs.replace('#include <defaultnormal_vertex>', M + (opt.morph ? 'objectNormal += aND * tjMorph;\n' : '') +
+    'vec3 tjN0 = objectNormal;\nobjectNormal = mat3(tjM) * objectNormal;\n#include <defaultnormal_vertex>');
+  const tail = (opt.normals ? '' : M) + (opt.morph ? 'transformed += aMD * tjMorph;\n' : '') + 'transformed = (tjM * vec4(transformed, 1.0)).xyz;\n' +
+    (opt.slots ? 'vTjCol = tjCol[int(aSlot + 0.5)];\n' + (opt.rm ? 'vTjRM = tjRM[int(aSlot + 0.5)];\n' : '') : '');
+  // after begin_vertex (+ the skin's vJ line, which must read the untransformed values) and before morph / project
+  vs = vs.replace('#include <morphtarget_vertex>', tail + '#include <morphtarget_vertex>');
+  sh.vertexShader = vs;
+  if (opt.slots) {
+    let fs = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vTjCol;\n' + (opt.rm ? 'varying vec2 vTjRM;\n' : ''));
+    fs = fs.replace('#include <color_fragment>', '#include <color_fragment>\n  diffuseColor.rgb *= vTjCol;');
+    if (opt.rm) fs = fs.replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = vTjRM.x;')
+      .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\n  metalnessFactor = vTjRM.y;');
+    sh.fragmentShader = fs;
+  }
 }
 
 // ------------------------------------------------------------------------------------------------ materials (shared by both LODs)
@@ -961,7 +994,139 @@ function buildLevel(hi, U) {
     const mesh = new THREE.Mesh(mergeGeometries(gs), M[k]); root.add(mesh);
   }
   root.traverse(o => { if (o.isMesh) { const g = o.geometry; tris += (g.index ? g.index.count : g.attributes.position.count) / 3; o.castShadow = o.material !== M.glass; o.receiveShadow = true; } });
-  return { root, tris: Math.round(tris) };
+  const batches = BATCH ? batchLevel(root, U, M) : [];
+  return { root, tris: Math.round(tris), batches };
+}
+
+// ------------------------------------------------------------------------------------------------ draw-call batching
+// A level is first built as a plain scene graph (hinged groups, gear pivots, doors ...). batchLevel() then merges every opaque
+// mesh into ONE mesh per material class: 'skin' (the painted MeshPhysical), 'std' (all other MeshStandard parts: a per-vertex
+// material slot picks colour / roughness / metalness from uniform arrays read from the original materials every frame, so
+// livery and animated colours stay live) and 'basic' (unlit lights, MFDs, nozzle faces). The groups stay in the graph as
+// transform drivers: every vertex carries a part index and the vertex shader applies that part's matrix relative to the level
+// root (zero matrix = hidden part). Double-sided parts are duplicated with reversed winding + negated normals (exactly the
+// DoubleSide shading). The nozzle petals' morph becomes per-vertex deltas x one uniform. High LOD with the gear down:
+// ~105 draw calls -> 5 (+ 3 for the afterburner plumes), shadow casters -> 2 per cascade.
+const _bm = new THREE.Matrix4(), _bn = new THREE.Matrix3(), _bm3 = new THREE.Matrix3(), _bv = new V3();
+const nearIdent = m => { const e = m.elements; for (let i = 0; i < 16; i++) if (Math.abs(e[i] - (i % 5 === 0 ? 1 : 0)) > 1e-9) return false; return true; };
+class PartBatch {
+  constructor(parts, mat, slots, opt) { Object.assign(this, { parts, mat, slots, opt }); this.U = { tjPart: { value: new Float32Array(PART_N * 16) } };
+    if (slots) { this.U.tjCol = { value: new Float32Array(SLOT_N * 3) }; if (opt.rm) this.U.tjRM = { value: new Float32Array(SLOT_N * 2) }; }
+    if (opt.morph) this.U.tjMorph = { value: 0 };
+  }
+  update() {
+    const a = this.U.tjPart.value, P = this.parts;
+    for (let i = 0; i < P.length; i++) {
+      const ch = P[i].chain; let vis = true; _bm.identity();
+      for (let k = 0; k < ch.length; k++) { const n = ch[k]; if (!n.visible) { vis = false; break; } if (n.matrixAutoUpdate) n.updateMatrix(); _bm.multiply(n.matrix); }
+      if (vis) _bm.toArray(a, i * 16); else a.fill(0, i * 16, i * 16 + 16);
+    }
+    if (this.slots) {
+      const c = this.U.tjCol.value, rm = this.U.tjRM?.value;
+      for (let i = 0; i < this.slots.length; i++) { const m = this.slots[i]; c[3 * i] = m.color.r; c[3 * i + 1] = m.color.g; c[3 * i + 2] = m.color.b; if (rm) { rm[2 * i] = m.roughness; rm[2 * i + 1] = m.metalness; } }
+    }
+    if (this.opt.morph) this.U.tjMorph.value = this.opt.morph.morphTargetInfluences[0];
+    const src = this.opt.sync;
+    if (!src) return;
+    const m = this.mat;
+    if (m.transparent) { m.color.copy(src.color); m.opacity = src.opacity; return; }
+    m.metalness = src.metalness; m.roughness = src.roughness; m.envMapIntensity = src.envMapIntensity;
+    m.clearcoat = src.clearcoat; m.clearcoatRoughness = src.clearcoatRoughness;   // (crossing 0 switches the program variant, as on the source)
+  }
+}
+// meshes -> merged geometry (attributes per class) + part list. drivers: Set of animated nodes (groups or meshes)
+function mergeParts(meshes, root, drivers, cls) {
+  root.updateMatrixWorld(true);
+  const parts = [{ chain: [] }], partIx = new Map(), slots = [], slotIx = new Map();
+  const want = { position: 3, normal: cls !== 'basic' && cls !== 'fx' ? 3 : 0, aJet: cls === 'skin' ? 3 : 0, color: cls === 'std' ? 3 : 0, aMD: cls === 'std' ? 3 : 0, aND: cls === 'std' ? 3 : 0 };
+  const A = {}; for (const k in want) if (want[k]) A[k] = [];
+  const aPart = [], aSlot = [], idx = []; let nv = 0, morph = null;
+  for (const m of meshes) {
+    let node = null; for (let p = m; p && p !== root; p = p.parent) if (drivers.has(p)) { node = p; break; }
+    let pi = 0;
+    if (node) {
+      pi = partIx.get(node);
+      if (pi === undefined) { pi = parts.length; partIx.set(node, pi); const chain = []; for (let p = node; p && p !== root; p = p.parent) chain.unshift(p); parts.push({ chain }); }
+    }
+    _bm.copy(node ? node.matrixWorld : root.matrixWorld).invert().multiply(m.matrixWorld);
+    const ident = nearIdent(_bm); _bn.getNormalMatrix(_bm);
+    let si = 0;
+    if (cls === 'std' || cls === 'basic') { si = slotIx.get(m.material); if (si === undefined) { si = slots.length; slotIx.set(m.material, si); slots.push(m.material); } }
+    const g = m.geometry, pos = g.attributes.position, n = pos.count, nor = g.attributes.normal, jet = g.attributes.aJet;
+    const col = m.material.vertexColors ? g.attributes.color : null, mp = g.morphAttributes.position?.[0], mn = g.morphAttributes.normal?.[0];
+    if (mp) morph = m;
+    const ds = m.material.side === THREE.DoubleSide && cls !== 'fx';
+    for (const flip of ds ? [1, -1] : [1]) {
+      const base = nv;
+      for (let i = 0; i < n; i++) {
+        _bv.fromBufferAttribute(pos, i); if (!ident) _bv.applyMatrix4(_bm); A.position.push(_bv.x, _bv.y, _bv.z);
+        if (A.normal) { _bv.fromBufferAttribute(nor, i); if (!ident) _bv.applyMatrix3(_bn).normalize(); A.normal.push(_bv.x * flip, _bv.y * flip, _bv.z * flip); }
+        if (A.aJet) A.aJet.push(jet.getX(i), jet.getY(i), jet.getZ(i));
+        if (A.color) col ? A.color.push(col.getX(i), col.getY(i), col.getZ(i)) : A.color.push(1, 1, 1);
+        if (A.aMD) {
+          if (mp) { _bv.fromBufferAttribute(mp, i).sub(_v.fromBufferAttribute(pos, i)); if (!ident) _bv.applyMatrix3(_bm3.setFromMatrix4(_bm)); A.aMD.push(_bv.x, _bv.y, _bv.z); } else A.aMD.push(0, 0, 0);
+          if (mn) { _bv.fromBufferAttribute(mn, i).sub(_v.fromBufferAttribute(nor, i)); A.aND.push(_bv.x * flip, _bv.y * flip, _bv.z * flip); } else A.aND.push(0, 0, 0);
+        }
+        aPart.push(pi); aSlot.push(si);
+      }
+      const ix = g.index;
+      const tri = ix ? ix.count : n;
+      for (let t = 0; t < tri; t += 3) {
+        const a = ix ? ix.getX(t) : t, b = ix ? ix.getX(t + 1) : t + 1, c = ix ? ix.getX(t + 2) : t + 2;
+        if (flip > 0) idx.push(base + a, base + b, base + c); else idx.push(base + a, base + c, base + b);
+      }
+      nv += n;
+    }
+  }
+  if (parts.length > PART_N || slots.length > SLOT_N) throw new Error(`eurofighter batch ${cls}: ${parts.length} parts, ${slots.length} slots`);
+  const geo = new THREE.BufferGeometry();
+  for (const k in A) geo.setAttribute(k, new THREE.Float32BufferAttribute(A[k], want[k]));
+  geo.setAttribute('aPart', new THREE.Float32BufferAttribute(aPart, 1));
+  if (cls === 'std' || cls === 'basic') geo.setAttribute('aSlot', new THREE.Float32BufferAttribute(aSlot, 1));
+  geo.setIndex(idx);
+  geo.computeBoundingSphere(); geo.boundingSphere.radius *= 1.15;   // moving parts swing a little outside the rest pose
+  return { geo, parts, slots, morph };
+}
+function batchMaterial(cls, B, src) {
+  let m;
+  const U = B.U;
+  if (cls === 'skin') m = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+  else if (cls === 'std') m = new THREE.MeshStandardMaterial({ color: 0xffffff, vertexColors: true, roughness: 1, metalness: 1 });
+  else if (cls === 'basic') m = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  else m = src.clone();   // fx: the additive plume materials (colour / opacity synced per frame)
+  const opt = B.opt;
+  m.onBeforeCompile = function (sh, r) {
+    Object.assign(sh.uniforms, U);
+    if (cls === 'skin') skinPatch(sh, true); else partPatch(sh, opt);
+    THREE.Material.prototype.onBeforeCompile.call(this, sh, r);
+  };
+  const key = 'ef-batch-' + cls + (cls === 'fx' ? '-' + src.uuid : '');
+  m.customProgramCacheKey = () => key;
+  m.userData.atmWrapped = true;
+  return m;
+}
+// replace the meshes of `root` (except transparent ones and `keep`) by batched meshes; returns the PartBatch list
+function batchLevel(root, U, M) {
+  const drivers = new Set();
+  for (const k of ['slats', 'flaps', 'canards', 'rudder', 'airbrake']) for (const h of U[k]) drivers.add(h.inner);
+  for (const g of U.gears) drivers.add(g.piv);
+  for (const w of U.wheels) drivers.add(w.w);
+  for (const d of U.doors) drivers.add(d.g);
+  for (const o of [...U.bays, ...U.strobes, ...U.faces]) drivers.add(o);
+  const classOf = m => m.material === M.skin ? 'skin' : m.material.transparent ? null : m.material.isMeshStandardMaterial ? 'std' : m.material.isMeshBasicMaterial ? 'basic' : null;
+  const all = []; root.traverse(o => { if (o.isMesh && classOf(o)) all.push(o); });
+  const out = [];
+  for (const cls of ['skin', 'std', 'basic']) {
+    const list = all.filter(m => classOf(m) === cls); if (!list.length) continue;
+    const { geo, parts, slots, morph } = mergeParts(list, root, drivers, cls);
+    const B = new PartBatch(parts, null, cls === 'skin' ? null : slots, { normals: cls !== 'basic', slots: cls !== 'skin', rm: cls === 'std', morph, sync: cls === 'skin' ? M.skin : null });
+    B.mat = batchMaterial(cls, B, null);
+    const mesh = new THREE.Mesh(geo, B.mat); mesh.name = 'ef-' + cls;
+    mesh.castShadow = cls !== 'basic'; mesh.receiveShadow = true;
+    root.add(mesh); B.update(); out.push(B);
+  }
+  for (const m of all) m.parent.remove(m);   // (the U.* arrays keep the driver meshes: bays, strobes, faces, petals)
+  return out;
 }
 
 // ------------------------------------------------------------------------------------------------ public API
@@ -992,8 +1157,18 @@ export function buildJet() {
   const navHalos = [halo(new THREE.Color(2.2, 0.1, 0.05), -POD_X - 0.12, YW, 4.55, 0.45), halo(new THREE.Color(0.1, 2.2, 0.3), POD_X + 0.12, YW, 4.55, 0.45), halo(new THREE.Color(1.8, 1.8, 1.8), 0, FIN_TIP + 0.01, 6.52, 0.4)];
   const strobeHalos = [-1, 1].map(sx => halo(new THREE.Color(1, 1, 1), sx * POD_X, YW, 6.12, 1.2)).concat([halo(new THREE.Color(1, 0.15, 0.1), 0, -1.3, 2.6, 0.9)]);
   for (const f of flames) f.fg.traverse(o => { o.castShadow = o.receiveShadow = false; });
+  // plumes: one batched mesh per additive material (both engines; flame / core / 4 shock diamonds each = 12 -> 3 draw calls).
+  // Additive + no depth write: the draw order does not matter, so merging is exact.
+  const batches = [...H.batches, ...Lo.batches];
+  if (BATCH) for (const src of [M.flame, M.core, M.dia]) {
+    const list = []; for (const f of flames) f.fg.traverse(o => { if (o.isMesh && o.material === src) list.push(o); });
+    const { geo, parts } = mergeParts(list, g, new Set(list), 'fx');
+    const B = new PartBatch(parts, null, null, { sync: src }); B.mat = batchMaterial('fx', B, src);
+    const mesh = new THREE.Mesh(geo, B.mat); mesh.frustumCulled = false; mesh.castShadow = mesh.receiveShadow = false; mesh.name = 'ef-plume';
+    g.add(mesh); for (const o of list) o.parent.remove(o); B.update(); batches.push(B);
+  }
   g.userData = { lod, hi: UH, lo: UL, flames, navHalos, strobeHalos, t: 0, noz: 0.6, spin: 0, tris: { high: H.tris, low: Lo.tris },
-    nozzleFaces: [...UH.faces, ...UL.faces] };
+    nozzleFaces: [...UH.faces, ...UL.faces], batches };
   return g;
 }
 
@@ -1053,4 +1228,5 @@ export function animateJet(jet, plane, dt) {
   u.strobeHalos[0].visible = u.strobeHalos[1].visible = on;
   u.strobeHalos[2].visible = (u.t % 1.0) < 0.12;   // red beacon on the belly
   for (const L of [u.hi, u.lo]) for (const s of L.strobes) s.material.color.setScalar(on ? 6 : 0.6);
+  for (const b of u.batches) b.update();   // part matrices, material slots (after every transform / colour above)
 }

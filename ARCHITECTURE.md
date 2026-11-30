@@ -74,13 +74,33 @@ overridable with `?q=low|medium|high`, saved in localStorage `tiroljet_quality` 
 `ctx.quality` is one object mutated in place on change (keep the reference, or re-read fields each frame). On a change,
 main/perf apply pixel ratio, frame cap, terrain LOD, anisotropy and particle budget live, then call `ctx.onQualityChange` hooks
 `fn(q, prev)`; things a module can't rebuild live (trees, buildings, AA, hi-res photos) apply after a reload (the message says so).
-Dynamic resolution: EMA of the rendered-frame interval; > 1.12× budget (≈ 18.7 ms at 60 fps) for 1.25 s → pixel ratio −0.125
-(min 0.75); headroom for 4 s → +0.125 (back-off doubles if a raise doesn't hold). Every change calls `renderer.setPixelRatio`,
-`setSize` and all `ctx.onResize` hooks (EffectComposer passes must re-read `renderer.getPixelRatio()` there).
+Dynamic resolution: EMA of the rendered-frame interval; > 1.12× budget (≈ 18.7 ms at 60 fps) for 1.5 s while the CPU is not
+the bottleneck → `ctx.perf.renderScale` −1/16 (min = 0.75 / quality.pixelRatio); headroom for 4 s → +1/16; ≥ 2 s between
+changes, the up-wait doubles (≤ 60 s) when a raise is undone within 8 s (no churn). The canvas / drawing buffer never changes:
+postfx.js draws the scene, cloud and AO passes into the top-left sub-rectangle of its full-size targets (viewport + uv scale
+uniforms, no reallocation) and the final pass upsamples bilinearly (bloom, AA at full size). Pixel-size uniforms of point
+sprites use `renderer.domElement.height * perf.renderScale` / `perf.renderPR()` (airport, traffic, bombs, missiles, threats).
+Shader / pipeline warm-up (main.js `precompile()`, at boot and after the deferred modules): `compileAsync` of the whole scene
+(hidden objects made visible) + the shadow depth twins (`ctx.shadows.scan()` first), then `perf.warmDraw()` draws every
+object once - hidden pools, all LOD levels, empty instanced / ranged buffers with one element - into an 8×8 corner of the HDR
+scene target and the shadow atlas (ANGLE/Metal builds a program's GPU pipeline at its first draw). weather.js builds all
+weather layers at init (hidden), graphics.js keeps the PMREM background program alive: no program link during play.
+Draw-call budget: eurofighter.js batches each LOD level into 3 meshes (skin / standard parts with per-vertex material slots /
+unlit lights) with per-vertex part ids + `tjPart[]` matrices for the moving parts (`?jetbatch=0` = old scene graph) and the
+afterburner plumes into 3 (shadow casters: 2 per cascade).
+Transparent order: ground light points (traffic, airport: renderOrder −6) → cumulus sprites (−5) → everything else, so clouds
+and the fog sea cover the lights; the airport lights also get the weather fog transmittance (fog sea, overcast deck).
 Profiler overlay: **F2** or **`** (also `?perf=1`): FPS, frame/CPU ms, renderer.info (counted over all composer passes:
 `info.autoReset` is off and reset once per frame), pixel ratio, terrain LOD counts, per-module update ms, boot timings.
 `ctx.perf`: `mark(name)` boot timing, `addTime(name, ms)`, `shouldYield(ms)` / `await yield()` for long init loops,
 `setQuality(level)`, `toggleOverlay()`, `holdDynRes(secs)` (call before a known hitch). Tab hidden → no rendering.
+Hitch avoidance (fast flight / quick turns): `ctx.perf.preupload(mesh)` queues a mesh whose buffers should be on the GPU before
+it is first seen; `pumpPreupload()` (main loop, once per frame) uploads ≤ ~3 MB per frame by drawing the queued meshes with an
+override material into a 1×1 target (world.js: all terrain LOD geometries at boot; buildings.js: each cell one cell before its
+visibility range). shadows.js renders the cascades through a proxy scene sharing `scene.children` (three.js keeps the light
+setup per scene: rendering the main scene with light-less shadow cameras re-derived every lit material's program every frame
+→ ~1 MB garbage/frame). photostream.js uploads ≤ `maxTiles` (2/3/4) tiles per frame on top of its ms budget and centres its
+rings on a low-passed look-ahead direction. graphics.js cumulus: full O(n log n) sort when the puff count changes.
 
 ### Combat polish (salvo lock, CCIP circle + cluster bombs, gun lead, impacts, high-G, ejection, radio)
 | feature | logic | drawing / sound |

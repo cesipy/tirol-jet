@@ -1238,7 +1238,7 @@ export function update(dt, now) {
   for (let i = 0; i < 2; i++) railBombs[i].visible = stock >= (i === side ? 1 : 2);
   updateShake(game.paused ? 0 : dt);
   if (!game.mode) return;
-  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * 0.5;
+  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   if (game.paused) return;
   const sdt = dt * FAST;
   simT += sdt; pMat.uniforms.uTime.value = simT;

@@ -42,6 +42,7 @@ export function resizeHud() {
   hud.width = Math.max(1, Math.round(innerWidth * hudR)); hud.height = Math.max(1, Math.round(innerHeight * hudR));
   hud.style.width = innerWidth + 'px'; hud.style.height = innerHeight + 'px';
   zDirty = true; hookQuality();
+  cacheW = 0;   // setting the size resets the canvas state: rebuild the sprite caches + text state
 }
 
 // fixed-rate scheduler for the slower parts: due(t, now, period ms) is true when a run is due. It tolerates half a frame, so
@@ -310,6 +311,15 @@ export function updateLabels() {
 // ---- drawing helpers: every line/glyph gets a dark halo underneath, then amber on top.
 // Line weights: LW_THIN = spines, minor ticks, secondary rings; LW = ticks, boxes, symbols; LW_SIGHT = gun cross, flight-path
 // marker, heading caret. Minor ticks are drawn in a lighter amber; only the primary readouts use the heavy (800) weight.
+//
+// Cost: strokeText (the halo) and per-tick stroke pairs dominated the HUD (~0.3 ms/frame). Everything static or slow-changing
+// is now rendered once into offscreen canvases at the HUD backing scale and blitted 1:1 (device-pixel aligned):
+//   - TextAtlas: every (font, colour, align, baseline, string) is drawn once (halo + fill) into a shared atlas; txt() = one
+//     drawImage. Strings come from the memoised formatters below, so a steady value costs no text layout at all.
+//   - tape ticks: the visible window of each tape (ticks + fade) pre-drawn per scroll phase (value mod major step, 1 device px
+//     per variant): one drawImage per tape. Numerals stay per-numeral sprites (own fade, readout gap rule).
+//   - shapes: readout boxes, heading caret box, spines, gun cross, flight-path marker are cached sprites.
+// All caches are rebuilt when the HUD backing size changes (resize / quality) or when web fonts finish loading.
 const LW_THIN = 1, LW = 1.3, LW_SIGHT = 1.5;
 const AMB_MINOR = 'rgba(255,216,145,0.6)';
 const FONTS = new Map();   // font strings, built once per weight/size (no template string per draw call)
@@ -323,17 +333,158 @@ const HDG_NUM = Array.from({ length: 36 }, (_, i) => String(i).padStart(2, '0'))
 const pad3 = v => String(v).padStart(3, '0'), mkMach = v => `M ${(v / 100).toFixed(2)}`, mkG = v => `${(v / 10).toFixed(1)} g`;
 const mkR = v => `R ${v}`, mkVS = v => `VS ${v >= 0 ? '+' : '−'}${Math.abs(v)}`, mkKm2 = v => (v / 100).toFixed(2), mkRadio = t => `◂ ${t} ▸`;
 const mHdg = memo(), mSpd = memo(), mAlt = memo(), mMach = memo(), mG = memo(), mR = memo(), mVS = memo(), mGun = memo(), mRadio = memo();
-function ink(lw = LW, col = AMB) { hx.lineWidth = lw + 2.4; hx.strokeStyle = HALO; hx.stroke(); hx.lineWidth = lw; hx.strokeStyle = col; hx.stroke(); }
-function txt(s, x, y, col = AMB) { hx.lineWidth = 3; hx.strokeStyle = HALO; hx.strokeText(s, x, y); hx.fillStyle = col; hx.fillText(s, x, y); }
+let G = hx;   // target of ink() / box(): the HUD, or an offscreen sprite while it is being built
+function ink(lw = LW, col = AMB) { G.lineWidth = lw + 2.4; G.strokeStyle = HALO; G.stroke(); G.lineWidth = lw; G.strokeStyle = col; G.stroke(); }
+function txtV(s, x, y, col = AMB) { hx.lineWidth = 3; hx.strokeStyle = HALO; hx.strokeText(s, x, y); hx.fillStyle = col; hx.fillText(s, x, y); }   // vector text (rotated pitch ladder)
 function box(x0, y0, x1, y1, tipX, tipY) {   // readout box; optional pointer tip
-  hx.beginPath();
-  if (tipX === undefined) hx.rect(x0, y0, x1 - x0, y1 - y0);
-  else if (tipX > x1) { hx.moveTo(x0, y0); hx.lineTo(x1, y0); hx.lineTo(tipX, tipY); hx.lineTo(x1, y1); hx.lineTo(x0, y1); hx.closePath(); }
-  else { hx.moveTo(x1, y0); hx.lineTo(x0, y0); hx.lineTo(tipX, tipY); hx.lineTo(x0, y1); hx.lineTo(x1, y1); hx.closePath(); }
-  hx.fillStyle = BOX; hx.fill(); ink(LW);
+  G.beginPath();
+  if (tipX === undefined) G.rect(x0, y0, x1 - x0, y1 - y0);
+  else if (tipX > x1) { G.moveTo(x0, y0); G.lineTo(x1, y0); G.lineTo(tipX, tipY); G.lineTo(x1, y1); G.lineTo(x0, y1); G.closePath(); }
+  else { G.moveTo(x1, y0); G.lineTo(x0, y0); G.lineTo(tipX, tipY); G.lineTo(x0, y1); G.lineTo(x1, y1); G.closePath(); }
+  G.fillStyle = BOX; G.fill(); ink(LW);
 }
 const fade = (d, span) => Math.max(0, 1 - Math.pow(Math.abs(d) / span, 4));
 const tmpV = new THREE.Vector3();
+
+// text state of the sprite text path (no hx.font / textAlign writes per call): TF font string, TA 0 left / 1 center / 2 right,
+// TB 0 alphabetic / 1 middle
+let TF = '', TA = 0, TB = 0;
+const ALIGN = ['left', 'center', 'right'], BASE = ['alphabetic', 'middle'];
+
+// ---- text atlas: one canvas, shelf-packed; full -> cleared and refilled on demand (rare: only new strings are added)
+class TextAtlas {
+  constructor(halo, lw) { this.halo = halo; this.lw = lw; this.cv = document.createElement('canvas'); this.g = null; this.S = 0; this.map = new Map(); this.W = 1024; this.H = 1024; }
+  reset(S) {
+    this.S = S; this.map.clear();
+    if (this.cv.width !== this.W || this.cv.height !== this.H) { this.cv.width = this.W; this.cv.height = this.H; this.g = null; }
+    if (!this.g) this.g = this.cv.getContext('2d');
+    this.g.setTransform(1, 0, 0, 1, 0, 0); this.g.clearRect(0, 0, this.W, this.H);
+    this.g.lineJoin = this.g.lineCap = 'round';
+    this.px = 1; this.py = 1; this.rowH = 0; this.n = 0;
+  }
+  get(font, col, a, b, s) {
+    let m1 = this.map.get(font); if (m1 === undefined) this.map.set(font, m1 = new Map());
+    let m2 = m1.get(col); if (m2 === undefined) m1.set(col, m2 = new Map());
+    const k = a * 2 + b; let m3 = m2.get(k); if (m3 === undefined) m2.set(k, m3 = new Map());
+    let e = m3.get(s); if (e === undefined) { e = this.render(font, col, a, b, s); if (e.reset) return this.get(font, col, a, b, s); m3.set(s, e); }
+    return e;
+  }
+  render(font, col, a, b, s) {
+    const g = this.g, S = this.S, pad = this.lw / 2 + 1.5;
+    g.setTransform(1, 0, 0, 1, 0, 0); g.font = font; g.textAlign = ALIGN[a]; g.textBaseline = BASE[b];
+    const m = g.measureText(s);
+    const ax = Math.max(0, Math.ceil((m.actualBoundingBoxLeft + pad) * S)), ay = Math.max(0, Math.ceil((m.actualBoundingBoxAscent + pad) * S));
+    const w = Math.max(1, ax + Math.ceil((m.actualBoundingBoxRight + pad) * S)), h = Math.max(1, ay + Math.ceil((m.actualBoundingBoxDescent + pad) * S));
+    if (this.px + w + 1 > this.W) { this.px = 1; this.py += this.rowH + 1; this.rowH = 0; }
+    if (this.py + h + 1 > this.H || w + 2 > this.W) {   // full: start over (entries are re-rendered as they are used)
+      if (this.n === 0) return { x: 0, y: 0, w: 1, h: 1, ax: 0, ay: 0 };   // single string too big: draw nothing
+      this.reset(S); return { reset: true };
+    }
+    const e = { x: this.px, y: this.py, w, h, ax, ay };
+    g.setTransform(S, 0, 0, S, e.x + ax, e.y + ay);
+    if (this.lw > 0) { g.lineWidth = this.lw; g.strokeStyle = this.halo; g.strokeText(s, 0, 0); }
+    g.fillStyle = col; g.fillText(s, 0, 0);
+    this.px += w + 1; if (h > this.rowH) this.rowH = h; this.n++;
+    return e;
+  }
+  // blit string s anchored at (x, y) (CSS px of a context scaled by sx, sy), snapped to device pixels
+  draw(c, sx, sy, font, col, a, b, s, x, y) {
+    const e = this.get(font, col, a, b, s);
+    c.drawImage(this.cv, e.x, e.y, e.w, e.h, (Math.round(x * sx) - e.ax) / sx, (Math.round(y * sy) - e.ay) / sy, e.w / sx, e.h / sy);
+  }
+}
+const hudAtlas = new TextAtlas(HALO, 3), miniAtlas = new TextAtlas('rgba(12,21,39,0.85)', 3);
+miniAtlas.W = 512; miniAtlas.H = 512;
+let HSX = 1, HSY = 1, cacheW = 0, cacheH = 0, cacheLW = 0, cacheLH = 0, fontsGen = 0, cacheFonts = -1;
+document.fonts?.addEventListener?.('loadingdone', () => { fontsGen++; });
+function txt(s, x, y, col = AMB) { hudAtlas.draw(hx, HSX, HSY, TF, col, TA, TB, s, x, y); }
+
+// ---- cached shapes: drawn once around a local anchor (0, 0) within the CSS box x0..x1, y0..y1, blitted snapped to device px
+const SHAPES = new Map();
+function shape(key, x, y, x0, y0, x1, y1, draw) {
+  let e = SHAPES.get(key);
+  if (e === undefined) {
+    const S = HSX, ox = Math.ceil(-x0 * S), oy = Math.ceil(-y0 * S);
+    const c = document.createElement('canvas'); c.width = Math.max(1, ox + Math.ceil(x1 * S)); c.height = Math.max(1, oy + Math.ceil(y1 * S));
+    const g = c.getContext('2d'); g.setTransform(S, 0, 0, S, ox, oy); g.lineJoin = g.lineCap = 'round';
+    const prev = G; G = g; try { draw(g); } finally { G = prev; }
+    SHAPES.set(key, e = { c, ox, oy });
+  }
+  hx.drawImage(e.c, (Math.round(x * HSX) - e.ox) / HSX, (Math.round(y * HSY) - e.oy) / HSY, e.c.width / HSX, e.c.height / HSY);
+}
+const drawGunCross = () => {
+  G.beginPath();
+  G.moveTo(-18, 0); G.lineTo(-6, 0); G.moveTo(6, 0); G.lineTo(18, 0);
+  G.moveTo(0, -18); G.lineTo(0, -6); G.moveTo(0, 6); G.lineTo(0, 12);
+  ink(LW_SIGHT);
+  G.beginPath(); G.arc(0, 0, 1.6, 0, 7); G.fillStyle = AMB; G.fill();
+};
+const drawFpm = () => {
+  G.beginPath(); G.arc(0, 0, 6, 0, 7);
+  G.moveTo(-18, 0); G.lineTo(-6, 0); G.moveTo(6, 0); G.lineTo(18, 0);
+  G.moveTo(0, -6); G.lineTo(0, -13); ink(LW_SIGHT);
+};
+const drawHdgBox = () => { G.beginPath(); G.moveTo(-6, -7); G.lineTo(0, -1); G.lineTo(6, -7); ink(LW_SIGHT); box(-27, -32, 27, -9); };
+// terrain hatching under the altitude tape: stripes start at the band's top edge, so one tall sprite cropped to the band height
+let hatchC = null;
+function hatch(x, y, hgt, H) {
+  if (hgt <= 0) return;
+  if (!hatchC) {
+    hatchC = document.createElement('canvas'); hatchC.width = Math.ceil(14 * HSX); hatchC.height = Math.ceil((2 * H + 2) * HSX);
+    const g = hatchC.getContext('2d'); g.setTransform(HSX, 0, 0, HSX, 0, 0); g.lineJoin = g.lineCap = 'round';
+    g.beginPath(); for (let yy = -14; yy < 2 * H + 2; yy += 6) { g.moveTo(1, yy + 14); g.lineTo(15, yy); }
+    g.lineWidth = 1; g.strokeStyle = 'rgba(255,90,72,0.8)'; g.stroke();
+  }
+  const sh = Math.min(hatchC.height, Math.round(hgt * HSX));
+  if (sh > 0) hx.drawImage(hatchC, 0, 0, hatchC.width, sh, x, y, hatchC.width / HSX, sh / HSY);
+}
+const drawRdR = () => box(RD_TIP, -13, RD_TIP + RD_W, 13, 0, 0);       // readout to the right of the spine (speed)
+const drawRdL = () => box(-RD_TIP - RD_W, -13, -RD_TIP, 13, 0, 0);     // ... to the left (altitude)
+let spineH = 0;
+const drawSpine = () => { G.beginPath(); G.moveTo(0, -spineH); G.lineTo(0, spineH); ink(LW_THIN, AMB_DIM); };
+
+// ---- tape ticks near the zero end of the speed / altitude scales: one cached sprite per tick kind, blitted at the exact
+// (fractional) tick position with the tick's fade as globalAlpha
+const TICKS = new Map();
+function tick(key, x, y, draw) {
+  let e = TICKS.get(key);
+  if (e === undefined) {
+    const S = HSX, ox = Math.ceil(14 * S), oy = Math.ceil(14 * S);
+    const c = document.createElement('canvas'); c.width = c.height = 2 * ox;
+    const g = c.getContext('2d'); g.setTransform(S, 0, 0, S, ox, oy); g.lineJoin = g.lineCap = 'round';
+    const prev = G; G = g; try { draw(); } finally { G = prev; }
+    TICKS.set(key, e = { c, ox, oy, w: c.width / HSX, h: c.height / HSY });
+  }
+  hx.drawImage(e.c, x - e.ox / HSX, y - e.oy / HSY, e.w, e.h);
+}
+// Whole tick layer of a tape window, pre-drawn per scroll phase: the tick pattern repeats every major step, so the visible
+// window (ticks + their fade) only depends on value mod major, quantised to one device pixel -> one drawImage per tape and frame.
+// Variants are drawn lazily (same vector code as the per-tick path) and kept until the next cache rebuild.
+const LAYERS = new Map();
+function tickLayer(key, n, w, h, build) {   // n variants of a w x h (CSS) window; build(g, i) draws variant i
+  let L = LAYERS.get(key); if (L === undefined) LAYERS.set(key, L = new Array(n).fill(null));
+  return i => {
+    let c = L[i];
+    if (c === null) {
+      c = L[i] = document.createElement('canvas'); c.width = Math.ceil(w * HSX); c.height = Math.ceil(h * HSX);
+      const g = c.getContext('2d'); g.setTransform(HSX, 0, 0, HSX, 0, 0); g.lineJoin = g.lineCap = 'round';
+      const prev = G; G = g; try { build(g, i); } finally { G = prev; }
+    }
+    return c;
+  };
+}
+const tickH = len => () => { G.beginPath(); G.moveTo(0, 0); G.lineTo(len, 0); if (Math.abs(len) < 11) ink(LW_THIN, AMB_MINOR); else ink(LW); };   // tapes
+const T_LMIN = tickH(-5), T_LMAJ = tickH(-11), T_RMIN = tickH(5), T_RMAJ = tickH(11);
+// (re)build every cache when the backing store size, layout or fonts changed
+function checkCaches(w, h) {
+  if (hud.width === cacheW && hud.height === cacheH && w === cacheLW && h === cacheLH && fontsGen === cacheFonts) return;
+  cacheW = hud.width; cacheH = hud.height; cacheLW = w; cacheLH = h; cacheFonts = fontsGen;
+  HSX = hud.width / w; HSY = hud.height / h;
+  hudAtlas.reset(HSX); hatchC = null; SHAPES.clear(); TICKS.clear(); LAYERS.clear(); hdgLayer = spdLayer = altLayer = null;
+  hxF = hxA = hxB = null;
+}
+let hxF = null, hxA = null, hxB = null;
+let hdgLayer = null, spdLayer = null, altLayer = null;   // tickLayer accessors (rebuilt with the caches)   // text state last written to hx (for the hooks, which inherit it)
 
 // bearings shown on the heading tape (short codes, like a nav display)
 const BEACONS = [['Innsbruck Airport', 'LOWI'], ['Innsbruck', 'IBK'], ['Absam', 'ABS'], ['Gnadenwald', 'GNW'], ['Hall in Tirol', 'HALL']];
@@ -342,9 +493,9 @@ let beaconPl = null;   // BEACONS resolved to world places (they never change): 
 const USED = [], CARDINAL = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' };
 function headingTape(w, hdg, plane) {
   const cx = w / 2, y = HDG_Y, HW = hdgHalfW(w), PPD = HDG_PPD, span = HW / PPD;
-  hx.textAlign = 'center'; hx.textBaseline = 'alphabetic';
+  TA = 1; TB = 0;
   // place bearings (drawn first so the readout box sits on top)
-  hx.font = fnt(700, 12);
+  TF = fnt(700, 12);
   const used = USED; used.length = 0;
   if (!beaconPl) beaconPl = BEACONS.map(([name, code]) => ({ pl: ctx.world.place(name), code })).filter(b => b.pl);
   for (let i = 0; i < beaconPl.length; i++) {
@@ -357,47 +508,87 @@ function headingTape(w, hdg, plane) {
     let free = Math.abs(d) > 8; for (let k = 0; free && k < used.length; k++) if (Math.abs(used[k] - x) <= 30) free = false;   // codes stay 30 px apart
     if (free) { used.push(x); txt(code, x, y - 11, RED); }
   }
-  hx.font = fnt(600, 13);
-  for (let a = Math.ceil((hdg - span) / 5) * 5; a <= hdg + span; a += 5) {
+  hx.globalAlpha = 1;
+  // ticks: phase variant of the pre-drawn window (period 10°, one device pixel per variant)
+  {
+    const S = HSX, M = 8, per = Math.max(1, Math.round(10 * PPD * S)), ph = ((hdg % 10) + 10) % 10, i = Math.min(per - 1, Math.floor(ph / 10 * per));
+    if (!hdgLayer) hdgLayer = tickLayer('hdg', per, 2 * (HW + M), 10 + 2 * M, (g, k) => {
+      const hv = k * 10 / per;   // heading of this variant within the 10° period (major ticks at multiples of 10)
+      for (let a = Math.ceil((hv - span) / 5) * 5; a <= hv + span; a += 5) {
+        g.globalAlpha = fade(a - hv, span);
+        const xx = HW + M + (a - hv) * PPD, mj = ((a % 10) + 10) % 10 === 0;
+        g.beginPath(); g.moveTo(xx, M); g.lineTo(xx, M + (mj ? 10 : 5)); if (mj) ink(LW); else ink(LW_THIN, AMB_MINOR);
+      }
+    });
+    const c = hdgLayer(i);
+    hx.drawImage(c, Math.round((cx - HW - M) * S) / S, Math.round((y - M) * HSY) / HSY, c.width / S, c.height / HSY);
+  }
+  // numerals / cardinals (per-numeral fade, as sprites)
+  TF = fnt(600, 13);
+  for (let a = Math.ceil((hdg - span) / 10) * 10; a <= hdg + span; a += 10) {
     const x = cx + (a - hdg) * PPD, n = ((a % 360) + 360) % 360;
     hx.globalAlpha = fade(a - hdg, span);
-    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x, y + (n % 10 ? 5 : 10)); if (n % 10) ink(LW_THIN, AMB_MINOR); else ink(LW);
-    if (n % 10 === 0) {
-      const lab = CARDINAL[n];
-      if (lab) { hx.font = fnt(800, 16); txt(lab, x, y + 27, n === 0 ? RED : AMB); hx.font = fnt(600, 13); }
-      else txt(HDG_NUM[n / 10], x, y + 25);
-    }
+    const lab = CARDINAL[n];
+    if (lab) { TF = fnt(800, 16); txt(lab, x, y + 27, n === 0 ? RED : AMB); TF = fnt(600, 13); }
+    else txt(HDG_NUM[n / 10], x, y + 25);
   }
   hx.globalAlpha = 1;
   // current heading: caret + box above the tape
-  hx.beginPath(); hx.moveTo(cx - 6, y - 7); hx.lineTo(cx, y - 1); hx.lineTo(cx + 6, y - 7); ink(LW_SIGHT);
-  box(cx - 27, y - 32, cx + 27, y - 9);
-  hx.font = fnt(800, 19); txt(num(mHdg, Math.round(hdg) % 360, pad3), cx, y - 13.5);
+  shape('hdgBox', cx, y, -31, -36, 31, 2, drawHdgBox);
+  TF = fnt(800, 19); txt(num(mHdg, Math.round(hdg) % 360, pad3), cx, y - 13.5);
 }
 
 // vertical tape: side -1 = ticks/labels to the left of the spine (speed), +1 = to the right (altitude)
-function vTape(x, cy, val, minor, major, ppu, side, H) {
+function vTape(key, x, cy, val, minor, major, ppu, side, H) {
   const span = H / ppu;
-  hx.textAlign = side < 0 ? 'right' : 'left'; hx.textBaseline = 'middle'; hx.font = fnt(600, 13);
-  hx.beginPath(); hx.moveTo(x, cy - H); hx.lineTo(x, cy + H); ink(LW_THIN, AMB_DIM);
-  for (let v = Math.ceil((val - span) / minor) * minor; v <= val + span; v += minor) {
+  spineH = H; shape(key + 'Spine', x, cy, -3, -H - 3, 3, H + 3, drawSpine);
+  TA = side < 0 ? 2 : 0; TB = 1; TF = fnt(600, 13);
+  if (val - span - minor > 0 && Number.isFinite(val)) {
+    // ticks: phase variant of the pre-drawn window (period = major step, one device pixel per variant)
+    const S = HSX, M = 8, per = Math.max(1, Math.round(major * ppu * S)), ph = ((val % major) + major) % major, i = Math.min(per - 1, Math.floor(ph / major * per));
+    let lay = key === 'spd' ? spdLayer : altLayer;
+    if (!lay) {
+      lay = tickLayer(key, per, 11 + 2 * M, 2 * (H + M), (g, k) => {
+        const vv = major * 4 + k * major / per, x0 = side < 0 ? 11 + M : M;   // any value with this phase (> span: no v < 0 cut)
+        for (let v = Math.ceil((vv - span) / minor) * minor; v <= vv + span; v += minor) {
+          const yy = H + M - (v - vv) * ppu, mj = v % major === 0;
+          g.globalAlpha = fade(v - vv, span);
+          g.beginPath(); g.moveTo(x0, yy); g.lineTo(x0 + side * (mj ? 11 : 5), yy); if (mj) ink(LW); else ink(LW_THIN, AMB_MINOR);
+        }
+      });
+      if (key === 'spd') spdLayer = lay; else altLayer = lay;
+    }
+    const c = lay(i), x0 = side < 0 ? 11 + M : M;
+    hx.drawImage(c, Math.round((x - x0) * S) / S, Math.round((cy - H - M) * HSY) / HSY, c.width / S, c.height / HSY);
+  } else {   // near zero (the scale ends at 0): per-tick sprites
+    const kM = side < 0 ? 'lM' : 'rM', km = side < 0 ? 'lm' : 'rm', fM = side < 0 ? T_LMAJ : T_RMAJ, fm = side < 0 ? T_LMIN : T_RMIN;
+    for (let v = Math.ceil((val - span) / minor) * minor; v <= val + span; v += minor) {
+      if (v < 0) continue;
+      hx.globalAlpha = fade(v - val, span);
+      if (v % major === 0) tick(kM, x, cy - (v - val) * ppu, fM); else tick(km, x, cy - (v - val) * ppu, fm);
+    }
+  }
+  // numerals: majors only, hidden next to the readout box
+  for (let v = Math.ceil((val - span) / major) * major; v <= val + span; v += major) {
     if (v < 0) continue;
-    const y = cy - (v - val) * ppu, mj = v % major === 0;
+    const y = cy - (v - val) * ppu;
+    if (Math.abs(y - cy) <= 16) continue;
     hx.globalAlpha = fade(v - val, span);
-    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x + side * (mj ? 11 : 5), y); if (mj) ink(LW); else ink(LW_THIN, AMB_MINOR);
-    if (mj && Math.abs(y - cy) > 16) txt(numS(v), x + side * 16, y);
+    txt(numS(v), x + side * 16, y);
   }
   hx.globalAlpha = 1;
 }
 function readout(x, cy, side, str) {
-  const bw = RD_W, tip = RD_TIP, x0 = side < 0 ? x - tip - bw : x + tip, x1 = x0 + bw;
-  box(x0, cy - 13, x1, cy + 13, x, cy);
-  hx.font = fnt(800, 20); hx.textAlign = 'center'; hx.textBaseline = 'middle'; txt(str, (x0 + x1) / 2, cy + 1);
+  if (side < 0) shape('rdL', x, cy, -RD_TIP - RD_W - 3, -16, 3, 16, drawRdL); else shape('rdR', x, cy, -3, -16, RD_TIP + RD_W + 3, 16, drawRdR);
+  const x0 = side < 0 ? x - RD_TIP - RD_W : x + RD_TIP;
+  TF = fnt(800, 20); TA = 1; TB = 1; txt(str, x0 + RD_W / 2, cy + 1);
 }
 
 // ---- combat polish overlays (data from weapons.js ctx.salvo / ctx.gunLead, bombs.js ctx.bombs.ccip, effects.js ctx.eject,
 // audio.js ctx.radioCaption)
 const scrC = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };
+const DASH_NONE = [], DASH_LEAD = [3, 5], DASH_CLU = [7, 6], DASH_LADDER = [7, 5], DASH_RING = [2, 4], DASH_TRACK = [4, 4];   // no array per call
+const ringM = new THREE.Matrix4();
 const ringV = new THREE.Vector3();
 let gSus = 0, vigNow = 0, polishT = 0;
 // tunnel vision: builds up after ~1 s above 7 g, fades within ~1.5 s once the pull eases. Drawn first, under the HUD lines.
@@ -419,9 +610,9 @@ function drawGunLead(w, h) {
   const col = L.shoot ? RED : AMB, r = 21;
   if (sight.g && Math.hypot(s.x - sight.gx, s.y - sight.gy) > r + 8) {   // steering line from the gun cross
     const dx = s.x - sight.gx, dy = s.y - sight.gy, l = Math.hypot(dx, dy);
-    hx.setLineDash([3, 5]); hx.globalAlpha = 0.7;
+    hx.setLineDash(DASH_LEAD); hx.globalAlpha = 0.7;
     hx.beginPath(); hx.moveTo(sight.gx + dx / l * 20, sight.gy + dy / l * 20); hx.lineTo(s.x - dx / l * (r + 4), s.y - dy / l * (r + 4)); ink(1, col);
-    hx.setLineDash([]); hx.globalAlpha = 1;
+    hx.setLineDash(DASH_NONE); hx.globalAlpha = 1;
   }
   hx.beginPath(); hx.arc(s.x, s.y, r, 0, 7); ink(1.3, col);
   const fr = THREE.MathUtils.clamp(1 - L.dist / 1200, 0, 1);   // range left: full ring at point blank
@@ -430,67 +621,73 @@ function drawGunLead(w, h) {
   for (let k = 0; k < 4; k++) { const a = k * Math.PI / 2; hx.moveTo(s.x + Math.cos(a) * (r - 6), s.y + Math.sin(a) * (r - 6)); hx.lineTo(s.x + Math.cos(a) * (r - 1), s.y + Math.sin(a) * (r - 1)); }
   ink(1.3, col);
   hx.beginPath(); hx.arc(s.x, s.y, 2, 0, 7); hx.fillStyle = col; hx.fill();
-  hx.font = fnt(700, 12); hx.textAlign = 'left'; hx.textBaseline = 'middle';
+  TF = fnt(700, 12); TA = 0; TB = 1;
   txt(num(mGun, Math.round(L.dist / 10), mkKm2), s.x + r + 10, s.y - 7, col);
-  if (L.shoot) { hx.font = fnt(900, 13); txt('SHOOT', s.x + r + 10, s.y + 8, RED); }
-  hx.textBaseline = 'alphabetic';
+  if (L.shoot) { TF = fnt(900, 13); txt('SHOOT', s.x + r + 10, s.y + 8, RED); }
+  TB = 0;
 }
 // salvo: numbered red diamonds on every target locked for the ripple, slot counter above the missile status line
 function drawSalvo(w, h) {
   const S = ctx.salvo; if (!S || !(S.active || S.queue.length)) return;
-  hx.textAlign = 'center'; hx.textBaseline = 'middle';
+  TA = 1; TB = 1;
   for (let i = 0; i < S.targets.length; i++) {
     const e = S.targets[i], s = project(e.tg.pos, scrC); if (s.behind) continue;
     const r = 16 + 5 * Math.max(0, 1 - e.t * 4), a = Math.min(1, e.t * 6);   // snaps in from a slightly bigger diamond
     hx.globalAlpha = a;
     hx.beginPath(); hx.moveTo(s.x, s.y - r); hx.lineTo(s.x + r, s.y); hx.lineTo(s.x, s.y + r); hx.lineTo(s.x - r, s.y); hx.closePath(); ink(2.2, RED);
     hx.beginPath(); hx.arc(s.x + r + 9, s.y - r + 2, 8, 0, 7); hx.fillStyle = HALO; hx.fill(); ink(1.2, RED);
-    hx.font = fnt(900, 12); txt(numS(i + 1), s.x + r + 9, s.y - r + 2.5, RED);
+    TF = fnt(900, 12); txt(numS(i + 1), s.x + r + 9, s.y - r + 2.5, RED);
     hx.globalAlpha = 1;
   }
-  if (!S.active) { hx.textBaseline = 'alphabetic'; return; }
+  if (!S.active) { TB = 0; return; }
   const n = S.targets.length, y = h - 96, cw = 22, x0 = w / 2 - (S.max * cw) / 2;
-  hx.font = fnt(800, 14); hx.textAlign = 'right'; txt('SALVO', x0 - 8, y, RED);
+  TF = fnt(800, 14); TA = 2; txt('SALVO', x0 - 8, y, RED);
   for (let k = 0; k < S.max; k++) {
     const x = x0 + k * cw + 2;
     hx.beginPath(); hx.rect(x, y - 6, cw - 4, 12); ink(1, k < n ? RED : AMB_DIM);
     const f = k < n ? 1 : k === n ? S.lockT : 0;
     if (f > 0) { hx.fillStyle = k < n ? RED : AMB; hx.fillRect(x + 1.5, y - 4.5, (cw - 7) * f, 9); }
   }
-  hx.textAlign = 'left'; txt(n ? 'RELEASE TO FIRE' : 'SWEEPING', x0 + S.max * cw + 8, y, n ? RED : AMB);
-  hx.textBaseline = 'alphabetic';
+  TA = 0; txt(n ? 'RELEASE TO FIRE' : 'SWEEPING', x0 + S.max * cw + 8, y, n ? RED : AMB);
+  TB = 0;
 }
 // CCIP impact circle: the GP full-damage radius / the cluster pattern, draped on the terrain around the predicted impact
 function drawCcipRing(plane, world) {
   const c = ctx.bombs?.ccip; if (!c?.valid || !c.radius) return;
   if (Math.hypot(c.p.x - plane.pos.x, c.p.z - plane.pos.z) > 9000) return;
-  const col = c.onTarget ? RED : AMB, N = 40;
+  const col = c.onTarget ? RED : AMB, N = 40, cam = ctx.camera, w = innerWidth, h = innerHeight;
+  // one combined view-projection matrix for the 41 ring points (same result as project(): behind = w_clip <= 0)
+  const e = ringM.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse).elements;
   hx.beginPath();
   let pen = false;
   for (let k = 0; k <= N; k++) {
-    const a = k / N * Math.PI * 2, x = c.p.x + Math.cos(a) * c.radius, z = c.p.z + Math.sin(a) * c.radius;
-    const s = project(ringV.set(x, world.heightAt(x, z) + 1, z), scrC);
-    if (s.behind) { pen = false; continue; }
-    if (pen) hx.lineTo(s.x, s.y); else { hx.moveTo(s.x, s.y); pen = true; }
+    const a = k / N * Math.PI * 2, x = c.p.x + Math.cos(a) * c.radius, z = c.p.z + Math.sin(a) * c.radius, y = world.heightAt(x, z) + 1;
+    const cw = e[3] * x + e[7] * y + e[11] * z + e[15];
+    if (cw <= 0) { pen = false; continue; }
+    const sx = ((e[0] * x + e[4] * y + e[8] * z + e[12]) / cw + 1) / 2 * w, sy = (1 - (e[1] * x + e[5] * y + e[9] * z + e[13]) / cw) / 2 * h;
+    if (pen) hx.lineTo(sx, sy); else { hx.moveTo(sx, sy); pen = true; }
   }
-  hx.setLineDash(c.mode === 'CLU' ? [7, 6] : []); hx.globalAlpha = 0.85; ink(1.4, col); hx.setLineDash([]); hx.globalAlpha = 1;
+  const dashed = c.mode === 'CLU';
+  if (dashed) hx.setLineDash(DASH_CLU);
+  hx.globalAlpha = 0.85; ink(1.4, col); hx.globalAlpha = 1;
+  if (dashed) hx.setLineDash(DASH_NONE);
 }
 function drawEjectPrompt(w, h, now) {
   const E = ctx.eject; if (!E || E.phase !== 'doomed') return;
   const left = Math.max(0, E.window - E.t), on = Math.floor(now / 160) % 2 === 0, cx = w / 2, cy = h * 0.3;
   hx.fillStyle = 'rgba(40,6,4,0.72)'; hx.fillRect(cx - 150, cy - 46, 300, 92);
   hx.beginPath(); hx.rect(cx - 150, cy - 46, 300, 92); ink(2, RED);
-  hx.textAlign = 'center'; hx.textBaseline = 'middle';
-  hx.font = fnt(900, 46); txt('EJECT', cx, cy - 12, on ? RED : '#FFB0A0');
-  hx.font = fnt(800, 15); txt(`PRESS  J   ·   ${left.toFixed(1)} S`, cx, cy + 22, CREAM);
+  TA = 1; TB = 1;
+  TF = fnt(900, 46); txt('EJECT', cx, cy - 12, on ? RED : '#FFB0A0');
+  TF = fnt(800, 15); txt(`PRESS  J   ·   ${left.toFixed(1)} S`, cx, cy + 22, CREAM);
   hx.fillStyle = RED; hx.fillRect(cx - 140, cy + 36, 280 * left / E.window, 4);
-  hx.textBaseline = 'alphabetic';
+  TB = 0;
 }
 function drawRadioCaption(w, now) {
   const c = ctx.radioCaption; if (!c) return;
   const age = (now - c.at) / 1000; if (age > 2) return;
   hx.globalAlpha = Math.min(1, (2 - age) / 0.4);
-  hx.textAlign = 'center'; hx.font = fnt(800, 17);
+  TA = 1; TF = fnt(800, 17);
   txt(num(mRadio, c.text, mkRadio), w / 2, 88, c.kind === 'missile' ? RED : CREAM);
   hx.globalAlpha = 1;
 }
@@ -499,6 +696,7 @@ export function drawHUD() {
   const w = innerWidth, h = innerHeight, { plane, game, camera, world } = ctx;
   if (hudRatio() !== hudR) resizeHud();   // quality level / devicePixelRatio changed (e.g. window moved to another screen)
   hx.setTransform(hud.width / w, 0, 0, hud.height / h, 0, 0);
+  checkCaches(w, h);
   hx.clearRect(0, 0, w, h);
   hx.lineJoin = hx.lineCap = 'round';
   sight.g = sight.f = false;
@@ -512,20 +710,14 @@ export function drawHUD() {
       const g = project(tmpV.copy(plane.pos).addScaledVector(plane.fwd, 700), scr);
       if (!g.behind) {
         sight.g = true; sight.gx = g.x; sight.gy = g.y;
-        hx.beginPath();
-        hx.moveTo(g.x - 18, g.y); hx.lineTo(g.x - 6, g.y); hx.moveTo(g.x + 6, g.y); hx.lineTo(g.x + 18, g.y);
-        hx.moveTo(g.x, g.y - 18); hx.lineTo(g.x, g.y - 6); hx.moveTo(g.x, g.y + 6); hx.lineTo(g.x, g.y + 12);
-        ink(LW_SIGHT);
-        hx.beginPath(); hx.arc(g.x, g.y, 1.6, 0, 7); hx.fillStyle = AMB; hx.fill();
+        shape('gun', g.x, g.y, -21, -21, 21, 21, drawGunCross);
       }
       // flight path marker
       if (plane.vel.lengthSq() > 1) {
         const f = project(tmpV.copy(plane.pos).addScaledVector(plane.vel, 3), scr);
         if (!f.behind) {
           sight.f = true; sight.fx = f.x; sight.fy = f.y;
-          hx.beginPath(); hx.arc(f.x, f.y, 6, 0, 7);
-          hx.moveTo(f.x - 18, f.y); hx.lineTo(f.x - 6, f.y); hx.moveTo(f.x + 6, f.y); hx.lineTo(f.x + 18, f.y);
-          hx.moveTo(f.x, f.y - 6); hx.lineTo(f.x, f.y - 13); ink(LW_SIGHT);
+          shape('fpm', f.x, f.y, -21, -21, 21, 21, drawFpm);
         }
       }
       // pitch ladder (cockpit)
@@ -537,14 +729,14 @@ export function drawHUD() {
         for (let a = -90; a <= 90; a += 10) {
           if (Math.abs(pitch - a * DEG) > 0.6) continue;
           const dy = Math.tan(pitch - a * DEG) * focal, half = a === 0 ? 280 : 74, gap = a === 0 ? 40 : 28, tk = a > 0 ? 7 : -7;
-          hx.setLineDash(a < 0 ? [7, 5] : []);
+          hx.setLineDash(a < 0 ? DASH_LADDER : DASH_NONE);
           hx.beginPath();
           if (a === 0) { hx.moveTo(-half, dy); hx.lineTo(-gap, dy); hx.moveTo(gap, dy); hx.lineTo(half, dy); }
           else { hx.moveTo(-gap, dy + tk); hx.lineTo(-gap, dy); hx.lineTo(-half, dy); hx.moveTo(gap, dy + tk); hx.lineTo(gap, dy); hx.lineTo(half, dy); }
-          ink(LW); hx.setLineDash([]);
-          if (a) { const t = numS(Math.abs(a)); hx.textAlign = 'right'; txt(t, -half - 7, dy); hx.textAlign = 'left'; txt(t, half + 7, dy); }
+          ink(LW); hx.setLineDash(DASH_NONE);
+          if (a) { const t = numS(Math.abs(a)); hx.textAlign = 'right'; txtV(t, -half - 7, dy); hx.textAlign = 'left'; txtV(t, half + 7, dy); }
         }
-        hx.restore(); hx.setLineDash([]);
+        hx.restore(); hx.setLineDash(DASH_NONE);
       }
       // ---- tapes
       const hdg = (Math.atan2(plane.fwd.x, -plane.fwd.z) / DEG + 360) % 360;
@@ -554,49 +746,53 @@ export function drawHUD() {
       const kmh = air.length() * 3.6, alt = plane.pos.y, ground = world.heightAt(plane.pos.x, plane.pos.z), agl = alt - ground;
       // speed (left)
       const xs = w / 2 - off;
-      vTape(xs, cy, kmh, 10, 50, 1.25, -1, H);
+      vTape('spd', xs, cy, kmh, 10, 50, 1.25, -1, H);
       if (plane.onGround === true) {   // rotation bug at ~280 km/h during the take-off roll
         const y = cy - (280 - kmh) * 1.25;
-        if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); hx.font = fnt(800, 12); hx.textAlign = 'left'; hx.textBaseline = 'middle'; txt('R', xs + 13, y, RED); }
+        if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); TF = fnt(800, 12); TA = 0; TB = 1; txt('R', xs + 13, y, RED); }
       }
       readout(xs, cy, 1, num(mSpd, Math.round(kmh), numS));
       // altitude (right), with the terrain below drawn as a hatched band
       const xa = w / 2 + off, ppa = 0.22;
-      vTape(xa, cy, alt, 50, 250, ppa, 1, H);
+      vTape('alt', xa, cy, alt, 50, 250, ppa, 1, H);
       const gy = cy + agl * ppa;
       if (gy < cy + H) {
         const top = Math.max(gy, cy - H);
-        hx.save(); hx.beginPath(); hx.rect(xa - 1, top, 14, cy + H - top); hx.clip();
-        hx.beginPath(); for (let yy = top - 14; yy < cy + H; yy += 6) { hx.moveTo(xa, yy + 14); hx.lineTo(xa + 14, yy); }
-        hx.lineWidth = 1; hx.strokeStyle = 'rgba(255,90,72,0.8)'; hx.stroke(); hx.restore();
+        hatch(xa - 1, top, cy + H - top, H);   // terrain band: hatching anchored at its top edge (cached sprite)
         hx.beginPath(); hx.moveTo(xa - 4, top); hx.lineTo(xa + 16, top); ink(1.8, RED);
       }
       readout(xa, cy, -1, num(mAlt, Math.round(alt), numS));
       // captions + secondary values sit above the tapes (the corners below belong to the cluster and the map)
-      hx.font = fnt(600, 11); hx.textBaseline = 'alphabetic';
+      TF = fnt(600, 11); TB = 0;
       const yc = cy - H - 10, y1 = yc - 18, y2 = yc - 36;
-      hx.textAlign = 'right'; txt('KM/H', xs - 4, yc, AMB_DIM);
-      hx.textAlign = 'left'; txt('ALT  M', xa + 4, yc, AMB_DIM);
-      hx.font = fnt(600, 15);
+      TA = 2; txt('KM/H', xs - 4, yc, AMB_DIM);
+      TA = 0; txt('ALT  M', xa + 4, yc, AMB_DIM);
+      TF = fnt(600, 15);
       const mach = typeof plane.mach === 'number' ? plane.mach : air.length() / 340;
-      hx.textAlign = 'right';
+      TA = 2;
       txt(num(mMach, Math.round(mach * 100), mkMach), xs - 4, y1);
       if (typeof plane.gLoad === 'number') txt(num(mG, Math.round(plane.gLoad * 10), mkG), xs - 4, y2, Math.abs(plane.gLoad) > 7 ? RED : AMB);
-      hx.textAlign = 'left';
+      TA = 0;
       txt(num(mR, Math.round(agl), mkR), xa + 4, y1, agl < 150 ? RED : AMB);
       const vs = typeof plane.vs === 'number' ? plane.vs : plane.vel.y;
       txt(num(mVS, Math.round(vs), mkVS), xa + 4, y2);
-      if (plane.throttle > 0.9) { hx.textAlign = 'right'; hx.font = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
+      if (plane.throttle > 0.9) { TA = 2; TF = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
       if (!game.paused) { drawCcipRing(plane, world); drawGunLead(w, h); drawSalvo(w, h); drawEjectPrompt(w, h, tNow); }
     }
-    hx.textBaseline = 'alphabetic';
+    TB = 0;
   }
+  // the hooks inherit the text state (as when every txt() wrote it to hx): sync it, only when it changed
+  hx.lineWidth = 3;   // as after the last txt() halo (race.js strokes with the inherited width)
+  if (TF && TF !== hxF) { hx.font = hxF = TF; }
+  if (ALIGN[TA] !== hxA) hx.textAlign = hxA = ALIGN[TA];
+  if (BASE[TB] !== hxB) hx.textBaseline = hxB = BASE[TB];
   for (const f of ctx.hudHooks) { hx.save(); f(hx, w, h); hx.restore(); }   // (combat debrief etc. must keep drawing after an ejection)
   if (due(miniSched, performance.now(), 1000 / 25)) drawMini(plane);   // ~25 Hz; the canvas keeps its last picture in between
 }
 
 // ---- moving map
-let bezel = null;
+let bezel = null, miniFonts = -1;
+const MS = mini.width / MSZ;   // moving-map backing scale
 document.fonts?.addEventListener?.('loadingdone', () => { bezel = null; });
 function buildBezel() {
   const c = document.createElement('canvas'); c.width = mini.width; c.height = mini.height;
@@ -621,6 +817,7 @@ function buildBezel() {
 function drawMini(plane) {
   const { world, game } = ctx;
   if (!bezel) bezel = buildBezel();
+  if (miniAtlas.S !== MS || miniFonts !== fontsGen) { miniFonts = fontsGen; miniAtlas.reset(MS); }
   mx.setTransform(mini.width / MSZ, 0, 0, mini.width / MSZ, 0, 0);
   mx.clearRect(0, 0, MSZ, MSZ);
   mcx = plane.pos.x; mcz = plane.pos.z;
@@ -630,7 +827,7 @@ function drawMini(plane) {
   const s = miniBase.width / world.WM;   // base px per metre
   mx.drawImage(miniBase, (mcx + world.WM / 2 - RANGE) * s, (mcz + world.DM / 2 - RANGE) * s, 2 * RANGE * s, 2 * RANGE * s, MR - MAP_R, MR - MAP_R, 2 * MAP_R, 2 * MAP_R);
   // range ring
-  mx.beginPath(); mx.arc(MR, MR, MAP_R / 2, 0, 7); mx.setLineDash([2, 4]); mx.lineWidth = 1; mx.strokeStyle = 'rgba(230,220,196,0.35)'; mx.stroke(); mx.setLineDash([]);
+  mx.beginPath(); mx.arc(MR, MR, MAP_R / 2, 0, 7); mx.setLineDash(DASH_RING); mx.lineWidth = 1; mx.strokeStyle = 'rgba(230,220,196,0.35)'; mx.stroke(); mx.setLineDash(DASH_NONE);
   // places
   mx.textAlign = 'center'; mx.textBaseline = 'alphabetic'; mx.lineJoin = 'round';
   const PL = world.places, kM = MAP_R / RANGE, rr = (MAP_R + 30) * (MAP_R + 30);
@@ -640,16 +837,15 @@ function drawMini(plane) {
     const big = p.cls === 'big', peak = p.cls === 'peak';
     if (peak) { mx.beginPath(); mx.moveTo(a, b - 4); mx.lineTo(a + 3.5, b + 2); mx.lineTo(a - 3.5, b + 2); mx.closePath(); mx.fillStyle = '#E58C6B'; mx.fill(); }
     else { mx.fillStyle = big ? '#E2283F' : CREAM; mx.fillRect(a - (big ? 2.5 : 1.5), b - (big ? 2.5 : 1.5), big ? 5 : 3, big ? 5 : 3); }
-    mx.font = big ? fnt(800, 12) : fnt(700, 10);
     const n = p.miniName ?? (p.miniName = big ? clean(p.n).toUpperCase() : clean(p.n));
-    mx.lineWidth = 3; mx.strokeStyle = 'rgba(12,21,39,0.85)'; mx.strokeText(n, a, b - 6); mx.fillStyle = big ? CREAM : 'rgba(230,220,196,0.85)'; mx.fillText(n, a, b - 6);
+    miniAtlas.draw(mx, MS, MS, big ? fnt(800, 12) : fnt(700, 10), big ? CREAM : 'rgba(230,220,196,0.85)', 1, 0, n, a, b - 6);   // cached halo + fill
   }
   for (const f of ctx.miniHooks) { mx.save(); f(mx, toMini); mx.restore(); }
   // track line
   const hd = Math.atan2(plane.fwd.x, -plane.fwd.z);
   if (game.mode) {
     mx.beginPath(); mx.moveTo(MR, MR); mx.lineTo(MR + Math.sin(hd) * MAP_R, MR - Math.cos(hd) * MAP_R);
-    mx.setLineDash([4, 4]); mx.lineWidth = 1; mx.strokeStyle = 'rgba(255,216,145,0.7)'; mx.stroke(); mx.setLineDash([]);
+    mx.setLineDash(DASH_TRACK); mx.lineWidth = 1; mx.strokeStyle = 'rgba(255,216,145,0.7)'; mx.stroke(); mx.setLineDash(DASH_NONE);
   }
   mx.restore();
   mx.drawImage(bezel, 0, 0, MSZ, MSZ);

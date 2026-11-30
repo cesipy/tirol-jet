@@ -81,6 +81,7 @@ for (const name of OPTIONAL) if (!DEFERRED.has(name)) await initModule(name);
 // their programs - and the light count of every lit material - match what the game will draw later.
 async function precompile() {
   const hidden = [];
+  ctx.shadows?.scan?.();   // (shadows.js: the depth twins of all casters start compiling in parallel too)
   scene.traverse(o => { if (!o.visible) { hidden.push(o); o.visible = true; } });
   try {
     const rt = renderer.toneMapping !== THREE.NoToneMapping ? new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType }) : null;
@@ -93,6 +94,16 @@ async function precompile() {
     rt?.dispose();
   } catch (e) { console.warn('precompile', e); }
   finally { for (const o of hidden) o.visible = false; }
+  // then draw everything once (8x8 corner of the real HDR target + shadow atlas): ANGLE creates the GPU pipeline state of a
+  // program at its first draw - without this, the first missile / explosion / weather layer / combat unit stalls a frame
+  const t = ctx.post?.sceneRT;
+  if (t) perf.warmDraw(scene, () => {
+    const prevRT = renderer.getRenderTarget(), vp = t.viewport.clone();
+    t.viewport.set(0, 0, 8, 8); t.scissor.set(0, 0, 8, 8); t.scissorTest = true;
+    try { renderer.setRenderTarget(t); renderer.render(scene, camera); } finally { t.viewport.copy(vp); t.scissorTest = false; renderer.setRenderTarget(prevRT); }
+    ctx.shadows?.warm?.();
+    ctx.post?.warm?.();
+  });
 }
 await precompile();
 perf.mark('shader compile');
@@ -203,6 +214,7 @@ function frame(tRaf) {
   }
   updateAudio();
   world.updateTerrainLod(camera.position, quality.terrainLod);   // after the modules: debug cameras may move the camera
+  { const tu = performance.now(); if (perf.pumpPreupload()) perf.addTime('preupload', performance.now() - tu); }   // budgeted geometry uploads
 
   if (game.msgT > 0 && (game.msgT -= rdt) <= 0) msgEl.innerHTML = '';
   let warn = ctx.warning?.() || '';

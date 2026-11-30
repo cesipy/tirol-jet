@@ -1384,7 +1384,7 @@ export function update(dt, now) {
   }
   if (!game.mode) return;
   applyQuality();
-  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * 0.5;
+  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   updateFxSprites(game.paused ? 0 : dt);
   if (game.paused) return;
   for (let i = 0; i < TEST_SUB; i++) sim(dt);

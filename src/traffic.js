@@ -525,7 +525,7 @@ function rebuild() {
   const scene = ctx.scene;
   for (const o of [lights, bodies, ropes]) if (o) { scene.remove(o); o.geometry.dispose(); }
   ropes?.material.dispose();
-  lights = new THREE.Points(lg, lightMat); lights.frustumCulled = false; lights.name = 'trafficLights'; lights.renderOrder = 4;
+  lights = new THREE.Points(lg, lightMat); lights.frustumCulled = false; lights.name = 'trafficLights'; lights.renderOrder = -6;   // ground lights before the cumulus sprites (-5, depthWrite off): a cloud between camera and street covers them
   bodies = new THREE.Mesh(bg, bodyMat); bodies.frustumCulled = false; bodies.name = 'trafficBodies'; bodies.castShadow = true;
   ropes = new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: srgb(0.16, 0.16, 0.17) })); ropes.name = 'aerialwayRopes';
   scene.add(lights, bodies, ropes);
@@ -597,8 +597,8 @@ export function update(dt, now) {
   const r = ctx.renderer, cam = ctx.camera;
   now += traffic.timeOffset;
   U.uTime.value = traffic.time = now;
-  U.uScale.value = r.domElement.height / (2 * Math.tan(cam.fov * Math.PI / 360));
-  U.uMinPx.value = 2.2 * r.getPixelRatio();
+  U.uScale.value = r.domElement.height * (ctx.perf?.renderScale ?? 1) / (2 * Math.tan(cam.fov * Math.PI / 360));   // internal render height (dynamic resolution)
+  U.uMinPx.value = 2.2 * (ctx.perf?.renderPR?.() ?? r.getPixelRatio());
   const nf = ctx.timeOfDay?.nightFactor ?? 0;
   U.uI.value = smooth(0.04, 0.5, nf);
   U.uNight.value = smooth(0.1, 0.8, nf);

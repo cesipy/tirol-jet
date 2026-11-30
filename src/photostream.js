@@ -34,9 +34,9 @@ const SLOTS = 3;                // photo ring slots in the shader (0 = coarsest)
 
 // per quality level: photo rings coarse -> fine ({z, n}: zoom, tiles per side), elevation ring, upload budget (ms/frame)
 const CONFIG = {
-  low: { photo: [{ z: 16, n: 8 }], elev: { z: 14, n: 4 }, budget: 1, lru: 32 },
-  medium: { photo: [{ z: 15, n: 10 }, { z: 16, n: 10 }, { z: 17, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, lru: 64 },
-  high: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 16 }], elev: { z: 14, n: 8 }, budget: 3, lru: 96 },
+  low: { photo: [{ z: 16, n: 8 }], elev: { z: 14, n: 4 }, budget: 1, maxTiles: 2, lru: 32 },
+  medium: { photo: [{ z: 15, n: 10 }, { z: 16, n: 10 }, { z: 17, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, maxTiles: 3, lru: 64 },
+  high: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 16 }], elev: { z: 14, n: 8 }, budget: 3, maxTiles: 4, lru: 96 },
 };
 
 // ------------------------------------------------------------------------------------------------ shader extension
@@ -262,7 +262,7 @@ const uploads = [];                 // {ring, s, tx, ty, data}
 const lru = new Map();              // key -> ImageBitmap | Float32Array (insertion order = age)
 const stats = { loaded: 0, failed: 0, uploaded: 0, bytes: 0, bytesElev: 0, uploadMs: 0, uploadMsMax: 0, frames: 0, gpuMB: 0 };
 const _fwd = new THREE.Vector3();
-let camX = 0, camZ = 0, fwdX = 0, fwdZ = 0;
+let camX = 0, camZ = 0, fwdX = 0, fwdZ = 0, aheadX = 0, aheadZ = 0;
 
 function lruGet(key) { const v = lru.get(key); if (v !== undefined) { lru.delete(key); lru.set(key, v); } return v; }
 function lruPut(key, v) {
@@ -366,10 +366,13 @@ function uploadElev(r, s, f) {
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   gl.texSubImage2D(gl.TEXTURE_2D, 0, sx * TS, sy * TS, TS, TS, gl.RED, gl.FLOAT, f);
 }
+// Budget per frame: CPU time AND a tile count. The GL calls return quickly (the copy + 8 mip blits run later in the GPU
+// process, ~0.5 ms GPU per tile), so a time budget alone let 15-20 tiles through in one frame after a burst of arrivals
+// (fast flight / quick turns) -> 10+ ms GPU spikes. ~3 tiles/frame = 180 tiles/s, far above the steady need (~30/s at Mach 1).
 function processUploads() {
   if (!uploads.length) return;
-  const t0 = performance.now(), budget = cfg.budget;
-  let k = 0;
+  const t0 = performance.now(), budget = cfg.budget, maxTiles = cfg.maxTiles || 3;
+  let k = 0, done = 0;
   while (k < uploads.length) {
     const it = uploads[k++], r = it.r, s = it.s;
     if (!r.alive) continue;
@@ -381,7 +384,7 @@ function processUploads() {
     lruPut(it.key, it.data);
     r.cTx[s] = it.tx; r.cTy[s] = it.ty; r.state[s] = 3; r.valid[s] = 1; r.gTgt[s] = r.edgeW(it.tx, it.ty); r.ready++;
     r.dirty = true; stats.uploaded++;
-    if (performance.now() - t0 > budget) break;
+    if (++done >= maxTiles || performance.now() - t0 > budget) break;
   }
   uploads.splice(0, k);
   const ms = performance.now() - t0;
@@ -464,10 +467,14 @@ export function update(dt, now) {
   const hl = Math.hypot(_fwd.x, _fwd.z);
   fwdX = hl > 1e-4 ? _fwd.x / hl : 0; fwdZ = hl > 1e-4 ? _fwd.z / hl : 0;
   camX = cam.position.x; camZ = cam.position.z;
-  // windows are centred a little ahead of the camera (most of what is seen lies ahead); less when looking down
+  // windows are centred a little ahead of the camera (most of what is seen lies ahead); less when looking down.
+  // The look-ahead direction is low-passed (~0.8 s): a quick roll / yaw spin must not swing every window around the
+  // camera (each shift re-requests a whole row of tiles and drops the ones just loaded); a spin averages out to ~centred.
+  const k = stats.frames === 0 ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) / 0.8);
+  aheadX += (_fwd.x - aheadX) * k; aheadZ += (_fwd.z - aheadZ) * k;
   for (const r of allRings) {
-    const ahead = 0.2 * r.n * r.tileM * hl;
-    r.track(camX + fwdX * ahead, camZ + fwdZ * ahead);
+    const ahead = 0.2 * r.n * r.tileM;
+    r.track(camX + aheadX * ahead, camZ + aheadZ * ahead);
   }
   schedule();
   processUploads();

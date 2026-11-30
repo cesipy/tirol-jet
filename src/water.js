@@ -567,13 +567,16 @@ async function build() {
     nTri += tris.length / 3;
     await yieldMaybe();
   }
-  // split into 1.5 km tiles (by triangle centroid) -> frustum culling; each tile has its own compact vertex buffer
+  // split into blocks (by triangle centroid) -> frustum culling at block granularity; each block has its own compact vertex
+  // buffer. Blocks are 6 km bands across the valley (x = east, along the Inn) split at the map's centre line z = 0 (~13 km
+  // deep): 12 blocks in all, <= ~9 drawn in the runway view looking down the valley (1.5 km tiles: 156 blocks, 113 draws). The
+  // whole water is only ~40k vertices, so the vertex cost of a block that is partly outside the view is negligible.
   mat = makeMaterial(ctx.quality?.level === 'low');
   mesh = new THREE.Group(); mesh.name = 'water';
-  const TILE = 1500, tiles = new Map();
+  const TILE_X = 6000, tiles = new Map();
   for (let t = 0; t < IDX.length; t += 3) {
     const a = IDX[t], b = IDX[t + 1], c = IDX[t + 2];
-    const k = Math.floor((P[3 * a] + P[3 * b] + P[3 * c]) / 3 / TILE) * 1000 + Math.floor((P[3 * a + 2] + P[3 * b + 2] + P[3 * c + 2]) / 3 / TILE);
+    const k = Math.floor((P[3 * a] + P[3 * b] + P[3 * c]) / 3 / TILE_X) * 2 + ((P[3 * a + 2] + P[3 * b + 2] + P[3 * c + 2]) >= 0 ? 1 : 0);
     let l = tiles.get(k); if (!l) tiles.set(k, l = []); l.push(a, b, c);
   }
   for (const idx of tiles.values()) {

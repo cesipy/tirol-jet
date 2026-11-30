@@ -20,31 +20,101 @@ const dotTex = (() => {
   const g = x.createRadialGradient(32, 32, 0, 32, 32, 32); g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(1, 'rgba(255,255,255,0)');
   x.fillStyle = g; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c);
 })();
-const explosions = [];
-export function explode(p, n, size, color, speed) {
-  const pos = new Float32Array(n * 3), vel = [];
-  for (let i = 0; i < n; i++) {
-    pos[3 * i] = p.x; pos[3 * i + 1] = p.y; pos[3 * i + 2] = p.z;
-    vel.push(new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.3, Math.random() - 0.5).normalize().multiplyScalar(speed * (0.3 + Math.random())));
+// All legacy bursts (balloon pops, crash fireballs, missile / drone fallbacks: ctx.fx.explode) share ONE preallocated Points
+// ring buffer animated on the GPU: explode() only writes n particles into typed arrays (no geometry / material / Vector3 per
+// burst, no program churn) and marks the written range for a partial upload. Each particle's random direction / speed factor
+// is drawn in the vertex shader from a hash of (vertex index, burst time), so the CPU loop only copies per-burst constants
+// (no per-particle double math: no heap numbers even when explode() is still running in the interpreter).
+// Same look as the old one-PointsMaterial-per-burst version: additive soft dots, per-burst colour + size (PointsMaterial size
+// attenuation), opacity 1 → 0 over 1.8 s, direction normalize(U−0.5, U−0.3, U−0.5) · speed · (0.3 + U), and the old per-frame
+// motion (v.y −= 4.905·dt; v *= 1 − 0.8·dt) in closed form: x(t) = x0 + v0·(1−e^(−kt))/k + (g/k)·(t − (1−e^(−kt))/k).
+const EXP_MAX = 8192, EXP_LIFE = 1.8;
+const ePos = new Float32Array(EXP_MAX * 3), eDat = new Float32Array(EXP_MAX * 3), eCol = new Float32Array(EXP_MAX * 3);
+for (let i = 0; i < EXP_MAX; i++) eDat[3 * i] = -1e6;
+const eAttrs = [new THREE.BufferAttribute(ePos, 3), new THREE.BufferAttribute(eDat, 3), new THREE.BufferAttribute(eCol, 3)];
+for (const at of eAttrs) at.setUsage(THREE.DynamicDrawUsage);
+const eGeo = new THREE.BufferGeometry();
+eGeo.setAttribute('position', eAttrs[0]); eGeo.setAttribute('aDat', eAttrs[1]); eGeo.setAttribute('aCol', eAttrs[2]);
+const eUni = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uTime: { value: 0 }, uScale: { value: 400 }, map: { value: null } }]);
+eUni.map.value = dotTex;
+const eMat = new THREE.ShaderMaterial({
+  uniforms: eUni, fog: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  vertexShader: /* glsl */`
+    attribute vec3 aDat; attribute vec3 aCol;   // aDat: burst time, size, speed
+    uniform float uTime, uScale;
+    varying vec4 vC;
+    #include <common>
+    #include <fog_pars_vertex>
+    #include <logdepthbuf_pars_vertex>
+    uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+    float urnd(inout uint s) { s = pcg(s); return float(s >> 8u) * (1.0 / 16777216.0); }
+    void main() {
+      float age = uTime - aDat.x;
+      if (age < 0.0 || age >= ${EXP_LIFE.toFixed(1)}) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
+      uint sd = pcg(uint(gl_VertexID) ^ pcg(floatBitsToUint(aDat.x)));
+      vec3 d = vec3(urnd(sd) - 0.5, urnd(sd) - 0.3, urnd(sd) - 0.5);
+      float dl = length(d);
+      vec3 v0 = (dl > 0.0 ? d / dl : vec3(0.0, 1.0, 0.0)) * aDat.z * (0.3 + urnd(sd));
+      const float K = 0.8, G = -4.905;
+      float e = (1.0 - exp(-K * age)) / K;
+      vec3 p = position + v0 * e; p.y += G / K * (age - e);
+      vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mvPosition;
+      gl_PointSize = aDat.y * uScale / -mvPosition.z;
+      vC = vec4(aCol, max(0.0, 1.0 - age / ${EXP_LIFE.toFixed(1)}));
+      #include <logdepthbuf_vertex>
+      #include <fog_vertex>
+    }`,
+  fragmentShader: /* glsl */`
+    uniform sampler2D map;
+    varying vec4 vC;
+    #include <common>
+    #include <fog_pars_fragment>
+    #include <logdepthbuf_pars_fragment>
+    void main() {
+      #include <logdepthbuf_fragment>
+      gl_FragColor = vC * texture2D(map, vec2(gl_PointCoord.x, 1.0 - gl_PointCoord.y));
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+      #include <fog_fragment>
+    }`,
+});
+const ePts = new THREE.Points(eGeo, eMat);
+ePts.frustumCulled = false; ePts.visible = false; ePts.name = 'fx-explode';
+const _eSize = new THREE.Vector2(), _eCol = new THREE.Color();
+ePts.onBeforeRender = r => { eUni.uScale.value = r.getPixelRatio() * r.getSize(_eSize).y * 0.5; };   // = PointsMaterial size attenuation
+const eColors = new Map();   // hex -> linear rgb (Color.set converts sRGB -> linear, as PointsMaterial.color did)
+let eHead = 0;
+const eClk = { t: 0, until: -1 };   // object fields hold doubles in place (a module-level `let` double is re-boxed on every write)
+const eRanges = eAttrs.map(() => [{ start: 0, count: 0 }, { start: 0, count: 0 }]);   // reused update-range records
+function markRange(start, count) {   // partial upload; extends the last pending range when contiguous
+  for (let a = 0; a < eAttrs.length; a++) {
+    const at = eAttrs[a], n = at.itemSize, R = at.updateRanges, last = R[R.length - 1];
+    if (last && last.start + last.count === start * n) last.count += count * n;
+    else if (R.length < 2) { const r = eRanges[a][R.length]; r.start = start * n; r.count = count * n; R.push(r); }
+    else { R.length = 0; const r = eRanges[a][0]; r.start = 0; r.count = EXP_MAX * n; R.push(r); }   // 3+ pieces in one frame: whole buffer
+    at.needsUpdate = true;
   }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  const m = new THREE.PointsMaterial({ size, map: dotTex, color, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
-  const pts = new THREE.Points(g, m); ctx.scene.add(pts);
-  explosions.push({ pts, vel, life: 0, max: 1.8 });
+}
+export function explode(p, n, size, color, speed) {
+  n = Math.min(n | 0, EXP_MAX); if (n <= 0) return;
+  let c = eColors.get(color);
+  if (c === undefined) { _eCol.set(color); c = [_eCol.r, _eCol.g, _eCol.b]; if (eColors.size < 256) eColors.set(color, c); }
+  const r = c[0], g = c[1], b = c[2], x = p.x, y = p.y, z = p.z, t = eClk.t, start = eHead;
+  for (let i = 0; i < n; i++) {
+    const k = 3 * eHead; eHead = eHead + 1 === EXP_MAX ? 0 : eHead + 1;
+    ePos[k] = x; ePos[k + 1] = y; ePos[k + 2] = z;
+    eDat[k] = t; eDat[k + 1] = size; eDat[k + 2] = speed;
+    eCol[k] = r; eCol[k + 1] = g; eCol[k + 2] = b;
+  }
+  if (start + n <= EXP_MAX) markRange(start, n); else { markRange(start, EXP_MAX - start); markRange(0, n - (EXP_MAX - start)); }
+  eClk.until = t + EXP_LIFE; ePts.visible = true;
+  if (!ePts.parent) ctx.scene.add(ePts);
 }
 ctx.fx.explode = explode;
 function updateExplosions(dt) {
-  for (let e = explosions.length - 1; e >= 0; e--) {
-    const ex = explosions[e]; ex.life += dt;
-    const a = ex.pts.geometry.attributes.position;
-    for (let i = 0; i < ex.vel.length; i++) {
-      ex.vel[i].y -= 9.81 * dt * 0.5; ex.vel[i].multiplyScalar(1 - dt * 0.8);
-      a.array[3 * i] += ex.vel[i].x * dt; a.array[3 * i + 1] += ex.vel[i].y * dt; a.array[3 * i + 2] += ex.vel[i].z * dt;
-    }
-    a.needsUpdate = true;
-    ex.pts.material.opacity = Math.max(0, 1 - ex.life / ex.max);
-    if (ex.life > ex.max) { ctx.scene.remove(ex.pts); ex.pts.geometry.dispose(); ex.pts.material.dispose(); explosions.splice(e, 1); }
-  }
+  eClk.t += dt; eUni.uTime.value = eClk.t;
+  if (ePts.visible && eClk.t > eClk.until) ePts.visible = false;
 }
 
 // ---- balloons (targets in free-flight mode). Other modules can read `targets`.
@@ -190,6 +260,7 @@ function updateLead(plane) {
 
 export function initWeapons() {
   ctx.scene.add(balloonGroup);
+  ctx.scene.add(ePts);   // hidden until the first burst (main.js precompile makes hidden objects visible: program ready at boot)
   ctx.salvo = salvo; ctx.gunLead = gunLead;
   ctx.input.onPress(salvoPress);
   ctx.input.onRelease?.(salvoRelease);

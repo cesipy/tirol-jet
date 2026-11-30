@@ -2,28 +2,46 @@
 // One candidate per forest pixel (~8 m, jittered, stable hash) + a second one per pixel close to the camera.
 // Density falls off with distance: tree i is shown while hash_i < keep(dist). The vertex shader evaluates keep()
 // every frame with the live camera position and shrinks trees smoothly as they leave -> no popping, no hard ring.
-// The CPU set (a superset, keep(d - margin)) is regenerated incrementally (a few rows per frame) after the camera
-// moved > REFRESH metres, then swapped in.  Quality: ctx.quality ('low'|'medium'|'high' or {trees, treeRadius, level}).
-// Blast damage: ctx.damage.areas (damage.js, circles {x,z,r,id}) is applied whenever instances are (re)built, and new
-// circles are patched into the live instances at once (iDmg attribute: level, fall direction; colour in iCol).
+// Streaming (no main-thread generation, no whole-buffer uploads):
+//  - the world is cut into tiles of 48 x 48 mask pixels (~400 m, trees.worker.js TP). A live tile holds every candidate
+//    with hash < keep(|tree - C| - HYST), C = its request centre (camera predicted PRED_T/2 ahead): a superset of what
+//    the shader can show while the camera stays within HYST of C. Tiles are re-evaluated once the camera (now or
+//    PRED_T ahead) is REQ_FRAC * HYST from C -> only newly needed trees are appended; a tile with many trees no longer
+//    needed is rebuilt smaller; tiles out of range are freed.
+//  - all candidate work (mask, terrain, hashes, species, colour, buildings, runway, blast damage) runs in a module
+//    worker (trees.worker.js; main-thread fallback if workers fail). Requests / results are batched per frame.
+//  - per kind one instance buffer, split into exact-size segments (first fit, coalescing free list). Only written
+//    ranges are uploaded (addUpdateRange), at most UPLOAD_BYTES per frame; freed ranges get hash 2 (never shown).
+//  - instances that arrive after they should already be visible fade in (birth time in iData.w, 0.7 s).
+// Quality: ctx.quality ('low'|'medium'|'high' or {trees, treeRadius, level}).
+// Blast damage: ctx.damage.areas (damage.js, circles {x,z,r,id}) is sent to the worker; new tiles come damaged, live
+// tiles hit by new circles (or restored on a reset/epoch) get colour/damage patches (iDmg: level, fall direction).
 // Level by u = distance / r: < ~0.3 knocked down (lying radially away from the impact, crown stripped), < ~0.6 burnt
-// black snag without foliage, up to the burn edge scorched brown crowns (fading out). Reset (epoch) restores the originals.
+// black snag without foliage, up to the burn edge scorched brown crowns (fading out).
+// Shadows: the depth twin (shadows.js clones the material) gets a minimal vertex shader (no normals / varyings) and
+// culls invisible instances outright.
 import { ctx, THREE } from './ctx.js';
 import * as SKY from './sky.js';
+import { TP, createCore } from './trees.worker.js';
 
-const REFRESH = 220, MARGIN = 260;
-const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // total instance budget
+const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
+const HYST = 260;                                    // margin: trees are included for a camera HYST metres closer
+const PRED_T = 1.2;                                  // look-ahead along the velocity (s)
+const UPLOAD_BYTES = 0.5e6;                          // max instance data written / uploaded per frame
+const FLUSH_EVERY = 6, MERGE_GAP = 128;
+const INFLIGHT = 48;                                 // max tile requests queued in the worker
+const IB = 16 + 16 + 3 + 2;                          // bytes per instance (iPos, iData, iCol, iDmg)
 const Q = { high: { R: 4000, D0: 420 }, medium: { R: 3000, D0: 330 }, low: { R: 2000, D0: 240 } };
-const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uNight: { value: 0 } };
+const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uNight: { value: 0 }, uT: { value: 0 } };
 let FM, FW, FH, PX, PZ, world, photo = null, photoW = 0, photoH = 0;
-const kinds = [];   // [conifer, broadleaf] {mesh, geo, attrs}
-let job = null, center = null, enabled = true, seenB = null, logged = false;
+const kinds = [];   // [conifer, broadleaf] {mesh, geo, P, D, C, M, used, low, top, cap}
+let enabled = true, seenB = null, logged = false, frame = 0;
 
-const hash2 = (i, j, s) => { let n = Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(s, 83492791); n = Math.imul(n ^ (n >>> 13), 0x5bd1e995); n ^= n >>> 15; return (n >>> 0) / 4294967296; };
+const QO = { R: 0, D0: 0, on: true };   // reused (no per-frame garbage)
 function quality() {
   const q = ctx.quality; let lvl = typeof q === 'string' ? q : q?.level || 'high';
   if (!Q[lvl]) lvl = 'high';
-  const o = { ...Q[lvl], on: !(q && typeof q === 'object' && q.trees === false) };
+  const o = QO; o.R = Q[lvl].R; o.D0 = Q[lvl].D0; o.on = !(q && typeof q === 'object' && q.trees === false);
   if (q && typeof q === 'object' && Number.isFinite(q.treeRadius)) {   // perf.js presets: 1500 / 3500 / 6000
     o.R = Math.min(4500, Math.max(1200, q.treeRadius)); o.D0 = Math.min(450, Math.max(200, o.R * 0.11));
   }
@@ -74,16 +92,19 @@ function broadleafGeo() {
   }
   return mkGeo(pos, nor, col, idx);
 }
+let CAP = 0;   // pool size (instances per kind)
 function mkGeo(pos, nor, col, idx) {
   const g = new THREE.InstancedBufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
   g.setIndex(idx);
-  const a = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4), b = new THREE.InstancedBufferAttribute(new Float32Array(MAXN * 4), 4);
-  const c = new THREE.InstancedBufferAttribute(new Uint8Array(MAXN * 3), 3, true);
+  const N = CAP, P = new Float32Array(N * 4);
+  for (let i = 0; i < N; i++) P[4 * i + 3] = 2;   // free slot: hash 2 -> never shown
+  const a = new THREE.InstancedBufferAttribute(P, 4), b = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
+  const c = new THREE.InstancedBufferAttribute(new Uint8Array(N * 3), 3, true);
   a.setUsage(THREE.DynamicDrawUsage); b.setUsage(THREE.DynamicDrawUsage); c.setUsage(THREE.DynamicDrawUsage);
-  const dm = new THREE.InstancedBufferAttribute(new Uint8Array(MAXN * 2), 2, true); dm.setUsage(THREE.DynamicDrawUsage);
+  const dm = new THREE.InstancedBufferAttribute(new Uint8Array(N * 2), 2, true); dm.setUsage(THREE.DynamicDrawUsage);
   g.setAttribute('iPos', a); g.setAttribute('iData', b); g.setAttribute('iCol', c); g.setAttribute('iDmg', dm);
   g.instanceCount = 0;
   return g;
@@ -91,11 +112,11 @@ function mkGeo(pos, nor, col, idx) {
 
 // ---------------------------------------------------------------- material
 const VERT_PARS = /* glsl */`
-attribute vec4 iPos;   // x y z, hash
-attribute vec4 iData;  // height, crown width, rotation, slot (0 = base grid, 1 = near-only extra)
+attribute vec4 iPos;   // x y z, hash (2 = free slot)
+attribute vec4 iData;  // height, crown width, rotation, slot + 2 * birth (slot 0 = base grid, 1 = near-only extra; birth in 1/64 s)
 attribute vec3 iCol;
 attribute vec2 iDmg;   // blast damage: level/255 (1 scorched, 2 burnt snag, 3 knocked down), fall direction/(2 pi)
-uniform vec3 uCam; uniform float uR, uD0;
+uniform vec3 uCam; uniform float uR, uD0, uT;
 // damaged tree shape (object space, already scaled): crowns collapse onto the stem; knocked trees tilt along the fall direction
 vec3 treeDmg(vec3 p, float lv, bool isNormal) {
   float trunk = step(0.08, color.r - color.b);
@@ -116,25 +137,40 @@ vec3 treeDmg(vec3 p, float lv, bool isNormal) {
 varying vec3 vTreeCol; varying float vTreeH;
 float treeScale() {
   float d = distance(iPos.xyz, uCam);
+  float born = floor(iData.w * 0.5), slot = iData.w - 2.0 * born;
   float k = (d < uD0 ? 1.0 : pow(uD0 / d, 2.3)) * clamp((uR - d) / 500.0, 0.0, 1.0);
-  if (iData.w > 0.5) k = clamp((uD0 * 0.9 - d) / 200.0, 0.0, 1.0);
-  return clamp((k - iPos.w) / 0.05, 0.0, 1.0);
+  if (slot > 0.5) k = clamp((uD0 * 0.9 - d) / 200.0, 0.0, 1.0);
+  return clamp((k - iPos.w) / 0.05, 0.0, 1.0) * clamp((uT - born) * (1.0 / 45.0), 0.0, 1.0);
 }
 `;
-const VERT_BEGIN = /* glsl */`
-  float tS = treeScale();
+const VERT_SHAPE = /* glsl */`
   float cr = cos(iData.z), sr = sin(iData.z);
   vec3 transformed = vec3(cr * position.x - sr * position.z, position.y, sr * position.x + cr * position.z);
   transformed *= vec3(iData.y, iData.x, iData.y) * tS;
   float dLv = floor(iDmg.x * 255.0 + 0.5);
   if (dLv > 1.5) transformed = treeDmg(transformed, dLv, false);
   transformed += iPos.xyz;
+`;
+const VERT_BEGIN = /* glsl */`
+  float tS = treeScale();
+${VERT_SHAPE}
   vTreeCol = iCol * color * (1.0 / 2.2); vTreeH = position.y;
 `;
 const VERT_NORMAL = /* glsl */`
   float cn = cos(iData.z), sn = sin(iData.z);
   vec3 objectNormal = normalize(vec3(cn * normal.x - sn * normal.z, normal.y, sn * normal.x + cn * normal.z));
   if (iDmg.x * 255.0 > 2.5) objectNormal = treeDmg(objectNormal, 3.0, true);
+`;
+// shadow-map depth twin: position only; hidden / free instances leave the clip volume (whole tree culled)
+const DEPTH_VS = /* glsl */`
+#include <common>
+${VERT_PARS}
+void main() {
+  float tS = treeScale();
+  if (tS <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+${VERT_SHAPE}
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+}
 `;
 const FRAG_PARS = /* glsl */`
 uniform vec3 uSun; uniform float uNight;
@@ -144,8 +180,9 @@ varying vec3 vTreeCol; varying float vTreeH;
 function makeMaterial() {
   const m = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, vertexColors: true });
   const atm = SKY.ATM_UNIFORMS;
-  m.onBeforeCompile = sh => {
+  m.onBeforeCompile = function (sh) {
     Object.assign(sh.uniforms, U);
+    if (this !== m && this.colorWrite === false) { sh.vertexShader = DEPTH_VS; return; }   // shadows.js depth twin
     if (atm && !sh.fragmentShader.includes('#define ATM_U')) { Object.assign(sh.uniforms, atm); sh.fragmentShader = '#define ATM_U\n' + sh.fragmentShader; }
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\n' + VERT_PARS)
@@ -162,201 +199,327 @@ function makeMaterial() {
           totalEmissiveRadiance += vTreeCol * back * 0.6 * (0.4 + vTreeH);
         }`);
   };
-  m.customProgramCacheKey = () => 'tirol-trees-v2';
+  m.customProgramCacheKey = () => 'tirol-trees-v3';
   m.userData.atmWrapped = true;
   return m;
 }
 
-// ---------------------------------------------------------------- placement
-function slopeAt(x, z) {
-  const e = world.cell;
-  const dx = world.heightAt(x + e, z) - world.heightAt(x - e, z), dz = world.heightAt(x, z + e) - world.heightAt(x, z - e);
-  return Math.sqrt(dx * dx + dz * dz) / (2 * e);   // tan(slope)
+// ---------------------------------------------------------------- instance pools (per kind: one buffer, exact-size segments)
+// A tile owns segments [start, n] (one per worker result and kind, in mirror order). Free ranges are kept sorted and
+// coalesced; allocation is first fit, so the drawn range [0, top) stays compact. Freed instances get hash 2 (never shown).
+function alloc(K, n, t, below = Infinity) {
+  const F = K.free;
+  let s = -1;
+  for (let i = 0; i < F.length && F[i] < below; i += 2) if (F[i + 1] >= n) {
+    s = F[i];
+    if (F[i + 1] === n) F.splice(i, 2); else { F[i] += n; F[i + 1] -= n; }
+    break;
+  }
+  if (s < 0) {
+    if (below !== Infinity || K.top + n > K.cap) return -1;
+    s = K.top; K.top += n; K.geo.instanceCount = K.top;
+  }
+  K.used += n; K.owner.set(s, t); K.ends.set(s + n, s);
+  return s;
 }
-let rw = null;
-function inRunway(x, z) {
-  const r = world.RUNWAY; if (!r) return false;
-  if (!rw) { const d = r.b.clone().sub(r.a).normalize(); rw = { dx: d.x, dz: d.z }; }
-  const px = x - r.a.x, pz = z - r.a.z, along = px * rw.dx + pz * rw.dz, across = Math.abs(-px * rw.dz + pz * rw.dx);
-  return along > -700 && along < r.length + 700 && across < 260;
+function release(K, s, n) {
+  if (!n) return;
+  K.used -= n; K.owner.delete(s); K.ends.delete(s + n);
+  freeRange(K, s, n);
 }
-const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
-
-// generator: fills the output buffers row by row, yields between row batches.
-// Output: two preallocated buffer sets (double-buffered: the last swapped-in set stays pristine for damage resets), per
-// kind a Float32Array (x, y, z, hash, h, w, rot, slot) and a Uint8Array (colour) - no per-tree arrays / growing JS arrays.
-const OSTRIDE = 8;
-const mkOut = () => ({ n: 0, cnt: [0, 0], f: [new Float32Array(MAXN * OSTRIDE), new Float32Array(MAXN * OSTRIDE)], c: [new Uint8Array(MAXN * 3), new Uint8Array(MAXN * 3)] });
-const outs = [];
-function freshOut() {
-  if (outs.length < 2) outs.push(mkOut(), mkOut());
-  const o = outs[0] === lastOut ? outs[1] : outs[0];
-  o.n = 0; o.cnt[0] = o.cnt[1] = 0;
-  return o;
+function freeRange(K, s, n) {   // dead-fill, insert into the free list (coalesced), trim the top
+  const P = K.P, e = 4 * (s + n);
+  P.fill(0, 4 * s, e); for (let o = 4 * s + 3; o < e; o += 4) P[o] = 2;
+  addRange(K.aP, 4 * s, 4 * n); upBytes += 16 * n; stat.dead += 16 * n;
+  const F = K.free;
+  let i = 0; while (i < F.length && F[i] < s) i += 2;
+  F.splice(i, 0, s, n);
+  if (i + 2 < F.length && F[i] + F[i + 1] === F[i + 2]) { F[i + 1] += F[i + 3]; F.splice(i + 2, 2); }
+  if (i > 0 && F[i - 2] + F[i - 1] === F[i]) { F[i - 1] += F[i + 1]; F.splice(i, 2); }
+  const L = F.length;
+  if (L && F[L - 2] + F[L - 1] === K.top) { K.top = F[L - 2]; F.length = L - 2; K.geo.instanceCount = K.top; }
 }
-let kupKey = '', kupTab = null;
-function keepUpper(D0, R) {
-  const key = D0 + '/' + R;
-  if (key !== kupKey) { kupKey = key; kupTab = new Float64Array(Math.ceil(R) + 2); for (let i = 0; i < kupTab.length; i++) kupTab[i] = keep(i, D0, R); }
-  return kupTab;
-}
-function* generate(cx, cz, cy, out) {
-  const { R, D0 } = quality();
-  const WM = world.WM, DM = world.DM, Rr = R + MARGIN, Rr2 = Rr * Rr;
-  const { hts, W, H, cell } = world;   // terrain height inlined below (same formula as world.js / bombs.js triHeight)
-  const j0 = Math.max(0, Math.floor((cz - Rr + DM / 2) / PZ)), j1 = Math.min(FH - 1, Math.ceil((cz + Rr + DM / 2) / PZ));
-  const i0 = Math.max(0, Math.floor((cx - Rr + WM / 2) / PX)), i1 = Math.min(FW - 1, Math.ceil((cx + Rr + WM / 2) / PX));
-  const B = ctx.buildings;
-  // conservative early reject from the horizontal distance alone (before the terrain lookup and pow): d >= dh - MARGIN and
-  // keep() decreases with d, so keep(d) <= KUP[floor(dh - MARGIN)] (the value at the bin start). Exact test follows.
-  const KUP = keepUpper(D0, R), KN = KUP.length - 1, D2 = D0 * 0.9;
-  let rows = 0;
-  for (let j = j0; j <= j1; j++) {
-    const z0 = (j + 0.5) * PZ - DM / 2;
-    // only the chord of the circle (+1 pixel for the jitter): pixels outside fail the dh > Rr test anyway
-    const dzr = Math.max(0, Math.abs(z0 - cz) - PZ), half = dzr < Rr ? Math.sqrt(Rr2 - dzr * dzr) + PX : -1;
-    if (half < 0) { if (++rows % 24 === 0) yield; continue; }
-    const ia = Math.max(i0, Math.floor((cx - half + WM / 2) / PX)), ib = Math.min(i1, Math.ceil((cx + half + WM / 2) / PX));
-    for (let i = ia; i <= ib; i++) {
-      const k = j * FW + i;
-      if (!((FM[k >> 3] >> (k & 7)) & 1)) continue;
-      const x0 = (i + 0.5) * PX - WM / 2;
-      for (let slot = 0; slot < 2; slot++) {
-        const r = hash2(i, j, 11 + slot * 7);
-        const x = x0 + (hash2(i, j, 3 + slot * 5) - 0.5) * PX * 0.95, z = z0 + (hash2(i, j, 5 + slot * 3) - 0.5) * PZ * 0.95;
-        const ddx = x - cx, ddz = z - cz, dh = Math.sqrt(ddx * ddx + ddz * ddz);
-        if (dh > Rr) break;
-        const dLow = dh - MARGIN;
-        if (dLow > 0 && (slot ? dLow >= D2 : r >= KUP[Math.min(KN, dLow | 0)])) continue;
-        let y;
-        {
-          let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
-          fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-          const ti = fi | 0, tj = fj | 0, a = fi - ti, b = fj - tj, tk = tj * W + ti;
-          y = a + b <= 1 ? hts[tk] + (hts[tk + 1] - hts[tk]) * a + (hts[tk + W] - hts[tk]) * b
-            : hts[tk + W + 1] + (hts[tk + W] - hts[tk + W + 1]) * (1 - a) + (hts[tk + 1] - hts[tk + W + 1]) * (1 - b);
-        }
-        const dy = y - cy, d = Math.max(0, Math.sqrt(dh * dh + dy * dy) - MARGIN);
-        const kp = slot ? keep2(d, D0) : keep(d, D0, R);
-        if (r >= kp) continue;
-        if (y > 1850 + 120 * hash2(i, j, 9)) continue;
-        const sl = slopeAt(x, z);
-        if (sl > 1.0) continue;                                // > 45 deg: rock
-        if (inRunway(x, z)) continue;
-        if (B?.topAt && B.topAt(x, z) > -Infinity) continue;
-        const n = out.n; if (n >= MAXN) break;
-        const conP = Math.min(0.97, Math.max(0.35, 0.5 + (y - 650) / 600 + sl * 0.25));
-        const kind = hash2(i, j, 21 + slot) < conP ? 0 : 1;
-        const tl = 1 - 0.55 * Math.min(1, Math.max(0, (y - 1450) / 450));   // smaller towards the tree line
-        const h = (kind ? 12 + 11 * hash2(i, j, 31 + slot) : 15 + 16 * hash2(i, j, 31 + slot)) * tl;
-        const w = h * (kind ? 0.45 + 0.15 * hash2(i, j, 41) : 0.28 + 0.07 * hash2(i, j, 41));
-        // colour: species base, varied, blended with the local photo colour
-        const v = hash2(i, j, 51 + slot);
-        let c0, c1, c2;
-        if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
-        if (photo) {
-          const pi = Math.min(photoW - 1, Math.floor((x + WM / 2) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z + DM / 2) / DM * photoH)), q = 4 * (pj * photoW + pi);
-          const p0 = s2l(photo[q]), p1 = s2l(photo[q + 1]), p2 = s2l(photo[q + 2]), pl = (p0 + p1 + p2) / 3;
-          const cl = (c0 + c1 + c2) / 3;
-          c0 = Math.max(0.004, c0 + (p0 - pl) * 0.35 + (pl - cl) * 0.08);   // local hue (autumn larches...)
-          c1 = Math.max(0.004, c1 + (p1 - pl) * 0.35 + (pl - cl) * 0.08);
-          c2 = Math.max(0.004, c2 + (p2 - pl) * 0.35 + (pl - cl) * 0.08);
-        }
-        const m = out.cnt[kind]++, F = out.f[kind], o = m * OSTRIDE, C = out.c[kind];
-        F[o] = x; F[o + 1] = y - 0.4; F[o + 2] = z; F[o + 3] = r; F[o + 4] = h; F[o + 5] = w; F[o + 6] = hash2(i, j, 61) * 6.283; F[o + 7] = slot;
-        C[3 * m] = Math.min(255, c0 * 2.2 * 255); C[3 * m + 1] = Math.min(255, c1 * 2.2 * 255); C[3 * m + 2] = Math.min(255, c2 * 2.2 * 255);
-        out.n++;
-      }
-    }
-    if (++rows % 24 === 0) yield;
+// defragment (budgeted): move the tail of the segment that ends at the top of the drawn range into the lowest hole
+// that takes it (or a part of it; the tile's segment list keeps the instance order)
+function compact(K) {
+  const k = kinds.indexOf(K), F = K.free;
+  while (K.top - K.used > Math.max(256, 0.03 * K.top) && upBytes < UPLOAD_BYTES * 0.5) {
+    const s = K.ends.get(K.top); if (s === undefined) return;
+    const n = K.top - s, t = K.owner.get(s), segs = t.segs[k], need = Math.min(n, 64);
+    let i = 0; while (i < F.length && F[i] < s && F[i + 1] < need) i += 2;
+    if (i >= F.length || F[i] >= s) return;
+    const dst = F[i], m = Math.min(F[i + 1], n), src = s + n - m;
+    if (F[i + 1] === m) F.splice(i, 2); else { F[i] += m; F[i + 1] -= m; }
+    K.P.copyWithin(4 * dst, 4 * src, 4 * (src + m)); K.D.copyWithin(4 * dst, 4 * src, 4 * (src + m));
+    K.C.copyWithin(3 * dst, 3 * src, 3 * (src + m)); K.M.copyWithin(2 * dst, 2 * src, 2 * (src + m));
+    addRange(K.aP, 4 * dst, 4 * m); addRange(K.aD, 4 * dst, 4 * m); addRange(K.aC, 3 * dst, 3 * m); addRange(K.aM, 2 * dst, 2 * m);
+    upBytes += m * IB; stat.comp += m * IB;
+    let j = 0; while (segs[j] !== s) j += 2;
+    K.ends.delete(s + n);
+    if (m === n) { K.owner.delete(s); segs[j] = dst; }
+    else { segs[j + 1] = n - m; K.ends.set(src, s); segs.splice(j + 2, 0, dst, m); }
+    K.owner.set(dst, t); K.ends.set(dst + m, dst);
+    freeRange(K, src, m);
   }
 }
-function swapIn(out) {
+// GPU uploads are batched: written ranges are collected and handed to three.js every FLUSH_EVERY frames, merged
+// (gaps < MERGE_GAP instances are uploaded too) -> few bufferSubData calls, one buffer update per attribute per flush
+const stat = { res: 0, patch: 0, comp: 0, dead: 0, gpu: 0, req: 0, replace: 0, late: 0 };   // cumulative bytes / counts (ctx.trees.stat)
+const pend = new Map();   // attribute -> [start, count, ...] (elements)
+function addRange(attr, start, count) { let a = pend.get(attr); if (!a) pend.set(attr, a = []); a.push(start, count); }
+let _rs = new Float64Array(1024);
+function flush() {
+  for (const [attr, a] of pend) {
+    const m = a.length >> 1; if (!m) continue;
+    if (_rs.length < m) _rs = new Float64Array(m * 2);
+    for (let i = 0; i < m; i++) _rs[i] = a[2 * i] * 1048576 + a[2 * i + 1];   // start, count packed (count < 2^20)
+    const R = _rs.subarray(0, m).sort(), gap = MERGE_GAP * attr.itemSize, bpe = attr.array.BYTES_PER_ELEMENT;
+    let s0 = -1, e0 = -1;
+    for (let i = 0; i < m; i++) {
+      const s = Math.floor(R[i] / 1048576), e = s + R[i] % 1048576;
+      if (s0 >= 0 && s <= e0 + gap) { if (e > e0) e0 = e; continue; }
+      if (s0 >= 0) { attr.addUpdateRange(s0, e0 - s0); stat.gpu += (e0 - s0) * bpe; }
+      s0 = s; e0 = e;
+    }
+    attr.addUpdateRange(s0, e0 - s0); stat.gpu += (e0 - s0) * bpe; attr.needsUpdate = true;
+    a.length = 0;
+  }
+}
+
+// ---------------------------------------------------------------- tiles
+// tile record: {key, ti, tj, x0,z0,x1,z1,y0,y1 (bounds of its trees), cx,cy,cz (request centre), segs [[s,n,...],[...]],
+//   cnt [n0,n1], pending (request in the worker), bver (building footprints version it was built with), live}
+const tiles = new Map(), live = new Set();
+let NTX = 0, NTY = 0, meta = null;   // meta from the worker: per tile forest pixel count, min/max tree base height
+let worker = null, core = null, sync = false, inflight = 0, era = 0, bver = 0;
+const queue = []; let qHead = 0, upBytes = 0;
+let qR = 0, qD0 = 0;
+const T0 = performance.now();
+const nowT = () => (performance.now() - T0) * 0.064;   // 1/64 s
+
+function post(m, tr) { if (sync) core(m); else worker.postMessage(m, tr || []); }
+function onMsg(m) {
+  if (m.t === 'error') { console.warn('trees worker:', m.msg); return; }
+  if (m.t === 'meta') { meta = m; NTX = m.ntx; NTY = m.nty; return; }
+  if (m.era !== era) return;   // from before a reset
+  if (m.t === 'tiles') {
+    const bt = { buf: m.buf, F: new Float32Array(m.buf, 0, m.nf), B: new Uint8Array(m.buf, 4 * m.nf, m.nb), refs: m.items.length };
+    if (!bt.refs) return giveBack(bt);
+    for (const it of m.items) { it.t = 'tile'; it.bt = bt; queue.push(it); }
+  }
+  else queue.push(m);
+}
+const spent = [];
+function giveBack(bt) { if (!sync) worker.postMessage({ t: 'buf', buf: bt.buf }, [bt.buf]); }
+function tileOf(ti, tj) {
+  const key = tj * 4096 + ti;
+  let t = tiles.get(key);
+  if (!t) {
+    const mi = tj * NTX + ti;
+    t = {
+      key, ti, tj, x0: ti * TP * PX - world.WM / 2 - PX, z0: tj * TP * PZ - world.DM / 2 - PZ,
+      x1: (ti + 1) * TP * PX - world.WM / 2 + PX, z1: (tj + 1) * TP * PZ - world.DM / 2 + PZ, y0: meta.y0[mi], y1: meta.y1[mi],
+      cx: 0, cy: 0, cz: 0, rx: 0, ry: 0, rz: 0, segs: [[], []], cnt: [0, 0], pending: false, bver: -1, prio: 0, force: false, retry: 0,
+    };
+    tiles.set(key, t);
+  }
+  return t;
+}
+function freeSegs(k, segs) { const K = kinds[k]; for (let i = 0; i < segs.length; i += 2) release(K, segs[i], segs[i + 1]); segs.length = 0; }
+function freeTile(t) {
+  for (let k = 0; k < 2; k++) { freeSegs(k, t.segs[k]); t.cnt[k] = 0; }
+  live.delete(t);
+}
+
+// ---- applying worker results (FIFO, budgeted)
+function writeInst(t, k, segs, m, born) {
+  const n = m.n[k]; if (!n) return true;
+  const K = kinds[k], dst = alloc(K, n, t); if (dst < 0) return false;
+  segs.push(dst, n);
+  const F = m.bt.F, B = m.bt.B, f = m.f[k], b = m.b[k];
+  K.P.set(F.subarray(f, f + 4 * n), 4 * dst); K.D.set(F.subarray(f + 4 * n, f + 8 * n), 4 * dst);
+  K.C.set(B.subarray(b, b + 3 * n), 3 * dst); K.M.set(B.subarray(b + 3 * n, b + 5 * n), 2 * dst);
+  // dat.w = slot + 2 * newlyIncluded -> slot + 2 * birth (already included trees: birth 0 = no fade)
+  const D = K.D, P = K.P, cam = ctx.camera.position;
+  for (let o = 4 * dst + 3, e = 4 * (dst + n); o < e; o += 4) if (D[o] >= 2) {
+    D[o] -= 2;
+    // late (already inside the shown density): counted, fades in instead of popping
+    const d = Math.hypot(P[o - 3] - cam.x, P[o - 2] - cam.y, P[o - 1] - cam.z);
+    if (P[o] < (D[o] ? keep2(d, qD0) : keep(d, qD0, qR))) stat.late++;
+    D[o] += 2 * born;
+  }
+  addRange(K.aP, 4 * dst, 4 * n); addRange(K.aD, 4 * dst, 4 * n); addRange(K.aC, 3 * dst, 3 * n); addRange(K.aM, 2 * dst, 2 * n);
+  return true;
+}
+function applyTile(m) {
+  if (--m.bt.refs === 0) spent.push(m.bt);   // handed back after this pump
+  const t = tiles.get(m.key); if (!t || !t.pending) return;
+  t.pending = false; inflight--;
+  const born = Math.max(1, Math.floor(nowT()));
+  upBytes += (m.n[0] + m.n[1]) * IB; stat.res += (m.n[0] + m.n[1]) * IB; if (m.replace) stat.replace++;
+  if (m.replace) {
+    const nb = [[], []];
+    for (let k = 0; k < 2; k++) if (!writeInst(t, k, nb[k], m, born)) { freeSegs(0, nb[0]); freeSegs(1, nb[1]); return full(t); }
+    for (let k = 0; k < 2; k++) { freeSegs(k, t.segs[k]); t.segs[k] = nb[k]; t.cnt[k] = m.n[k]; }
+  } else {
+    for (let k = 0; k < 2; k++) {
+      if (!writeInst(t, k, t.segs[k], m, born)) return full(t);
+      t.cnt[k] += m.n[k];
+    }
+  }
+  t.cx = t.rx; t.cy = t.ry; t.cz = t.rz; t.bver = t.rbver;
+  live.add(t);
+}
+let fullWarned = false;
+function full(t) {   // pool exhausted: give the tile up (retried later; the nearest tiles are requested first)
+  if (!fullWarned) { fullWarned = true; console.warn('trees: instance pool full'); }
+  freeTile(t); post({ t: 'drop', key: t.key });
+  t.retry = performance.now() + 2000;
+}
+function applyPatch(m) {
+  const t = tiles.get(m.key);
+  if (!t || !live.has(t) || t.cnt[0] !== m.n[0] || t.cnt[1] !== m.n[1]) return;
+  upBytes += (m.n[0] + m.n[1]) * 5; stat.patch += (m.n[0] + m.n[1]) * 5;
   for (let k = 0; k < 2; k++) {
-    const { geo } = kinds[k], F = out.f[k], n = out.cnt[k];
-    const P = geo.attributes.iPos, D = geo.attributes.iData, C = geo.attributes.iCol;
-    for (let i = 0; i < n; i++) {
-      const o = OSTRIDE * i;
-      P.array[4 * i] = F[o]; P.array[4 * i + 1] = F[o + 1]; P.array[4 * i + 2] = F[o + 2]; P.array[4 * i + 3] = F[o + 3];
-      D.array[4 * i] = F[o + 4]; D.array[4 * i + 1] = F[o + 5]; D.array[4 * i + 2] = F[o + 6]; D.array[4 * i + 3] = F[o + 7];
+    const K = kinds[k], col = m.col[k], dmg = m.dmg[k], segs = t.segs[k];
+    for (let i = 0, q = 0; i < segs.length; i += 2) {
+      const dst = segs[i], n = segs[i + 1];
+      K.C.set(col.subarray(3 * q, 3 * (q + n)), 3 * dst); K.M.set(dmg.subarray(2 * q, 2 * (q + n)), 2 * dst);
+      addRange(K.aC, 3 * dst, 3 * n); addRange(K.aM, 2 * dst, 2 * n);
+      q += n;
     }
-    C.array.set(out.c[k].subarray(0, 3 * n));
-    geo.attributes.iDmg.array.fill(0, 0, 2 * n);
-    for (const a of [P, D, C, geo.attributes.iDmg]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
-    geo.instanceCount = n;
   }
-  ctx.trees = { count: out.n, conifers: out.cnt[0], broadleaf: out.cnt[1] };
-  lastOut = out;   // pristine copy (restored on a damage reset)
-  const Dm = ctx.damage;
-  if (Dm?.areas) {
-    const c = center || ctx.camera.position, R = quality().R + MARGIN;
-    applyDamage(Dm.areas.filter(a => Math.hypot(a.x - c.x, a.z - c.z) < R + a.r));
-    seenDmgId = Dm.lastId; seenDmgV = Dm.version; seenDmgE = Dm.epoch;
+}
+function pump() {
+  while (qHead < queue.length && upBytes < UPLOAD_BYTES) {
+    const m = queue[qHead]; queue[qHead++] = null;
+    if (m.t === 'tile') applyTile(m); else if (m.t === 'patch') applyPatch(m);
   }
+  for (const bt of spent) giveBack(bt);
+  spent.length = 0;
+  if (qHead >= queue.length) { queue.length = 0; qHead = 0; }
 }
 
-// ---------------------------------------------------------------- blast damage (ctx.damage.areas from damage.js)
-let lastOut = null, seenDmgV = -1, seenDmgE = -1, seenDmgId = 0;
-const thash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return s - Math.floor(s); };
-const DMG = { lv: 0, b: 0, ang: 0 };
-function treeDamage(x, z, list) {
-  const o = DMG; o.lv = 0; o.b = 0; o.ang = 0;
-  let hs = -1, bestU = 9;
-  for (const a of list) {
-    const dx = x - a.x, dz = z - a.z;
-    if (dx > a.r || dx < -a.r || dz > a.r || dz < -a.r) continue;
-    const u = Math.sqrt(dx * dx + dz * dz) / a.r; if (u >= 1) continue;
-    if (hs < 0) hs = thash(x, z);
-    let lv = 0, b = 0;
-    if (u < 0.27 + 0.08 * hs || (u < 0.4 && hs < 0.45)) lv = 3;
-    else if (u < 0.55 + 0.1 * hs) lv = 2;
-    else if (u < 0.78 + 0.22 * hs) { lv = 1; b = Math.min(1, Math.max(0.3, (1 - u) / 0.35)); }
-    if (lv > o.lv || (lv === o.lv && b > o.b)) { o.lv = lv; o.b = b; }
-    if (lv === 3 && u < bestU) { bestU = u; o.ang = Math.atan2(dz, dx); }
+// ---- per-frame tile scan
+// A live tile holds every candidate with r < keep(|tree - C| - HYST) for its request centre C (the camera predicted
+// PRED_T/2 ahead). That covers what the shader can show while the camera stays within HYST of C, so the tile is
+// re-evaluated (appends / rebuild in the worker) once the camera, now or LEAD s ahead, is REQ_FRAC * HYST from C.
+const REQ_FRAC = 0.9, LEAD = 0.3;
+let vX = 0, vY = 0, vZ = 0, lX = NaN, lY = 0, lZ = 0;
+const cand = [], byPrio = (a, b) => a.prio - b.prio;
+const dist3 = (t, x, y, z) => {
+  const dx = Math.max(0, t.x0 - x, x - t.x1), dz = Math.max(0, t.z0 - z, z - t.z1), dy = Math.max(0, t.y0 - y, y - t.y1);
+  return Math.sqrt(dx * dx + dy * dy + dz * dz);
+};
+const reqList = [];
+function scan(cam, dt) {
+  // camera velocity (EMA), reset on teleports
+  if (lX === lX && dt > 0) {
+    const ix = (cam.x - lX) / dt, iy = (cam.y - lY) / dt, iz = (cam.z - lZ) / dt;
+    if (ix * ix + iz * iz > 2000 * 2000) { vX = vY = vZ = 0; }
+    else { const a = Math.min(1, dt * 3); vX += (ix - vX) * a; vY += (iy - vY) * a; vZ += (iz - vZ) * a; }
   }
-  return o;
-}
-function applyDamage(list) {
-  if (!list.length) return;
-  for (const { geo } of kinds) {
-    const n = geo.instanceCount, P = geo.attributes.iPos.array, C = geo.attributes.iCol.array, M = geo.attributes.iDmg.array;
-    let any = false;
-    for (let i = 0; i < n; i++) {
-      const o = treeDamage(P[4 * i], P[4 * i + 2], list);
-      if (!o.lv || o.lv < M[2 * i]) continue;
-      any = true;
-      const v = thash(P[4 * i + 2], P[4 * i]);
-      M[2 * i] = o.lv; M[2 * i + 1] = Math.round(((o.ang / 6.2832) + 1) % 1 * 255);
-      let c;
-      if (o.lv === 3) c = [0.022 + 0.012 * v, 0.014 + 0.006 * v, 0.009];          // stripped, scorched
-      else if (o.lv === 2) c = [0.009 + 0.005 * v, 0.008 + 0.004 * v, 0.007];     // charred snag
-      else c = [0.045 + 0.03 * v, 0.024 + 0.014 * v, 0.009];                     // scorched brown crown
-      for (let t = 0; t < 3; t++) {
-        const cur = C[3 * i + t], tgt = Math.min(255, c[t] * 2.2 * 255);
-        C[3 * i + t] = o.lv === 1 ? cur + (tgt - cur) * o.b : tgt;
-      }
+  lX = cam.x; lY = cam.y; lZ = cam.z;
+  // the request centre stays within HYST / 2 of the camera (it must be < HYST away for the trees behind)
+  const sp = Math.hypot(vX, vY, vZ), f = Math.min(PRED_T, 600 / (sp + 1e-6)), fm = Math.min(f / 2, 0.5 * HYST / (sp + 1e-6)), fl = Math.min(LEAD, fm);
+  const ax = cam.x + vX * f, ay = cam.y + vY * f, az = cam.z + vZ * f;            // predicted (look-ahead end)
+  const mx = cam.x + vX * fm, my = cam.y + vY * fm, mz = cam.z + vZ * fm;          // request centre
+  const bx = cam.x + vX * fl, by = cam.y + vY * fl, bz = cam.z + vZ * fl;          // re-evaluation check point
+  const R = qR, reach = R + HYST + 600 + 600, now = performance.now(), lim2 = (REQ_FRAC * HYST) ** 2, over2 = (0.95 * HYST) ** 2;
+  const ti0 = Math.max(0, Math.floor((cam.x - reach + world.WM / 2) / (PX * TP))), ti1 = Math.min(NTX - 1, Math.floor((cam.x + reach + world.WM / 2) / (PX * TP)));
+  const tj0 = Math.max(0, Math.floor((cam.z - reach + world.DM / 2) / (PZ * TP))), tj1 = Math.min(NTY - 1, Math.floor((cam.z + reach + world.DM / 2) / (PZ * TP)));
+  cand.length = 0;
+  for (let tj = tj0; tj <= tj1; tj++) for (let ti = ti0; ti <= ti1; ti++) {
+    if (!meta.cnt[tj * NTX + ti]) continue;   // no forest
+    const t = tileOf(ti, tj);
+    if (t.pending || (t.retry && now < t.retry)) continue;
+    const dNow = dist3(t, cam.x, cam.y, cam.z), dMin = Math.min(dNow, dist3(t, ax, ay, az));
+    if (!live.has(t)) {
+      if (dMin - HYST >= R) continue;
+      t.prio = dNow < R ? dNow - 1e6 : dMin;   // missing while (possibly) visible: first
+      cand.push(t); continue;
     }
-    if (!any) continue;
-    for (const a of [geo.attributes.iCol, geo.attributes.iDmg]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+    const e0 = (cam.x - t.cx) ** 2 + (cam.y - t.cy) ** 2 + (cam.z - t.cz) ** 2, e1 = (bx - t.cx) ** 2 + (by - t.cy) ** 2 + (bz - t.cz) ** 2;
+    if (t.bver !== bver) { t.prio = dMin + 2e4; cand.push(t); continue; }   // building footprints arrived: rebuild
+    if (e0 < lim2 && e1 < lim2) continue;
+    if (dMin - HYST >= R && !t.cnt[0] && !t.cnt[1]) continue;   // nothing there now or soon
+    t.prio = e0 > over2 ? dNow - 1e6 : dMin;
+    cand.push(t);
   }
+  // drop tiles out of reach
+  for (const t of live) {
+    if (t.pending) continue;
+    if (Math.min(dist3(t, cam.x, cam.y, cam.z), dist3(t, ax, ay, az)) - HYST > R + 300) { freeTile(t); post({ t: 'drop', key: t.key }); }
+  }
+  if (!cand.length) return;
+  const slots = Math.min(sync ? 4 : 24, INFLIGHT - inflight);
+  if (slots <= 0) return;
+  if (cand.length > slots) cand.sort(byPrio);
+  reqList.length = 0;
+  for (let c = 0; c < Math.min(slots, cand.length); c++) {
+    const t = cand[c];
+    t.pending = true; inflight++; t.retry = 0;
+    t.rx = mx; t.ry = my; t.rz = mz; t.rbver = bver;
+    reqList.push({ key: t.key, ti: t.ti, tj: t.tj, cx: mx, cy: my, cz: mz, force: live.has(t) && t.bver !== bver });
+  }
+  stat.req += reqList.length;
+  post({ t: 'gen', era, R: qR, D0: qD0, HY: HYST, list: reqList });   // cloned by postMessage / used at once
 }
+function resetAll() {   // radius / density changed: start over
+  for (const t of live) freeTile(t);
+  for (const t of tiles.values()) { t.pending = false; t.retry = 0; }
+  inflight = 0; queue.length = 0; qHead = 0; era++;
+  post({ t: 'reset', era });
+}
+
+// ---- damage + buildings -> worker
+let seenDmgV = -1;
 function syncDamage() {
   const Dm = ctx.damage;
-  if (!Dm || Dm.version === seenDmgV || !kinds.length) return;
+  if (!Dm?.areas || Dm.version === seenDmgV) return;
   seenDmgV = Dm.version;
-  if (Dm.epoch !== seenDmgE) { seenDmgE = Dm.epoch; if (lastOut) swapIn(lastOut); return; }   // reset: restore + re-apply
-  const fresh = Dm.areas.filter(a => a.id > seenDmgId);
-  seenDmgId = Dm.lastId;
-  applyDamage(fresh);
+  post({ t: 'dmg', epoch: Dm.epoch, areas: Dm.areas.map(a => ({ x: a.x, z: a.z, r: a.r, id: a.id })) });
 }
-function startJob() {
-  const c = ctx.camera.position;
-  center = { x: c.x, z: c.z, y: c.y };
-  const out = freshOut();
-  job = { it: generate(c.x, c.z, c.y, out), out };
+let bJob = null;
+function syncBuildings() {
+  const B = ctx.buildings;
+  if (!bJob && B !== seenB && B?.topAt && Array.isArray(B.list)) {
+    seenB = B; const list = B.list;
+    let np = 0; for (const b of list) np += b.pts.length;
+    bJob = { list, i: 0, np: 0, pts: new Float64Array(np), off: new Int32Array(list.length + 1), box: new Float64Array(4 * list.length) };
+  }
+  if (!bJob) return;
+  const J = bJob, t0 = performance.now();   // packed in ~1 ms slices
+  while (J.i < J.list.length) {
+    const b = J.list[J.i];
+    J.off[J.i] = J.np; J.pts.set(b.pts, J.np); J.np += b.pts.length;
+    J.box[4 * J.i] = b.x0; J.box[4 * J.i + 1] = b.z0; J.box[4 * J.i + 2] = b.x1; J.box[4 * J.i + 3] = b.z1;
+    if ((++J.i & 255) === 0 && performance.now() - t0 > 1) return;
+  }
+  J.off[J.list.length] = J.np;
+  post({ t: 'bld', pts: J.pts, off: J.off, box: J.box }, sync ? [] : [J.pts.buffer, J.off.buffer, J.box.buffer]);
+  bJob = null; bver++;
 }
 
 // ---------------------------------------------------------------- init / update
+function startWorker(initMsg) {
+  try {
+    worker = new Worker(new URL('./trees.worker.js', import.meta.url), { type: 'module' });
+    worker.onmessage = e => onMsg(e.data);
+    worker.onerror = e => { console.warn('trees: worker failed, generating on the main thread', e.message || e); fallback(initMsg); };
+    worker.postMessage(initMsg);
+  } catch (e) { console.warn('trees: no module worker', e); fallback(initMsg); }
+}
+function fallback(initMsg) {
+  if (sync) return;
+  try { worker?.terminate(); } catch (e) {}
+  worker = null; sync = true;
+  core = createCore(m => onMsg(m));
+  core(initMsg);
+  resetAll();
+  seenDmgV = -1; seenB = null; bJob = null;   // resend damage + buildings
+}
+
 export async function init() {
   world = ctx.world;
   const F = window.FOREST; if (!F) return;
@@ -371,30 +534,48 @@ export async function init() {
       photo = g.getImageData(0, 0, photoW, photoH).data;
     }
   } catch (e) { photo = null; }
+  CAP = Math.ceil(MAXN * 1.25);
   const mat = makeMaterial();
   for (const geo of [coniferGeo(), broadleafGeo()]) {
     const mesh = new THREE.Mesh(geo, mat);
     mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
     mesh.userData.shadowLayer = 'trees';   // shadows.js: trees only go into the near cascades
-    ctx.scene.add(mesh); kinds.push({ mesh, geo });
+    ctx.scene.add(mesh);
+    const at = geo.attributes;
+    kinds.push({ mesh, geo, aP: at.iPos, aD: at.iData, aC: at.iCol, aM: at.iDmg, P: at.iPos.array, D: at.iData.array, C: at.iCol.array, M: at.iDmg.array, free: [], cap: CAP, top: 0, used: 0, owner: new Map(), ends: new Map() });
+    ctx.perf?.preupload?.(mesh);   // the (empty) pools go to the GPU before the trees are first drawn
   }
-  startJob();   // streamed by update() in ~3 ms slices
+  const R = world.RUNWAY;
+  let rw = null;
+  if (R) { const d = R.b.clone().sub(R.a).normalize(); rw = { ax: R.a.x, az: R.a.z, dx: d.x, dz: d.z, len: R.length }; }
+  // the worker gets copies (FM / photo stay here for the main-thread fallback)
+  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, rw, photo, photoW, photoH };
+  startWorker(initMsg);
 }
 
 export function update(dt) {
   if (!kinds.length) return;
   const cam = ctx.camera.position, q = quality();
   const on = q.on;
-  if (on !== enabled) { enabled = on; for (const k of kinds) k.mesh.visible = on; if (on) startJob(); }
+  if (on !== enabled) { enabled = on; for (const k of kinds) k.mesh.visible = on; }
   if (!on) return;
-  U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0;
+  U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0; U.uT.value = nowT();
   U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
   U.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
-  if (ctx.buildings !== seenB && ctx.buildings?.topAt) { seenB = ctx.buildings; startJob(); }   // re-place once building footprints are known
-  syncDamage();   // new blast circles -> patch the live instances
-  if (job) {
-    const t0 = performance.now();
-    const budget = (ctx.quality?.level || 'high') === 'high' ? 3 : 1.5;
-    while (performance.now() - t0 < budget) { if (job.it.next().done) { swapIn(job.out); job = null; if (!logged) { logged = true; console.log(`trees: ${ctx.trees.count} instances (${ctx.trees.conifers} conifers)`); } break; } }
-  } else if (!center || Math.hypot(cam.x - center.x, cam.z - center.z) > REFRESH || Math.abs(cam.y - center.y) > REFRESH) startJob();
+  if (!meta) return;
+  if (q.R !== qR || q.D0 !== qD0) { if (qR) resetAll(); qR = q.R; qD0 = q.D0; }
+  syncBuildings();
+  syncDamage();
+  if (++frame % FLUSH_EVERY === 0) {
+    upBytes = 0;
+    pump();                       // worker results -> instance segments (<= UPLOAD_BYTES per flush)
+    for (const K of kinds) compact(K);
+  }
+  scan(cam, dt || 0);             // new requests (frees tiles out of range)
+  if (frame % FLUSH_EVERY === 0) flush();
+  let c0 = 0, c1 = 0;
+  for (const t of live) { c0 += t.cnt[0]; c1 += t.cnt[1]; }
+  const T = ctx.trees || (ctx.trees = {});
+  T.count = c0 + c1; T.conifers = c0; T.broadleaf = c1; T.slots = kinds[0].geo.instanceCount + kinds[1].geo.instanceCount; T.tiles = live.size; T.pending = inflight; T.queued = queue.length - qHead; T.worker = !sync; T.stat = stat;
+  if (!logged && T.count && !inflight && T.queued === 0) { logged = true; console.log(`trees: ${T.count} instances (${c0} conifers) in ${live.size} tiles${sync ? ' (main thread)' : ''}`); }
 }

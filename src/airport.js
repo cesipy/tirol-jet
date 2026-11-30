@@ -299,6 +299,7 @@ uniform float uScale, uMinPx, uI, uTime;
 uniform vec2 uDir;
 varying vec3 vCol;
 #include <common>
+#include <fog_pars_vertex>
 #include <logdepthbuf_pars_vertex>
 void main() {
   vec3 toCam = cameraPosition - position;
@@ -320,11 +321,15 @@ void main() {
   mv.xyz *= max(0.0, 1.0 - 2.5 / dist);                 // pull towards the camera: depth bias against the pavement
   gl_Position = projectionMatrix * mv;
   gl_PointSize = dot(vCol, vCol) < 1e-6 ? 0.0 : clamp(px, uMinPx, 96.0);
+  #ifdef USE_FOG
+  vAtmView = mv.xyz;
+  #endif
   #include <logdepthbuf_vertex>
 }`;
 const LIGHT_FS = /* glsl */`
 varying vec3 vCol;
 #include <common>
+#include <fog_pars_fragment>
 #include <logdepthbuf_pars_fragment>
 void main() {
   #include <logdepthbuf_fragment>
@@ -332,6 +337,13 @@ void main() {
   if (r2 > 1.0) discard;
   float g = exp(-r2 * 9.0) + 0.1 * (1.0 - r2);
   gl_FragColor = vec4(vCol * g, 1.0);
+  #if defined( USE_FOG ) && defined( ATM_U )
+  // weather only (inversion fog sea, overcast deck): additive light -> transmittance, no haze added (clear air unchanged)
+  if (atmFogSea.y > 0.001 || atmDeck.z > 0.001) {
+    vec3 o = vAtmView * mat3(viewMatrix); float d = length(o);
+    gl_FragColor.rgb *= clamp(atmWxFog(vec3(1.0), cameraPosition, o, d, 1.0) - atmWxFog(vec3(0.0), cameraPosition, o, d, 1.0), 0.0, 1.0);
+  }
+  #endif
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
@@ -456,11 +468,11 @@ export async function init() {
 
   lightMat = new THREE.ShaderMaterial({
     vertexShader: LIGHT_VS, fragmentShader: LIGHT_FS,
-    uniforms: { uScale: { value: 500 }, uMinPx: { value: 2.2 }, uI: { value: 1 }, uTime: { value: 0 }, uDir: { value: new THREE.Vector2(dir.x, dir.z) } },
-    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: false,
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uScale: { value: 500 }, uMinPx: { value: 2.2 }, uI: { value: 1 }, uTime: { value: 0 }, uDir: { value: new THREE.Vector2(dir.x, dir.z) } }]),
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, fog: true,   // (fog: sky.js weather layers, see LIGHT_FS)
   });
   lights = new THREE.Points(buildLights(taxiLights), lightMat);
-  lights.name = 'airportLights'; lights.renderOrder = 5;
+  lights.name = 'airportLights'; lights.renderOrder = -6;   // before the cumulus sprites (-5): clouds and fog layers cover them
   ctx.scene.add(lights);
   ctx.onQualityChange?.push((q, prev) => {
     if (q.level === prev?.level) return;
@@ -471,8 +483,8 @@ export async function init() {
 export function update(dt, now) {
   if (!lights) return;
   const U = lightMat.uniforms, r = ctx.renderer, cam = ctx.camera;
-  U.uScale.value = r.domElement.height / (2 * Math.tan(cam.fov * DEG / 2));
-  U.uMinPx.value = 2.2 * r.getPixelRatio();
+  U.uScale.value = r.domElement.height * (ctx.perf?.renderScale ?? 1) / (2 * Math.tan(cam.fov * DEG / 2));   // internal render height (dynamic resolution)
+  U.uMinPx.value = 2.2 * (ctx.perf?.renderPR?.() ?? r.getPixelRatio());
   U.uI.value = 0.1 + 0.9 * smooth(0.02, 0.5, ctx.timeOfDay?.nightFactor ?? 0);
   U.uTime.value = now;
   if (!fallbackDone && (checkT -= dt) <= 0) { checkT = 1; checkBuildings(); }

@@ -55,7 +55,7 @@ const RUNWAY = { a: rwA, b: rwB, width: 45, elev: 0, hdg: 0, length: rwA.distanc
     const x = (i + 0.5) * cell - WM / 2, z = (j + 0.5) * cell - DM / 2;
     const rx = x - rwA.x, rz = z - rwA.z;
     const along = rx * dir.x + rz * dir.z, across = Math.abs(rx * n.x + rz * n.z);
-    const da = Math.max(0, -along, along - RUNWAY.length) , d = Math.hypot(da, Math.max(0, across - 150));
+    const da = Math.max(0, -along, along - RUNWAY.length), dc = Math.max(0, across - 150), d = Math.sqrt(da * da + dc * dc);   // (1.3 M samples at load: no Math.hypot)
     if (d < 400) { const k = j * W + i, w = d < 1 ? 1 : 1 - d / 400; hts[k] = hts[k] * (1 - w) + RUNWAY.elev * w; }
   }
 }
@@ -88,7 +88,7 @@ function buildTerrain(baseTexture) {
       uvHi[2 * v] = (i - i0 + 0.5) / CHUNK; uvHi[2 * v + 1] = 1 - (j - j0 + 0.5) / CHUNK;
       const hl = hts[j * W + Math.max(i - 1, 0)], hr = hts[j * W + Math.min(i + 1, W - 1)];
       const hu = hts[Math.max(j - 1, 0) * W + i], hd = hts[Math.min(j + 1, H - 1) * W + i];
-      const nx = hl - hr, ny = 2 * cell, nz = hu - hd, l = Math.hypot(nx, ny, nz);
+      const nx = hl - hr, ny = 2 * cell, nz = hu - hd, l = Math.sqrt(nx * nx + ny * ny + nz * nz);   // (not Math.hypot: 3x slower, 1.3 M vertices at boot)
       nor[3 * v] = Math.round(nx / l * 127); nor[3 * v + 1] = Math.round(ny / l * 127); nor[3 * v + 2] = Math.round(nz / l * 127);
       const s = 0.84 + 0.28 * Math.max(0, (nx * sun.x + ny * sun.y + nz * sun.z) / l);
       col[3 * v] = col[3 * v + 1] = col[3 * v + 2] = Math.min(255, Math.round(s / 1.12 * 255));
@@ -156,6 +156,8 @@ function buildTerrain(baseTexture) {
     mesh.userData = { cx, cy, lods, lod: 0, skirt: depth,
       box: { x0: pos[0], x1: pos[3 * (nw - 1)], z0: pos[2], z1: pos[3 * vid(0, nh - 1) + 2], y0, y1 } };
     terrain.add(mesh); chunks.push(mesh);
+    // upload every LOD's index buffer ahead of time (perf.js, a few MB per frame), not in the frame a LOD switch is first seen
+    if (ctx.perf?.preupload) { ctx.perf.preupload(mesh); for (const g of lods) if (g !== mesh.geometry) ctx.perf.preupload(new THREE.Mesh(g, mesh.material)); }
   }
   // ground beyond the map edge: a flat ring (frame) around the map rectangle - no overdraw under the terrain
   {

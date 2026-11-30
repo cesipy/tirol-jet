@@ -144,22 +144,24 @@ function scorchTexture(pit) {
   }
   if (pit) {
     // ejecta: lighter dug-up soil clods
-    for (let i = 0; i < 260; i++) {
-      const a = Math.random() * 6.283, r = N * (0.15 + Math.pow(Math.random(), 1.8) * 0.3), s = rnd(1, 4.5);
-      const l = 70 + Math.random() * 60 | 0;
-      x.fillStyle = `rgba(${l + 25},${l + 8},${l - 15},${rnd(0.5, 0.95)})`;
+    for (let i = 0; i < 700; i++) {
+      const a = Math.random() * 6.283, r = N * (0.17 + Math.pow(Math.random(), 1.8) * 0.3), s = rnd(0.5, 1.8) * (1.4 - r / N);
+      const l = 42 + Math.random() * 50 | 0;
+      x.fillStyle = `rgba(${l + 22},${l + 10},${l - 6},${rnd(0.45, 0.9)})`;
       x.beginPath(); x.arc(m + Math.cos(a) * r, m + Math.sin(a) * r, s, 0, 7); x.fill();
     }
     const rim = x.createRadialGradient(m, m, N * 0.1, m, m, N * 0.24);
     rim.addColorStop(0, 'rgba(95,78,58,0)'); rim.addColorStop(0.55, 'rgba(104,86,62,0.6)'); rim.addColorStop(1, 'rgba(95,78,58,0)');
     x.fillStyle = rim; x.fillRect(0, 0, N, N);
-    // bowl: dark, lit from one side (fake depth)
-    const bowl = x.createRadialGradient(m + 4, m + 5, 0, m, m, N * 0.15);
-    bowl.addColorStop(0, 'rgba(14,11,9,1)'); bowl.addColorStop(0.7, 'rgba(32,25,19,0.97)'); bowl.addColorStop(1, 'rgba(60,48,36,0)');
-    x.fillStyle = bowl; x.beginPath(); x.arc(m, m, N * 0.15, 0, 7); x.fill();
-    const hl = x.createLinearGradient(m - N * 0.14, m - N * 0.14, m + N * 0.1, m + N * 0.1);
-    hl.addColorStop(0, 'rgba(0,0,0,0.55)'); hl.addColorStop(0.5, 'rgba(0,0,0,0)'); hl.addColorStop(1, 'rgba(150,125,95,0.35)');
-    x.fillStyle = hl; x.beginPath(); x.arc(m, m, N * 0.13, 0, 7); x.fill();
+    // bowl: churned earth (the depth itself is real geometry lit by the sun), charred at the bottom
+    const bowl = x.createRadialGradient(m, m, 0, m, m, N * 0.19);
+    bowl.addColorStop(0, 'rgba(34,28,22,1)'); bowl.addColorStop(0.45, 'rgba(66,53,39,1)'); bowl.addColorStop(0.8, 'rgba(88,72,52,0.95)'); bowl.addColorStop(1, 'rgba(95,78,58,0)');
+    x.fillStyle = bowl; x.beginPath(); x.arc(m, m, N * 0.19, 0, 7); x.fill();
+    for (let i = 0; i < 420; i++) {   // clods, stones and roots in the freshly dug soil
+      const a = Math.random() * 6.283, r = N * 0.17 * Math.sqrt(Math.random()), l = 28 + Math.random() * 50 | 0;
+      x.fillStyle = `rgba(${l + 18},${l + 8},${l - 4},${rnd(0.35, 0.8)})`;
+      x.beginPath(); x.arc(m + Math.cos(a) * r, m + Math.sin(a) * r, rnd(0.5, 1.6), 0, 7); x.fill();
+    }
   }
   // soft outer edge
   x.globalCompositeOperation = 'destination-in';
@@ -564,7 +566,7 @@ function updateSubs(dt) {
     subDetonate(s.pos, s.snd);
   }
 }
-// one bomblet: small fireball, dirt spurt, sparks, a 10 m crater, graded damage close by
+// one bomblet: small fireball, dirt spurt, sparks, a ~9 m crater, graded damage close by
 function subDetonate(p, sound) {
   const nf = night();
   // the first bomblet of a pattern triggers one area blast in damage.js (scorch, fires, trees) instead of 16 small ones
@@ -588,7 +590,7 @@ function subDetonate(p, sound) {
     emit(p.x, p.y + 1, p.z, _d.x, _d.y, _d.z, rnd(0.6, 1.4), 1.6, 0.9, 0.3, 0.12, 0.05, 1, 1, 4, 0.6, -9.8);
   }
   emit(p.x, p.y + 4, p.z, rnd(-1, 1), rnd(2, 5), rnd(-1, 1), rnd(7, 11), 8, rnd(24, 34), 0.2, 0.19, 0.18, 0.45, 0, 0, 0.3, 0.25);
-  addCrater(p.x, p.z, rnd(6, 7.5));
+  addCrater(p.x, p.z, rnd(10, 12.5));   // ~8-9 m bomblet craters
   if (sound) ctx.audio.at?.(p, 'secondary', 0.5);
   const dist = ctx.camera.position.distanceTo(p);
   if (dist < 900) shakes.push({ t: -dist / 340 * 0.6, amp: 0.8 * (1 - dist / 900) ** 2 });
@@ -644,8 +646,8 @@ function detonate(p, scale, spd = 250) {
     emit(p.x, p.y + 2, p.z, _d.x, _d.y, _d.z, rnd(1, 2.4), 2.2, 1.2, 0.3, 0.12, 0.05, 1, 1, 4, 0.6, -9.8);
   }
   throwDebris(p, Math.round(14 * partQ), 60, true);
-  // crater: diameter 15-30 m with the impact energy (k·v², reference 250 m/s → ~22 m); always on the ground (roofs stay intact)
-  const crD = clamp(12 + 10 * scale * (spd / 250) ** 2, 15, 30) * rnd(0.92, 1.08);
+  // crater: diameter 24-44 m with the impact energy (k·v², reference 250 m/s → ~34 m); always on the ground (roofs stay intact)
+  const crD = clamp(20 + 14 * scale * (spd / 250) ** 2, 24, 44) * rnd(0.92, 1.08);
   addCrater(p.x, p.z, crD / 0.75);
   ctx.damage?.blast?.(p, MAX_R * scale, scale);   // damage.js: scorch area, ground / roof fires, burnt trees + houses
   // sound (delayed by distance; spatial engine if present) + camera shake when close
@@ -674,12 +676,54 @@ function detonate(p, scale, spd = 250) {
   }
 }
 
-// ---- craters (pooled terrain-draped decals)
+// ---- craters (pooled terrain-draped 3D bowls)
+// The decal grid is shaped into a real bowl (depth ≈ 0.28·R) with a raised, irregular ejecta lip (≈ 0.07·R) and lit by
+// the sun (MeshStandardMaterial), so the far wall is bright, the near wall in shade. Bowl vertices lie BELOW the terrain;
+// the vertex shader slides each one along its own view ray up to the ground plane (aPull = how far below the surface
+// it is) -> same pixel on screen, but a depth that passes the terrain's depth test (no terrain carving needed).
 let craterMat;
+const CR_N = 32;
+function craterBowl(mesh, R) {
+  const g = mesh.geometry, N = g.userData.N, n = N + 1, pos = g.attributes.position.array, pull = g.attributes.aPull.array;
+  const half = g.userData.half, d = 0.28 * R, h = 0.07 * R;
+  const ph1 = Math.random() * 6.283, ph2 = Math.random() * 6.283, k1 = 3 + (Math.random() * 3 | 0), k2 = 7 + (Math.random() * 4 | 0);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const u = (i / N * 2 - 1) * half, v = (j / N * 2 - 1) * half, a = Math.atan2(v, u);
+    const wob = 1 + 0.09 * Math.sin(a * k1 + ph1) + 0.05 * Math.sin(a * k2 + ph2);   // irregular outline
+    const q = Math.hypot(u, v) / (R * wob);
+    let y;
+    if (q < 1) y = -d * (1 - q * q) * (1 - 0.25 * q * q) + h * q * q * q * q;   // bowl, flatter floor, meets the lip at q=1
+    else y = h * wob * Math.exp(-3.2 * (q - 1) * (q - 1) - 1.2 * (q - 1));      // ejecta lip falling off outside
+    const k = j * n + i;
+    pos[3 * k + 1] += y;
+    pull[k] = y < 0 ? -y : 0;
+  }
+  g.attributes.position.needsUpdate = true; g.attributes.aPull.needsUpdate = true;
+  g.computeVertexNormals(); g.computeBoundingSphere();
+}
 function addCrater(x, z, half = CRATER_HALF * rnd(0.85, 1.15)) {
   const c = craters[craterIdx]; craterIdx = (craterIdx + 1) % craters.length;
-  drape(c.mesh, x, z, half, Math.random() * 6.283, 0.45);
+  drape(c.mesh, x, z, half, Math.random() * 6.283, 0.35);
+  c.mesh.geometry.userData.half = half;
+  craterBowl(c.mesh, half * 0.375);   // crater radius = 0.375·half (matches the rim drawn in the texture)
   c.mesh.visible = true; c.x = x; c.z = z; c.t = 0; c.used = true;
+}
+function craterMaterial() {
+  const m = new THREE.MeshStandardMaterial({ map: scorchTexture(true), roughness: 1, metalness: 0, transparent: true, depthWrite: true });
+  m.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float aPull;')
+      .replace('#include <project_vertex>', `#include <project_vertex>
+        if (aPull > 0.0) {
+          vec3 toCam = -normalize(mvPosition.xyz);
+          vec3 upV = normalize((viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+          float t = min(aPull / max(dot(toCam, upV), 0.06) + 0.4, length(mvPosition.xyz) * 0.9);
+          mvPosition.xyz += toCam * t;
+          gl_Position = projectionMatrix * mvPosition;
+        }`);
+  };
+  m.customProgramCacheKey = () => 'tj-crater-bowl';
+  return m;
 }
 function updateCraters(dt) {
   for (const c of craters) {
@@ -1164,10 +1208,12 @@ export async function init() {
     const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ map: ringTex, color: 0xd8cbb4, transparent: true, depthWrite: false }));
     m.visible = false; m.renderOrder = 4; fxGroup.add(m); rings.push({ m, t: 0, size: 1, max: 1 });
   }
-  craterMat = new THREE.MeshBasicMaterial({ map: scorchTexture(true), transparent: true, depthWrite: false });
+  craterMat = craterMaterial();
   scorchMat = new THREE.MeshBasicMaterial({ map: scorchTexture(false), transparent: true, depthWrite: false });
   for (let i = 0; i < MAX_CRATERS; i++) {
-    const m = new THREE.Mesh(decalGeometry(14), craterMat); m.visible = false; m.renderOrder = 3; m.matrixAutoUpdate = false;
+    const cg = decalGeometry(CR_N); cg.setAttribute('aPull', new THREE.BufferAttribute(new Float32Array((CR_N + 1) ** 2), 1).setUsage(THREE.DynamicDrawUsage));
+    cg.setAttribute('normal', new THREE.BufferAttribute(new Float32Array((CR_N + 1) ** 2 * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    const m = new THREE.Mesh(cg, craterMat); m.visible = false; m.renderOrder = 3; m.matrixAutoUpdate = false;
     fxGroup.add(m); craters.push({ mesh: m, x: 0, z: 0, t: 0, used: false });
   }
   const debGeo = new THREE.BoxGeometry(1, 1, 1);

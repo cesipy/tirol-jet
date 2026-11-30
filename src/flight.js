@@ -26,6 +26,17 @@
 //              touchdown: bool (wheels touched down after a real flight), landed: bool (stopped after a landing),
 //              liftoff: bool }
 // Tunables live in the exported FM object.
+//
+// Cobra / AoA-limiter override (controls.cobra, key K in the game):
+//   While controls.cobra is held the FCS pitch α-limiter (aLim, nzMax) is switched out and the FCS itself commands the nose up
+//   (no stick needed) at up to FM.cobraRate towards FM.cobraAoa (~88°). Past the stall the lift collapses (CLof post-stall branch)
+//   and the separated-flow drag (`sep` in forces) rises like a flat plate, so the jet decelerates hard while the flight path
+//   stays roughly level / slightly climbing. Entry only in the speed window FM.cobraVmin..cobraVmax, gear up, airborne, and only
+//   if the dynamic pressure keeps the peak normal force ≤ FM.cobraNz (so ~700 km/h at low level is the real upper limit);
+//   otherwise state.cobra.block says why ('GND' | 'GEAR' | 'SLOW' | 'FAST'). Roll authority is cut at high α, mild wing rock.
+//   Release (or FM.cobraMaxT, or speed < FM.cobraVabort) → recovery: the FCS drives the nose down at up to FM.cobraRecRate
+//   towards an unloaded α (FM.cobraRecAoa), then hands back to the normal law. A held key after an automatic end must be
+//   released before the next entry. State: state.cobra = { active, aoa (deg), t (s in the manoeuvre), rec, block, ... }.
 // =====================================================================================================
 import { ctx, THREE, DEG } from './ctx.js';
 import { buildJet, animateJet } from './eurofighter.js';   // Eurofighter Typhoon (jet.js = simpler fallback model)
@@ -43,6 +54,9 @@ export const FM = {
   gearH: 2.5, gearTime: 4, tailStrike: 12 * DEG,
   muRoll: 0.015, muGrass: 0.06, muBrake: 0.45,
   maxSink: 4, maxBank: 15 * DEG,
+  // Cobra (see header): speed window (m/s), peak-normal-force limit (G), target / recovery α, pitch rates (rad/s), max duration
+  cobraVmin: 250 / 3.6, cobraVmax: 750 / 3.6, cobraVabort: 110 / 3.6, cobraNz: 10, cobraCN: 1.8,
+  cobraAoa: 88 * DEG, cobraRate: 1.5, cobraK: 4, cobraRecAoa: 8 * DEG, cobraRecRate: 1.6, cobraMaxT: 4, cobraRock: 0.14,
 };
 
 const _f = new V3(), _u = new V3(), _r = new V3(), _va = new V3(), _vh = new V3(), _ld = new V3(), _sd = new V3();
@@ -61,6 +75,7 @@ export function makeState() {
     onGround: false, parkBrake: false, gHdg: 0, gPitch: 0, gSpeed: 0, airT: 0, landRoll: false,
     ctl: { pitch: 0, roll: 0, yaw: 0 }, bankHold: NaN, _pr: 0, _agl: 1e9,
     speed: 0, aoa: 0, beta: 0, gLoad: 1, mach: 0, vs: 0, stall: false, thrust: 0, brake: false,
+    cobra: { active: false, aoa: 0, t: 0, rec: false, block: '', latch: false, phi0: 0 },
   };
 }
 
@@ -156,13 +171,41 @@ function airStep(s, c, env, h) {
   const wl = clamp(_a.dot(_sd) / Vc, -1.2, 1.2);                     // velocity-vector lateral rotation rate
   const auth = clamp(qbar / 2500, 0.06, 1), authY = clamp(qbar / 4000, 0.04, 1);
   const pmax = FM.pitchRateMax * auth;
-  const qCmd = clamp(wv + FM.Ka * (aReq - alpha), -pmax, pmax);
-  // ---- roll about the velocity vector, rate scaled by dynamic pressure and reduced at high α
-  const rl = s.ctl.roll, pCmd = Math.sign(rl) * Math.pow(Math.abs(rl), 1.5) * FM.rollRateMax * clamp(qbar / 7000, 0.12, 1) * (1 - 0.6 * smooth(0.26, 0.45, Math.abs(alpha)));
+  let qCmd = clamp(wv + FM.Ka * (aReq - alpha), -pmax, pmax);
+  // ---- Cobra: α-limiter override (see header)
+  const cb = s.cobra, want = !!c.cobra;
+  if (!want) cb.latch = false;
+  const cnG = qbar * FM.S * FM.cobraCN / W;                           // peak normal load if the jet were at the worst post-stall α
+  if (cb.active && (!want || cb.t > FM.cobraMaxT || V < FM.cobraVabort || cnG > FM.cobraNz * 1.08 || s.gearPos > 0.05)) {
+    cb.active = false; cb.rec = true; cb.latch = want;
+  }
+  cb.block = '';
+  if (!cb.active && want && !cb.latch) {
+    cb.block = s.gearPos > 0.05 ? 'GEAR' : V < FM.cobraVmin ? 'SLOW' : V > FM.cobraVmax || cnG > FM.cobraNz ? 'FAST' : '';
+    if (!cb.block) { cb.active = true; cb.rec = false; cb.t = 0; cb.phi0 = Math.asin(clamp(-s.right.y, -1, 1)); }
+  }
+  const cob = cb.active || cb.rec;
+  if (cb.active) {
+    cb.t += h;
+    qCmd = clamp(wv + FM.cobraK * (FM.cobraAoa - alpha), -0.5, FM.cobraRate * clamp(qbar / 2000, 0.4, 1));
+  } else if (cb.rec) {
+    qCmd = Math.min(qCmd, clamp(wv + FM.cobraK * (FM.cobraRecAoa - alpha), -FM.cobraRecRate, pmax));
+    if (alpha < FM.cobraRecAoa + 5 * DEG) cb.rec = false;
+  }
+  cb.aoa = alpha / DEG;
+  // ---- roll about the velocity vector, rate scaled by dynamic pressure and reduced at high α (much more in the post-stall regime)
+  const rl = s.ctl.roll, pCmd = Math.sign(rl) * Math.pow(Math.abs(rl), 1.5) * FM.rollRateMax * clamp(qbar / 7000, 0.12, 1) * (1 - 0.6 * smooth(0.26, 0.45, Math.abs(alpha)))
+    * (1 - 0.7 * smooth(0.6, 1.2, Math.abs(alpha)));
   // FBW bank-angle hold with neutral roll stick (captures the bank when the stick is centred; snaps wings level < 6°)
   const phi = Math.atan2(-s.right.y, s.up.y);
   let pHold = 0;
-  if (Math.abs(rl) > 0.02 || Math.abs(s.fwd.y) > 0.9) s.bankHold = NaN;
+  if (cob) {
+    // post-stall: hold the wing tilt from the entry (right-wing height; the body-up axis is near horizontal) + mild wing rock
+    s.bankHold = NaN;
+    if (Math.abs(rl) > 0.02) cb.phi0 = Math.asin(clamp(-s.right.y, -1, 1));
+    else pHold = clamp(2.2 * (cb.phi0 - Math.asin(clamp(-s.right.y, -1, 1))), -0.8, 0.8) * clamp(qbar / 3000, 0.3, 1);
+    if (cb.active) pHold += FM.cobraRock * smooth(0.5, 1.1, alpha) * Math.sin(cb.t * 5.7) * Math.sin(cb.t * 1.3 + 0.6);
+  } else if (Math.abs(rl) > 0.02 || Math.abs(s.fwd.y) > 0.9) s.bankHold = NaN;
   else {
     if (Number.isNaN(s.bankHold ?? NaN)) s.bankHold = Math.abs(phi) < 6 * DEG ? 0 : phi;
     let e = s.bankHold - phi; e -= Math.round(e / (2 * Math.PI)) * 2 * Math.PI;
@@ -196,7 +239,7 @@ function airStep(s, c, env, h) {
   s.pos.addScaledVector(s.vel, h);
   s.airT += h;
   s.speed = V; s.aoa = alpha / DEG; s.beta = beta / DEG; s.mach = aero.M; s.vs = s.vel.y;
-  s.stall = (alpha > FM.aLim - 1.5 * DEG && s.gLoad < nzCmd - 0.4 && V < 140) || V < 50;
+  s.stall = !cb.active && ((alpha > FM.aLim - 1.5 * DEG && s.gLoad < nzCmd - 0.4 && V < 140 && !cb.rec) || V < 50);   // FCS-managed post-stall: no STALL warning
   s.brake = false;
   // ---- ground contact
   axes(s);
@@ -234,6 +277,7 @@ function crashOut(s, reason) { events.crashed = reason; return true; }
 
 function groundStep(s, c, env, h) {
   const m = FM.mass, W = m * FM.g;
+  const cb = s.cobra; cb.active = cb.rec = false; cb.t = 0; cb.block = c.cobra ? 'GND' : ''; cb.latch = !!c.cobra;
   // steering: nose wheel (Q/E, and A/D at low speed) + rudder at speed
   const Vg = s.gSpeed, low = clamp(1 - Vg / 35, 0, 1);
   const steer = clamp(s.ctl.yaw + s.ctl.roll * low, -1, 1);
@@ -296,7 +340,8 @@ export function flightStep(s, c, env, dt) {
 export const plane = Object.assign(makeState(), { alive: true, deadT: 0, danger: false, out: false });
 ctx.plane = plane;
 let jet, gearPress = false;
-const controls = { pitch: 0, roll: 0, yaw: 0, throttleDelta: 0, brake: 0, airbrake: 0, gearToggle: false };
+const controls = { pitch: 0, roll: 0, yaw: 0, throttleDelta: 0, brake: 0, airbrake: 0, gearToggle: false, cobra: false };
+let cobraPress = false;
 const env = { heightAt: null, wind: null, turbulence: 0, runway: null };
 
 export const headingTo = (from, to) => Math.atan2(to.x - from.x, -(to.z - from.z)) / DEG;
@@ -306,6 +351,7 @@ function clearState(s) {
   s.rates.set(0, 0, 0); s.turb.set(0, 0, 0); s._pr = 0; s.bankHold = NaN; s._agl = 1e9;
   s.ctl.pitch = s.ctl.roll = s.ctl.yaw = 0;
   s.airT = 0; s.landRoll = false; s.stall = false; s.danger = false; s.out = false; s.alive = true; s.doomed = false;
+  Object.assign(s.cobra, { active: false, aoa: 0, t: 0, rec: false, block: '', latch: false, phi0: 0 });
 }
 // spawn in the air at pos with heading (deg)
 export function resetPlane(pos, hdg, speed = 200) {
@@ -345,7 +391,8 @@ export function initFlight() {
   ctx.spawnPlane = () => spawnOnRunway();
   buildWreck();   // pooled crash-site meshes: built now so main.js pre-compiles their shaders behind the loading screen
   ctx.resetHooks.push(() => { clearWreck(); safeBuf.length = 0; safeClock = safeAcc = 0; });   // new game: no wreck, no remembered spots
-  ctx.input.onPress(code => { if (code === 'KeyG') gearPress = true; });
+  ctx.input.onPress(code => { if (code === 'KeyG') gearPress = true; else if (code === 'KeyK') cobraPress = true; });
+  ctx.hudHooks?.push(drawCobraCue);
   const fmt = (k, v) => `<span class="k">${k}</span>${v}`;
   ctx.statHooks?.push(
     () => {
@@ -527,6 +574,7 @@ export function stepPlane(dt) {
   const b = key('KeyB') ? 1 : 0;
   controls.brake = b; controls.airbrake = b;
   controls.gearToggle = gearPress;
+  controls.cobra = key('KeyK') && !ctx.photo?.active && !ctx.game.paused;
   if (gearPress && plane.onGround) ctx.showMsg('Gear can’t be raised on the ground', 1.2);
   gearPress = false;
 
@@ -543,14 +591,17 @@ export function stepPlane(dt) {
   // integrity 0 (effects.js ejection sequence): the stick is dead, the burning jet rolls off into a descending spiral
   if (plane.doomed) {
     controls.roll = plane.doomRoll || 1; controls.pitch = -0.35; controls.yaw = 0.5 * (plane.doomRoll || 1);
-    controls.throttleDelta = -1; controls.brake = controls.airbrake = 0; controls.gearToggle = false;
+    controls.throttleDelta = -1; controls.brake = controls.airbrake = 0; controls.gearToggle = false; controls.cobra = false;
   }
+  if (plane.out) controls.cobra = false;   // the boundary autopilot has the stick
 
   env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = ctx.turbulence || 0; env.runway = world.RUNWAY;
   const ev = flightStep(plane, controls, env, dt);
   if (ev.crashed) { crash(ev.crashed); return; }
   if (ev.touchdown) ctx.showMsg('Touchdown – brake with B', 2);   // the touchdown chirp is synthesised by audio.js
   if (ev.landed) ctx.showMsg('Landed – nice!', 4);
+  if (cobraPress && plane.cobra.block) ctx.showMsg(COBRA_MSG[plane.cobra.block], 1.6);
+  cobraPress = false;
   sampleSafe(dt);
 
   plane.danger = false;
@@ -561,6 +612,23 @@ export function stepPlane(dt) {
       if (py < world.heightAt(px, pz) + clear + (plane.gear ? FM.gearH - 2 : 0)) { plane.danger = !plane.gear || plane.vel.y < -7; break; }
     }
   }
+}
+
+// ---- Cobra HUD cue: 'COBRA 87°' under the flight-path area while the α-limiter is overridden / recovering, or why K is refused
+const COBRA_MSG = {
+  GND: 'Cobra: only in the air', GEAR: 'Cobra: gear up first',
+  SLOW: `Cobra: too slow (min ${Math.round(FM.cobraVmin * 3.6)} km/h)`, FAST: `Cobra: too fast – slow down (max ~${Math.round(FM.cobraVmax * 3.6)} km/h, less down low)`,
+};
+const COBRA_TAG = { GND: 'GND', GEAR: 'GEAR', SLOW: 'TOO SLOW', FAST: 'TOO FAST' };
+function drawCobraCue(hx, w, h) {
+  const cb = plane.cobra;
+  if (ctx.hudHidden || ctx.game.paused || !ctx.game.mode || !plane.alive || ctx.photo?.active || plane.doomed) return;
+  if (!cb.active && !cb.rec && !cb.block) return;
+  const S = ctx.hudStyle || {}, y = h / 2 + Math.min(170, h * 0.2);
+  const txt = cb.block ? `COBRA · ${COBRA_TAG[cb.block]}` : `${cb.active ? 'COBRA' : 'RECOVER'}  α ${Math.round(cb.aoa)}°`;
+  hx.font = `600 22px ${S.font || 'sans-serif'}`; hx.textAlign = 'center'; hx.textBaseline = 'middle';
+  hx.lineWidth = 4; hx.strokeStyle = S.halo || 'rgba(0,0,0,0.5)'; hx.strokeText(txt, w / 2, y);
+  hx.fillStyle = cb.block ? (S.red || '#ff5a48') : (S.amber || '#ffd891'); hx.fillText(txt, w / 2, y);
 }
 
 // ---- cameras (with G / speed / runway-roll shake and speed-dependent field of view)
@@ -588,6 +656,7 @@ export function updateCamera(dt, snap) {
   let amp = 0.0045 * smooth(3.5, 9, plane.gLoad) + 0.002 * smooth(0.85, 1.1, plane.mach) * smooth(1.35, 0.95, plane.mach)
     + 0.0012 * smooth(0.6, 1.3, plane.mach) * smooth(600, 50, agl) + 0.0018 * (plane.stall ? 1 : 0);
   if (plane.onGround) amp += 0.0028 * smooth(2, 70, plane.gSpeed);
+  if (plane.cobra.active || plane.cobra.rec) amp += 0.004 * smooth(20, 60, Math.abs(plane.aoa)) * smooth(15, 60, plane.speed);   // post-stall buffet
   shakeT += dt;
   const t = shakeT;
   _se.set(amp * (Math.sin(t * 37.1) * 0.6 + Math.sin(t * 23.3 + 1) * 0.4), amp * (Math.sin(t * 29.7 + 2) * 0.6 + Math.sin(t * 17.9) * 0.4), amp * 0.5 * Math.sin(t * 31.3 + 4), 'YXZ');

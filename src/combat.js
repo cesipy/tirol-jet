@@ -2,29 +2,76 @@
 // exercise "Übung Alpenschild". Optional module (auto-loaded by main.js): export init() + update(dt, now).
 //
 // Wave director: wave n is announced with a poster banner (ctx.showMsg) + radio lines, then its units spawn; when all are
-// destroyed a short breather follows. Every 4th wave is a "boss": a fortified radar/SAM complex with a fighter escort.
+// destroyed (or escaped, bombers) a short breather follows. waveSpec(n):
+//   n % 8 == 4   "boss": armoured train on the Unterinntalbahn (wave 4, 12, 20, ...; see below), 1-2 bandits
+//   n % 8 == 0   "boss": a fortified radar/SAM complex with a fighter escort (wave 8, 16, ...; from wave 16 one is an ace)
+//   n % 4 == 3   "Bomberverband / Gunship-Eskorte" (wave 3, 7, 11, ...): 1-3 bombers (difficulty / wave scaled) on a leg across
+//                the map to a remote valley drop point and out again, escorted by min(diff().maxAir, 1-2) aces
+//   n % 5 == 0   "Nachteinsatz" (night op): if it is not already night and sky.js' setTimeOfDay is there, the wave fades to
+//                "Blue hour" (radio line) and the previous time of day comes back when the wave is cleared / on reset
+//   other waves: helis, convoys, bandits; from wave 6 every even regular wave one of the bandits is an ace
 // Units (all procedural low-poly, generic / fictional designs):
-//   fighter  "Bandit"  delta-wing jet; dogfight AI (engage = lag/lead pursuit, defensive = break turns + reversals,
+//   fighter  "BANDIT"  delta-wing jet; dogfight AI (engage = lag/lead pursuit, defensive = break turns + reversals,
 //                      extend = unload and run), cannon bursts, now and then a missile; drops flares against missiles.
+//                      Now and then (one at a time, plain bandits only) it goes for the AI wingman instead of the player.
+//   ace      "ASS"     same airframe, red nose / fin / wing tips. Higher g, quicker reactions, more flares, keeps its energy
+//                      (unloads below ~215 m/s), lag pursuit far off the tail -> lead pursuit with the player's own turn
+//                      (smoothed player acceleration) close in, rolling scissors when defensive, missiles more often.
+//                      Beatable: speed only changes through the energy equation, so a hard player deceleration (Cobra,
+//                      plane.cobra.active, or > ~22 m/s² of braking) with the AI close behind commits it to an overshoot
+//                      (1-2.6 s flying on, no gun; aces try a high yo-yo) -> the player gets a shot.
+//   bomber   "BOMBER"  twin-engine high-wing transport / gunship (~32 m span, T-tail, spinning props), 140 m/s, 3.3-3.7 km
+//                      MSL and >= 1.4 km above the terrain ahead; flies BOMBER_LEGS (entry -> remote drop point -> exit,
+//                      never a town); escapes (no points) when it leaves the map. Dorsal turret (upper hemisphere) + tail
+//                      turret (63° rear cone) fire tracer bursts at the player (or the wingman) within ~1.5 km, difficulty-
+//                      scaled accuracy. 360 HP (3 missiles; missile hits on bombers / aces count once per frame), engine
+//                      smoke below 65 %, fire below 35 %, burning spiralling wreck with secondary explosions.
 //   heli               attack helicopter flying low along side valleys; terrain-masked (it is only in ctx.targets while the
 //                      player has line of sight or is within 1.5 km); pops up and fires unguided rocket salvos.
 //   vehicle / aa       convoy of 4-6 armoured vehicles on valley tracks, one mobile flak vehicle (tracer bursts < ~3 km).
 //   sam / radar / aa   boss complex: radar (guides the SAMs), 3 SAM launchers, 2 flak guns.
+//   train    armoured supply train (fictional): 8 cars, each its own target (u.train = the train, u.ci = car index):
+//            kind 'train' variant loco ("LOK", 260 HP) / armor / cargo / radar ("RADARWAGEN": guides the SAM car),
+//            kind 'aa' variant 'car' ("FLAKWAGEN" x2, aa logic) and kind 'sam' variant 'car' ("SAM-WAGEN"). Pools are keyed
+//            kind:variant ('train:loco', 'aa:car', ...). Runs westwards on the real Unterinntalbahn (OSM, tools/build_rail.py):
+//            the remote stretch from the east map edge (x 16.9 km) to the short tunnel / gallery at x 11.4 km, z -3.4 km
+//            (escape point, before Fritzens / Wattens; outside the building data bbox, >= 1.6 km from every town in
+//            world.places). Cars keep a 22 m pitch along the track, pitch with the terrain; destroyed cars derail (off the
+//            rails, keeled over, burning) and are dragged along; a destroyed loco brakes the train to a stop. Loco exhaust
+//            plume, smoke from damaged cars. If the loco reaches the portal the train escapes: every car is gone, the wave
+//            fails (no bonus, no life lost, S.waveFailed) and the director moves on. Mission panel: distance + time to the
+//            tunnel, radio warnings at 2 min / 1 min / 30 s; minimap: dashed track ahead + portal.
+// Searchlights: with nightFactor >= 0.35 (dusk, blue hour, night) every live flak (convoy, boss, train) gets a pooled beam
+// (8 additive cone meshes, built hidden in init(), no THREE lights): slow sweeping search; locks on and tracks the player
+// (≤ 0.7 rad/s) while the player is inside the beam (2.6 km) or within 2.5 km, with line of sight (lock held 2.5 s);
+// a locked flak fires 1.6 x as accurately (unlocked at night 0.6 x). The beam stays visible even when its flak is hidden.
 // Ground units only use pre-computed routes / sites in remote side valleys (least-cost valley-floor paths computed offline
 // from the terrain; checked: >= 1.6 km from every town centre in world.places and >= 400 m from every OSM building in the
-// data set; most of them lie outside the building data bbox). No unit ever targets anything but the player.
-// Every unit is in ctx.targets (kind, pos, vel, radius, alive, hit(src, dmg), combat: true), so the cannon, missiles and
-// bombs of the existing modules work unchanged.
+// data set; most of them lie outside the building data bbox). Units only ever shoot at the player (and the AI wingman).
+// Every visible unit is in ctx.targets (kind, pos, vel, radius, alive, name, hit(src, dmg), combat: true), so the cannon,
+// missiles and bombs of the existing modules work unchanged. Membership is kept by syncTarget(u): alive && !hidden && !masked.
+//
+// Night rule: with ctx.timeOfDay.nightFactor > 0.5, GROUND units (vehicle, aa, sam, radar; the heli while < 250 m AGL) are
+// hidden (u.hidden): not in ctx.targets (no lock / cycling / gun lead / HUD label), not on the minimap, mission panel shows
+// "versteckt – Leuchtfallschirm (2) werfen" - unless ctx.illumFlares?.illuminates(pos) (parachute flares, other module),
+// or the jet is within ~1.2 km (a bit more at dusk), or the unit gives itself away (flak burst, SAM launch, bomb blast within
+// 600 m). Once seen it stays revealed for REVEAL_T = 3 s (no lock flicker). Bombs landing next to a hidden unit still hurt it.
+//
+// AI wingman (wingman.js): target.hit('wingman', dmg) applies damage normally; a wingman kill ends the unit for the wave,
+// shows "ROTTE" in the kill feed, scores 50 % (no combo, no kill cam, no hit marker) and counts in S.wingKills.
+// ctx.combat.enemyAir() -> live, visible enemy air targets (fighter, ace, bomber, heli) = their ctx.targets entries (reused
+// array). Enemy fighters / bomber turrets shoot at ctx.wingman (if .alive and .pos; .vel optional) and call ctx.wingman.hit(dmg).
 //
 // Player feedback: kill feed (top right), combo multiplier (kills within 8 s), hit markers at the gun cross, score + best
-// (localStorage 'tiroljet_combat_best'), kill cam (U, default on): on a missile kill of a fighter / heli 1.2 s of slow motion
+// (localStorage 'tiroljet_combat_best'), kill cam (U, default on): on a missile kill of an air unit 1.2 s of slow motion
 // (ctx.timeScale, multiplied into the simulation dt by main.js) with the camera on the explosion; never below 150 m AGL.
 // Rearm / repair: stop on the Innsbruck runway (onGround, < 5 m/s) after a sortie.
 // 3 losses -> game over debrief card; Esc -> menu.
 // ctx.combatIntensity 0..1 (enemies engaged, shots / missiles at the player) for audio / music.
 //
 // Debug: ?combatfast=N runs this module's simulation N x per frame; ctx.combat = { state, units, startWave(n), killAll(src),
-// setFast(n), stats, missionText() }.
+// setFast(n), stats, missionText(), enemyAir(), waveSpec(n), isHidden(u), train, beams, spawnFighter(kind) }.
+// Unit tests: export _test (internals) and searchlightSees(origin, dir, target, los) (pure lock rule).
 import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -40,12 +87,22 @@ const DIFF = {   // ctx.game.difficulty
   hard: { n: 1.3, acc: 1.3, dmg: 1.25, g: 7.5, react: 0.7, flak: 1.25, maxAir: 3, decoy: 0.35, cd: 0.7, lead: 1, jink: 0.9, range: 1.15 },
 };
 const diff = () => DIFF[ctx.game.difficulty] || DIFF.normal;
-const HP = { fighter: 100, heli: 60, vehicle: 60, aa: 70, sam: 80, radar: 150 };
-const GUN_DMG = { fighter: 14, heli: 22, vehicle: 12, aa: 14, sam: 12, radar: 8 };
-const PTS = { fighter: 300, heli: 200, vehicle: 100, aa: 150, sam: 200, radar: 400 };
-const NAME = { fighter: 'BANDIT', heli: 'HELI', vehicle: 'PANZER', aa: 'FLAK', sam: 'SAM', radar: 'RADAR' };
-const RADIUS = { fighter: 9, heli: 8, vehicle: 5, aa: 5, sam: 6, radar: 8 };
-const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB' };
+const ACE = { g: 1.5, react: 0.6, decoy: 0.25, acc: 1.3, cd: 0.6 };   // ace bonus over diff(): +g, × reaction time, +decoy, × acc, × cooldowns
+const HP = { fighter: 100, ace: 170, bomber: 360, heli: 60, vehicle: 60, aa: 70, sam: 80, radar: 150, train: 140 }, HP_LOCO = 260;
+const GUN_DMG = { fighter: 14, ace: 12, bomber: 9, heli: 22, vehicle: 12, aa: 14, sam: 12, radar: 8, train: 9 };
+const MSL_DMG = { radar: 90, bomber: 120 };   // default 100
+const PTS = { fighter: 300, ace: 600, bomber: 800, heli: 200, vehicle: 100, aa: 150, sam: 200, radar: 400, train: 150 }, PTS_LOCO = 600;
+const NAME = { fighter: 'BANDIT', ace: 'ASS', bomber: 'BOMBER', heli: 'HELI', vehicle: 'PANZER', aa: 'FLAK', sam: 'SAM', radar: 'RADAR', train: 'WAGEN' };
+const RADIUS = { fighter: 9, ace: 9, bomber: 17, heli: 8, vehicle: 5, aa: 5, sam: 6, radar: 8, train: 9 };
+const RWR_KIND = { fighter: 'fighter', ace: 'fighter', bomber: 'bomber', heli: 'heli', vehicle: 'vehicle', aa: 'aa', sam: 'sam', radar: 'sam', train: 'vehicle' };
+const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB', wingman: 'ROTTE' };
+const WING_SHARE = 0.5;                                      // score share of a wingman kill
+const JET = k => k === 'fighter' || k === 'ace';
+const AIR_KIND = { fighter: true, ace: true, bomber: true, heli: true };
+const GROUND_KIND = { vehicle: true, aa: true, sam: true, radar: true, train: true };
+const NIGHT_ON = 0.5, NIGHT_VIS_R = 1200, REVEAL_T = 3, HELI_LOW = 250;   // night rule (see header)
+const HIDDEN_HINT = 'versteckt – Leuchtfallschirm (2) werfen';
+const TURRET_R = 1500, BOMBER_V = 140;
 const LIVES = 3, COMBO_T = 8, BREATHER = 10, SAFE_R = 2000, GRACE = 12;
 const KILLCAM_T = 1.2, KILLCAM_SCALE = 0.3, KILLCAM_AGL = 150;
 
@@ -63,12 +120,29 @@ const BOSS_SITES = [
   { name: 'Gleirschtal', x: -8702, z: -11018 },
   { name: 'Halltal', x: -104, z: -6012 },
 ];
+// bomber legs: entry (map edge) -> remote drop point (valley sites above, never a town) -> exit (map edge); world x/z metres
+const BOMBER_LEGS = [
+  { name: 'Karwendel', site: 'Wattener Lizum', pts: [[-12500, -11300], [10159, 9693], [14600, 11600]] },
+  { name: 'Unterinntal', site: 'Halltal', pts: [[14600, -11000], [-104, -6012], [-15600, -3500]] },
+  { name: 'Stubaier Alpen', site: 'Gleirschtal', pts: [[-15000, 9500], [-8702, -11018], [-13500, -12300]] },
+];
+// Armoured train: the real Unterinntalbahn (OSM railway=rail usage=main, tools/build_rail.py), the remote stretch east of
+// Fritzens: from the east map edge (x 16.9 km) westwards to the short tunnel / gallery at x 11.4 km (escape point, before
+// Fritzens / Wattens). This part lies outside the building data bbox and >= 1.6 km from every town in world.places.
+// Points from east to west, ~150 m spacing; the last point is the tunnel portal.
+const TRAIN_LINE = [16948,-6971,16867,-6845,16786,-6718,16705,-6592,16625,-6465,16544,-6339,16463,-6213,16382,-6086,16302,-5960,16221,-5833,16140,-5707,16059,-5581,15979,-5454,15898,-5328,15817,-5201,15737,-5075,15642,-4959,15528,-4863,15397,-4791,15254,-4748,15106,-4731,14957,-4747,14807,-4762,14658,-4777,14509,-4789,14359,-4778,14215,-4738,14070,-4698,13926,-4657,13782,-4617,13637,-4577,13493,-4536,13348,-4496,13204,-4455,13059,-4415,12916,-4370,12778,-4311,12649,-4236,12525,-4151,12404,-4063,12283,-3974,12162,-3886,12041,-3797,11920,-3709,11799,-3620,11677,-3532,11543,-3465,11425,-3401];
+const TRAIN_START = 900;            // m along the line (from the east edge) where the train appears
+const TRAIN_CARS = ['loco', 'aa', 'armor', 'sam', 'cargo', 'radar', 'aa', 'cargo'];   // car roles front -> back
+const TRAIN_GAP = 22;               // car pitch (m)
 const HELI_ROUTES = ['halltal', 'wipptal', 'gleirsch', 'lizum'];
 const CONVOY_ROUTES = ['gleirsch', 'lizum', 'wipptal'];
 
 // ---------------------------------------------------------------- temporaries (no allocations in the frame loop)
 const _a = new V3(), _b = new V3(), _c = new V3(), _d = new V3(), _e = new V3(), _f = new V3(), _u = new V3(), _r = new V3();
 const _h = new V3(), _q = new THREE.Quaternion(), _m4 = new THREE.Matrix4(), NEGZ = new V3(0, 0, -1), UP = new V3(0, 1, 0);
+const _w = new V3(), _g = new V3(), ZERO = new V3(), _q2 = new THREE.Quaternion();
+const pAcc = new V3(), _pv = new V3();   // smoothed player acceleration (m/s²) for the aces' lead + the overshoot cue
+let pvOk = false, pDecel = 0;
 const rnd = (a, b) => a + Math.random() * (b - a);
 const clamp = THREE.MathUtils.clamp;
 const night = () => clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
@@ -104,13 +178,14 @@ const boom = (p, s, g) => { if (ctx.missiles?.boom) ctx.missiles.boom(p, s, g); 
 const S = {
   wave: 0, phase: 'idle', t: 0, region: '', score: 0, best: 0, losses: 0, over: false, overT: 0,
   combo: 0, comboT: 0, lastKill: -1e9, simT: 0, sinceSpawn: 0, prevAlive: true, airborneSince: false,
-  kills: { fighter: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0 }, wavesCleared: 0,
+  kills: { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 }, wavesCleared: 0, wingKills: 0, escaped: 0, aceQueue: 0,
+  waveFailed: false, nightForced: false, todPrev: 0, spec: null,
   gunRounds: 0, gunHits: 0, mslFired: 0, mslHits: 0, bmbDropped: 0, bmbHits: 0, mslHitFrame: -1, bmbHitFrame: -1, frame: 0,
   fighterQueue: 0, fighterSpawnT: 0, bossAlive: false, bossName: '',
   marker: 0, markerKill: false, killcam: true, aiMs: 0, aiMax: 0, cam: null, intensity: 0, rearmed: false,
 };
 const units = [];                         // every pooled unit
-const pool = { fighter: [], heli: [], vehicle: [], aa: [], sam: [], radar: [] };
+const pool = { fighter: [], ace: [], bomber: [], heli: [], vehicle: [], aa: [], sam: [], radar: [] };   // + train variants 'train:loco', 'aa:car', ...
 const convoys = [];                       // { route, v, haltT, alert, list: [units] }
 const feed = [];                          // kill feed { t, text }
 const radio = [];                         // queued radio lines (strings) + current
@@ -154,6 +229,9 @@ function buildAssets() {
   M.flare = new THREE.SpriteMaterial({ map: glowTex, color: hdr(1.0, 0.85, 0.6, 7), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
   M.tracer = new THREE.MeshBasicMaterial({ color: hdr(1.0, 0.45, 0.12, 7), fog: false });
   M.flakTracer = new THREE.MeshBasicMaterial({ color: hdr(1.0, 0.75, 0.3, 6), fog: false });
+  M.aceRed = std(0x9c1418, 0.45, 0.25); M.bomber = std(0x626a60, 0.6, 0.3); M.prop = std(0x1b1d1e, 0.5, 0.4);
+  M.rust = std(0x5b4636, 0.85, 0.2); M.tarp = std(0x56583c, 0.95, 0);
+  M.beam = new THREE.MeshBasicMaterial({ vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: true });
 
   // ---- "Bandit": fictional single-engine delta (15 m), nose -Z
   G.fJet = merge([
@@ -167,6 +245,61 @@ function buildAssets() {
   G.fGlass = merge([new THREE.SphereGeometry(0.55, 10, 6).scale(1, 0.85, 2.8).translate(0, 0.55, -3.6)]);
   G.fStripe = merge([box(0.2, 0.55, 1.1, 0, 3.25, 5.15), box(1.2, 0.2, 0.5, 5.2, 0, 4.55), box(1.2, 0.2, 0.5, -5.2, 0, 4.55)]);
   G.fNozzle = nonIdx(new THREE.CircleGeometry(0.5, 10).translate(0, 0, 6.38));
+  // ace markings: red nose tip, red fin, red wing tips (slightly proud of the base surfaces)
+  G.aceRed = merge([
+    new THREE.ConeGeometry(0.37, 1.7, 10).rotateX(-Math.PI / 2).translate(0, 0, -7.66),
+    flatZY([[2.0, 0.6], [5.3, 0.6], [5.6, 3.7], [4.7, 3.7]], 0.2),
+    flatXZ([[4.4, 2.0], [5.85, 4.05], [5.85, 4.95], [4.4, 4.95]], 0.22).translate(0, 0.07, 0),
+    flatXZ([[-4.4, 2.0], [-5.85, 4.05], [-5.85, 4.95], [-4.4, 4.95]], 0.22).translate(0, 0.07, 0),
+  ]);
+
+  // ---- "Bomber": fictional twin-engine high-wing transport / gunship (32 m span, 25 m long), nose -Z, T-tail
+  G.bBody = merge([
+    cylZ(1.45, 1.75, 15, 12, 0, 0, 0.5),
+    new THREE.SphereGeometry(1.75, 12, 8).scale(1, 0.92, 1.7).translate(0, -0.05, -7),
+    cylZ(0.45, 1.45, 8.5, 12, 0, 0.55, 12.2),
+    flatXZ([[0, -2.4], [16, -0.7], [16, 0.9], [0, 2.1], [-16, 0.9], [-16, -0.7]], 0.38).translate(0, 2.05, -0.6),
+    flatZY([[11, 1.1], [15.6, 1.1], [16.6, 7.0], [14.0, 7.0]], 0.32),
+    flatXZ([[0, 13.4], [5.6, 14.9], [5.6, 16.1], [-5.6, 16.1], [-5.6, 14.9]], 0.26).translate(0, 7.1, 0),
+    cylZ(0.8, 0.95, 6.2, 10, 5.6, 1.15, -0.9), cylZ(0.8, 0.95, 6.2, 10, -5.6, 1.15, -0.9),
+    box(1.2, 1.0, 4.6, 1.75, -1.1, 0.6), box(1.2, 1.0, 4.6, -1.75, -1.1, 0.6),
+  ]);
+  G.bDark = merge([
+    new THREE.ConeGeometry(0.42, 1.0, 8).rotateX(-Math.PI / 2).translate(5.6, 1.15, -4.5),
+    new THREE.ConeGeometry(0.42, 1.0, 8).rotateX(-Math.PI / 2).translate(-5.6, 1.15, -4.5),
+    cylZ(0.55, 0.6, 0.5, 10, 5.6, 1.15, 2.45, true), cylZ(0.55, 0.6, 0.5, 10, -5.6, 1.15, 2.45, true),
+    cylZ(0.07, 0.07, 1.6, 6, 0.18, 0.62, 17.2), cylZ(0.07, 0.07, 1.6, 6, -0.18, 0.62, 17.2),
+  ]);
+  G.bGlass = merge([
+    box(2.0, 0.7, 1.5, 0, 0.95, -7.6).rotateX(0),
+    new THREE.SphereGeometry(0.85, 10, 6, 0, Math.PI * 2, 0, Math.PI / 2).translate(0, 1.55, 5.2),
+    new THREE.SphereGeometry(0.62, 10, 8).scale(1, 1, 1.3).translate(0, 0.6, 16.4),
+  ]);
+  G.bStripe = merge([box(0.36, 0.7, 1.6, 0, 6.4, 15.6), box(1.4, 0.42, 1.2, 15.3, 2.0, -0.3), box(1.4, 0.42, 1.2, -15.3, 2.0, -0.3)]);
+  G.bProp = merge([box(0.3, 3.8, 0.08, 0, 0, 0), box(0.3, 3.8, 0.08, 0, 0, 0).rotateZ(Math.PI / 2)]);
+  G.bTurGuns = merge([cylZ(0.06, 0.07, 1.8, 6, 0.2, 0.25, -1.0), cylZ(0.06, 0.07, 1.8, 6, -0.2, 0.25, -1.0)]);
+
+  // ---- armoured train (cars 18 m, nose -Z); bogies shared by every car
+  G.tBogie = merge([box(2.5, 0.9, 3.2, 0, 0.55, -6), box(2.5, 0.9, 3.2, 0, 0.55, 6), box(2.9, 0.35, 17.6, 0, 1.15, 0)]);
+  G.tLoco = merge([
+    box(3.0, 2.8, 15.5, 0, 2.7, 0.8), box(3.0, 1.0, 3.2, 0, 4.6, -5.2),
+    flatZY([[-9.2, 1.3], [-6.8, 1.3], [-6.8, 4.1], [-7.8, 4.1]], 3.0),
+    box(0.7, 1.1, 0.7, 0, 4.6, 4.0), box(2.2, 0.5, 6, 0, 4.3, 2.2),
+  ]);
+  G.tArmor = merge([box(3.0, 2.5, 16.5, 0, 2.6, 0), box(2.2, 0.9, 3.2, 0, 4.3, -2), box(0.35, 0.35, 2.6, 0, 4.4, -4.6), box(2.6, 0.25, 15.5, 0, 3.95, 0)]);
+  G.tFlat = merge([box(3.0, 0.4, 17.4, 0, 1.5, 0)]);
+  G.tCargo = merge([box(2.4, 1.6, 3.2, 0, 2.5, -5.2), box(2.4, 1.9, 4.4, 0, 2.65, 0), box(2.4, 1.4, 3.2, 0, 2.4, 5.4)]);
+  G.tBags = merge([box(3.0, 1.1, 0.7, 0, 2.2, -8.4), box(3.0, 1.1, 0.7, 0, 2.2, 8.4), box(0.6, 1.1, 16, 1.2, 2.2, 0), box(0.6, 1.1, 16, -1.2, 2.2, 0)]);
+  G.tCab = merge([box(2.6, 2.2, 5.0, 0, 2.8, 4.8), box(2.0, 1.2, 3.2, 0, 2.3, -5)]);
+
+  // ---- searchlight beam: open cone, apex at the origin, 2.6 km along -Z, colour fades to black (additive)
+  {
+    const L = 2600, g = new THREE.CylinderGeometry(70, 0.7, L, 18, 6, true).translate(0, L / 2, 0).rotateX(-Math.PI / 2);
+    const pos = g.attributes.position, col = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) { const t = -pos.getZ(i) / L, k = 0.5 * (1 - t) ** 1.6; col[i * 3] = k; col[i * 3 + 1] = k * 0.94; col[i * 3 + 2] = k * 0.8; }
+    g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.deleteAttribute('uv'); g.deleteAttribute('normal');
+    G.beam = g; G.beamL = L;
+  }
 
   // ---- attack helicopter (16 m), nose -Z
   G.hBody = merge([
@@ -205,10 +338,10 @@ function buildAssets() {
 // Units
 // =====================================================================================================================
 function mesh(geo, mat, parent) { const m = new THREE.Mesh(geo, mat); m.userData.mat = mat; parent.add(m); return m; }
-function makeUnit(kind) {
+function makeUnit(kind, variant = '') {
   const g = new THREE.Group(); g.visible = false; root.add(g);
   const u = {
-    kind, g, pos: g.position, vel: new V3(), alive: false, active: false, hp: 0, idx: 0, wave: 0, meshes: [],
+    kind, variant, g, name: NAME[kind], pos: g.position, vel: new V3(), alive: false, active: false, hp: 0, idx: 0, wave: 0, meshes: [],
     // air
     fdir: new V3(0, 0, -1), pfdir: new V3(0, 0, -1), upv: new V3(0, 1, 0), V: 220, n: 1, ai: 0, aiT: 0, safeT: 0, extendT: 0, jinkT: 0, side: 1,
     los: false, losT: 0, burst: 0, burstCd: 0, tracerT: 0, mslCd: 0, evadeT: 0, evDir: new V3(), reactT: -1, threatM: null, lastM: null,
@@ -216,11 +349,46 @@ function makeUnit(kind) {
     // ground / heli path
     route: null, s: 0, dir: 1, yaw: 0, baseY: 0, hState: 0, hT: 0, hCd: 0, salvo: 0, salvoT: 0, masked: true, inTargets: false, prev: new V3(),
     convoy: null, turret: null, guns: null, dish: null, wreckT: 0, rotor: null, tail: null, glow: null, registered: false, rwrId: '', rwr: null,
+    // night rule / ace / escort / wingman / bomber / train / searchlight
+    hidden: false, revealUntil: -1, nvT: 0, mslFrame: -1, overT: 0, yoyo: false, escort: null, tgtW: false, tgtT: 0, losP: false,
+    leg: null, legI: 0, off: new V3(), cruise: 3500, dropped: false, props: null, tur: null, secT: 0, train: null, ci: 0, sl: null,
   };
   const P = g;
-  if (kind === 'fighter') {
-    for (const [geo, mat] of [[G.fJet, M.jet], [G.fDark, M.jetDark], [G.fGlass, M.glass], [G.fStripe, M.stripe], [G.fNozzle, M.nozzle]]) u.meshes.push(mesh(geo, mat, P));
+  if (kind === 'fighter' || kind === 'ace') {
+    for (const [geo, mat] of [[G.fJet, M.jet], [G.fDark, M.jetDark], [G.fGlass, M.glass], [G.fStripe, kind === 'ace' ? M.aceRed : M.stripe], [G.fNozzle, M.nozzle]]) u.meshes.push(mesh(geo, mat, P));
+    if (kind === 'ace') u.meshes.push(mesh(G.aceRed, M.aceRed, P));
     u.glow = new THREE.Sprite(M.engGlow); u.glow.position.set(0, 0, 6.6); u.glow.scale.setScalar(2.6); P.add(u.glow);
+  } else if (kind === 'bomber') {
+    for (const [geo, mat] of [[G.bBody, M.bomber], [G.bDark, M.dark], [G.bGlass, M.glass], [G.bStripe, M.stripe]]) u.meshes.push(mesh(geo, mat, P));
+    u.props = [];
+    for (const x of [5.6, -5.6]) { const pr = mesh(G.bProp, M.prop, P); pr.position.set(x, 1.15, -4.05); u.props.push(pr); u.meshes.push(pr); }
+    u.turret = new THREE.Group(); u.turret.position.set(0, 1.7, 5.2); P.add(u.turret); u.meshes.push(mesh(G.bTurGuns, M.dark, u.turret));
+    u.tur = [
+      { arc: 'dorsal', off: new V3(0, 2.0, 5.2), burst: 0, burstCd: 0, tracerT: 0 },
+      { arc: 'tail', off: new V3(0, 0.6, 17.4), burst: 0, burstCd: 0, tracerT: 0 },
+    ];
+  } else if (kind === 'train' || variant === 'car') {
+    u.meshes.push(mesh(G.tBogie, M.dark, P));
+    if (kind === 'train') {
+      if (variant === 'loco') u.meshes.push(mesh(G.tLoco, M.olive, P));
+      else if (variant === 'armor') u.meshes.push(mesh(G.tArmor, M.camo, P));
+      else {
+        u.meshes.push(mesh(G.tFlat, M.rust, P));
+        if (variant === 'cargo') u.meshes.push(mesh(G.tCargo, M.tarp, P));
+        else { u.meshes.push(mesh(G.tCab, M.camo, P)); u.dish = new THREE.Group(); u.dish.position.set(0, 6.2, 4.8); P.add(u.dish); u.meshes.push(mesh(G.rDish, M.white, u.dish)); }
+      }
+    } else {
+      u.meshes.push(mesh(G.tFlat, M.rust, P), mesh(G.tBags, M.sand, P));
+      if (kind === 'aa') {
+        u.turret = new THREE.Group(); u.turret.position.y = 2.6; P.add(u.turret);
+        u.meshes.push(mesh(G.aTurret, M.camo, u.turret));
+        u.guns = new THREE.Group(); u.turret.add(u.guns); u.meshes.push(mesh(G.aGuns, M.dark, u.guns));
+        u.dish = new THREE.Group(); u.dish.position.set(0, 1.1, 0.9); u.turret.add(u.dish); u.meshes.push(mesh(G.aDish, M.dark, u.dish));
+      } else {
+        u.turret = new THREE.Group(); u.turret.position.set(0, 2.9, 1.0); u.turret.rotation.x = 0.55; P.add(u.turret);
+        u.meshes.push(mesh(G.sTubes, M.olive, u.turret));
+      }
+    }
   } else if (kind === 'heli') {
     for (const [geo, mat] of [[G.hBody, M.olive], [G.hDark, M.dark], [G.hGlass, M.glass]]) u.meshes.push(mesh(geo, mat, P));
     u.rotor = mesh(G.hRotor, M.dark, P); u.rotor.position.set(0, 2.05, 0.2); u.meshes.push(u.rotor);
@@ -241,19 +409,28 @@ function makeUnit(kind) {
     for (const [geo, mat] of [[G.rBase, M.camo], [G.rMast, M.dark]]) u.meshes.push(mesh(geo, mat, P));
     u.dish = new THREE.Group(); u.dish.position.y = 12.8; P.add(u.dish); u.meshes.push(mesh(G.rDish, M.white, u.dish));
   }
-  u.target = { pos: u.pos, vel: u.vel, radius: RADIUS[kind], alive: false, kind, combat: true, name: NAME[kind], hit: (src, dmg) => damage(u, src, dmg) };
+  if (variant) u.name = VNAME[variant] || (variant === 'car' ? (kind === 'aa' ? 'FLAKWAGEN' : 'SAM-WAGEN') : NAME[kind]);
+  u.target = { pos: u.pos, vel: u.vel, radius: variant === 'loco' ? 10 : RADIUS[kind], alive: false, kind, combat: true, name: u.name, hit: (src, dmg) => damage(u, src, dmg) };
   u.rwrId = 'combat_' + kind + units.length;
-  u.rwr = { pos: u.pos, vel: u.vel, kind: kind === 'fighter' ? 'fighter' : kind === 'radar' ? 'sam' : kind, state: 'search', guns: false };
-  units.push(u); pool[kind].push(u);
+  u.rwr = { pos: u.pos, vel: u.vel, kind: RWR_KIND[kind] || kind, state: 'search', guns: false };
+  units.push(u); (pool[poolKey(kind, variant)] ||= []).push(u);
   return u;
 }
-function freeUnit(kind) { for (const u of pool[kind]) if (!u.active) return u; return null; }
+const VNAME = { loco: 'LOK', armor: 'PANZERWAGEN', cargo: 'GÜTERWAGEN', radar: 'RADARWAGEN' };
+const poolKey = (kind, variant) => variant ? kind + ':' + variant : kind;
+function freeUnit(kind, variant = '') { for (const u of pool[poolKey(kind, variant)] || []) if (!u.active) return u; return null; }
 function activate(u, wave) {
-  u.active = true; u.alive = true; u.hp = HP[u.kind]; u.wave = wave; u.falling = false; u.wreckT = 0; u.g.visible = true;
+  u.active = true; u.alive = true; u.hp = u.variant === 'loco' ? HP_LOCO : HP[u.kind]; u.wave = wave; u.falling = false; u.wreckT = 0; u.g.visible = true;
   u.target.alive = true; u.g.rotation.set(0, 0, 0); u.g.quaternion.identity();
+  u.hidden = false; u.revealUntil = -1; u.nvT = 0; u.mslFrame = -1; u.overT = 0; u.escort = null; u.tgtW = false; u.train = null; u.boss = false;
   for (const m of u.meshes) m.material = m.userData.mat;
   if (u.glow) u.glow.visible = true;
   addTarget(u);
+}
+// ctx.targets membership: alive units that are neither night-hidden nor terrain-masked (heli)
+function syncTarget(u) {
+  if (!u.alive) return;
+  if (!u.hidden && !(u.kind === 'heli' && u.masked) && !u.inTunnel) addTarget(u); else removeTarget(u);
 }
 function addTarget(u) { if (!u.inTargets) { ctx.targets.push(u.target); u.inTargets = true; } }
 function removeTarget(u) {
@@ -262,8 +439,8 @@ function removeTarget(u) {
   u.inTargets = false;
 }
 function deactivate(u) {
-  u.active = false; u.alive = false; u.target.alive = false; u.g.visible = false; u.falling = false;
-  removeTarget(u); rwr(u, false);
+  u.active = false; u.alive = false; u.target.alive = false; u.g.visible = false; u.falling = false; u.hidden = false; u.inTunnel = false;
+  removeTarget(u); rwr(u, false); releaseBeam(u);
 }
 function rwr(u, on, state) {
   const T = ctx.threats;
@@ -274,7 +451,7 @@ function rwr(u, on, state) {
 // ---- routes: dense smoothed polyline (8 m steps)
 const STEP = 8;
 function buildRoutes() {
-  for (const [key, r] of Object.entries(ROUTES)) {
+  for (const [key, r] of Object.entries({ ...ROUTES, train: { name: 'Unterinntalbahn', convoy: false, pts: TRAIN_LINE } })) {
     const pts = []; for (let i = 0; i < r.pts.length; i += 2) pts.push(new V3(r.pts[i], 0, r.pts[i + 1]));
     const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal');
     const L = curve.getLength(), n = Math.max(2, Math.round(L / STEP));
@@ -298,12 +475,12 @@ function routeDir(r, s, out) {
 // =====================================================================================================================
 const tracers = [], rockets = [], flares = [], emsl = [];
 let trIdx = 0;
-function fireTracer(from, aim, tof, hit, dmg, mat, src) {
+function fireTracer(from, aim, tof, hit, dmg, mat, src, onW = false) {
   const tr = tracers[trIdx]; trIdx = (trIdx + 1) % tracers.length;
   tr.m.material = mat; tr.m.position.copy(from);
   tr.v.copy(aim).sub(from).divideScalar(Math.max(tof, 0.05));
   tr.m.quaternion.setFromUnitVectors(NEGZ, _r.copy(tr.v).normalize());
-  tr.m.visible = true; tr.on = true; tr.age = 0; tr.tof = tof; tr.hit = hit; tr.dmg = dmg; tr.hp.copy(aim); tr.src = src; tr.life = tof + 0.8;
+  tr.m.visible = true; tr.on = true; tr.age = 0; tr.tof = tof; tr.hit = hit; tr.dmg = dmg; tr.hp.copy(aim); tr.src = src; tr.life = tof + 0.8; tr.w = onW;
 }
 function updateTracers(dt) {
   const P = ctx.plane, h = ctx.world.heightAt;
@@ -312,7 +489,12 @@ function updateTracers(dt) {
     tr.age += dt; tr.m.position.addScaledVector(tr.v, dt);
     if (tr.hit && tr.age >= tr.tof) {
       tr.hit = false;
-      if (P.alive && P.pos.distanceTo(_a.copy(tr.hp).addScaledVector(P.vel, tr.age - tr.tof)) < 22) {
+      if (tr.w) {   // round aimed at the AI wingman
+        const W = ctx.wingman;
+        if (W?.alive && W.pos && W.pos.distanceTo(_a.copy(tr.hp).addScaledVector(W.vel || ZERO, tr.age - tr.tof)) < 22) {
+          W.hit?.(tr.dmg, tr.src); tr.on = false; tr.m.visible = false; continue;
+        }
+      } else if (P.alive && P.pos.distanceTo(_a.copy(tr.hp).addScaledVector(P.vel, tr.age - tr.tof)) < 22) {
         hurtPlayer(tr.dmg, tr.src, tr.m.position);
         ctx.audio.at?.(P.pos, 'impact', 0.8);
         tr.on = false; tr.m.visible = false; continue;
@@ -460,48 +642,79 @@ function bombDamage(u) {   // graded by the distance to the newest crater (bombs
 }
 function damage(u, src, dmg) {
   if (!u.alive) return;
-  if (dmg == null) dmg = src === 'gun' ? GUN_DMG[u.kind] : src === 'missile' ? (u.kind === 'radar' ? 90 : 100) : src === 'bomb' ? bombDamage(u) : 30;
+  // a missile's direct hit + its splash arrive in the same frame: count once on the big / tough units
+  if (src === 'missile' && (u.kind === 'bomber' || u.kind === 'ace' || u.kind === 'train')) { if (u.mslFrame === S.frame) return; u.mslFrame = S.frame; }
+  if (dmg == null) dmg = src === 'gun' ? GUN_DMG[u.kind] : src === 'missile' ? (MSL_DMG[u.kind] ?? 100) : src === 'bomb' ? bombDamage(u) : src === 'wingman' ? GUN_DMG[u.kind] * 2 : 30;
   u.hp -= dmg;
+  const wing = src === 'wingman';
   if (src === 'gun') S.gunHits++;
   else if (src === 'missile' && S.mslHitFrame !== S.frame) { S.mslHits++; S.mslHitFrame = S.frame; }
   else if (src === 'bomb' && S.bmbHitFrame !== S.frame) { S.bmbHits++; S.bmbHitFrame = S.frame; }
-  S.marker = 0.18; S.markerKill = false;
+  if (!wing) { S.marker = 0.18; S.markerKill = false; }
+  if (GROUND_KIND[u.kind] || u.kind === 'heli') reveal(u, REVEAL_T);
   if (u.hp > 0) {
     ctx.fx.explode(u.pos, 6, 5, 0xffdd88, 25);
     emit(u.pos.x, u.pos.y + 1, u.pos.z, 0, 3, 0, 2.5, 3, 14, 0.2, 0.19, 0.18, 0.7, 0.5, 0.15, 1, 0.3);
-    if (u.kind === 'fighter' && u.ai !== AI_DEF) setAi(u, AI_DEF);
+    if (JET(u.kind) && u.ai !== AI_DEF && !(u.kind === 'ace' && Math.random() < 0.4)) setAi(u, AI_DEF);
+    if (u.kind === 'bomber') escortsEngage(u, false);
     if (u.convoy) { u.convoy.haltT = 4; u.convoy.alert = true; }
+    if (u.train) u.train.alert = true;
     return;
   }
   kill(u, src);
 }
+function escortsEngage(b, free) {
+  for (const k of ['ace', 'fighter']) for (const e of pool[k]) {
+    if (e.escort !== b) continue;
+    if (free) e.escort = null;
+    if (e.alive && e.ai === AI_CAP) setAi(e, AI_ENG);
+  }
+}
+const unitName = u => u.name || NAME[u.kind];
 function kill(u, src) {
   u.alive = false; u.target.alive = false; rwr(u, false);
-  S.kills[u.kind]++;
-  const now = S.simT;
-  S.combo = now - S.lastKill < COMBO_T ? Math.min(S.combo + 1, 4) : 1;
-  S.lastKill = now; S.comboT = COMBO_T;
-  const pts = PTS[u.kind] * S.combo;
-  S.score += pts;
-  addFeed(`${SRC[src] || 'HIT'} ⟶ ${NAME[u.kind]} ${u.idx} · +${pts}${S.combo > 1 ? ` ×${S.combo}` : ''}`);
-  S.marker = 0.45; S.markerKill = true;
-  ctx.audio.tone(520, 880, 0.18, 0.1, 'triangle');
-  if (u.kind === 'fighter' || u.kind === 'heli') {
-    u.falling = true; u.fv.copy(u.vel).multiplyScalar(0.7); u.spin = rnd(2, 4.5) * (Math.random() < 0.5 ? -1 : 1);
-    boom(u.pos, u.kind === 'fighter' ? 1.3 : 1.0);
+  const wing = src === 'wingman', base = u.variant === 'loco' ? PTS_LOCO : PTS[u.kind];
+  let pts;
+  if (wing) {   // AI wingman: the unit is gone for the wave, half the points, no combo / marker / kill cam
+    S.wingKills++; pts = Math.round(base * WING_SHARE); S.score += pts;
+    addFeed(`${SRC.wingman} ⟶ ${unitName(u)} ${u.idx} · +${pts}`);
+  } else {
+    S.kills[u.kind]++;
+    const now = S.simT;
+    S.combo = now - S.lastKill < COMBO_T ? Math.min(S.combo + 1, 4) : 1;
+    S.lastKill = now; S.comboT = COMBO_T;
+    pts = base * S.combo;
+    S.score += pts;
+    addFeed(`${SRC[src] || 'HIT'} ⟶ ${unitName(u)} ${u.idx} · +${pts}${S.combo > 1 ? ` ×${S.combo}` : ''}`);
+    S.marker = 0.45; S.markerKill = true;
+    ctx.audio.tone(520, 880, 0.18, 0.1, 'triangle');
+  }
+  releaseBeam(u);
+  if (AIR_KIND[u.kind]) {
+    const big = u.kind === 'bomber';
+    u.falling = true; u.fv.copy(u.vel).multiplyScalar(big ? 0.9 : 0.7);
+    u.spin = (big ? rnd(0.25, 0.55) : rnd(2, 4.5)) * (Math.random() < 0.5 ? -1 : 1); u.secT = rnd(0.6, 1.5);
+    boom(u.pos, big ? 1.6 : JET(u.kind) ? 1.3 : 1.0);
     if (u.glow) u.glow.visible = false;
-    if (u.kind === 'fighter') sayRadio(Math.random() < 0.5 ? 'EDELWEISS 1: Splash one!' : 'ALPENSCHILD: Treffer bestätigt — Bandit brennt.');
+    if (wing) sayRadio('EDELWEISS 2: Splash — Abschuss für die Rotte!');
+    else if (u.kind === 'fighter') sayRadio(Math.random() < 0.5 ? 'EDELWEISS 1: Splash one!' : 'ALPENSCHILD: Treffer bestätigt — Bandit brennt.');
+    else if (u.kind === 'ace') sayRadio('ALPENSCHILD: Das Ass ist unten — starker Flug, Edelweiss 1!');
+    else if (big) sayRadio('ALPENSCHILD: Bomber brennt und stürzt ab — Abschuss bestätigt!');
+    if (big) escortsEngage(u, true);
     if (src === 'missile') startKillCam(u);
   } else {
-    boom(u.pos, u.kind === 'radar' ? 1.4 : 1.0, true);
+    boom(u.pos, u.kind === 'radar' || u.variant === 'loco' ? 1.4 : 1.0, true);
     for (const m of u.meshes) m.material = M.charred;
     u.g.rotation.z += rnd(-0.08, 0.08); u.wreckT = 40;
+    if (u.train) { u.derail = rnd(0.5, 1) * (Math.random() < 0.5 ? -1 : 1); u.train.alert = true; }
     if (u.convoy) { u.convoy.haltT = 6; u.convoy.alert = true; }
     if (u.kind === 'radar') sayRadio('ALPENSCHILD: Radar zerstört — die SAMs sind blind.');
+    if (u.variant === 'radar') sayRadio('ALPENSCHILD: Radarwagen zerstört — die SAM-Wagen sind blind.');
+    if (u.variant === 'loco') { sayRadio('ALPENSCHILD: Lok getroffen — der Zug bleibt liegen! Rest ausschalten.'); addFeed('PANZERZUG GESTOPPT'); }
   }
   // boss complex destroyed?
-  if (S.bossAlive && (u.kind === 'radar' || u.kind === 'sam' || (u.kind === 'aa' && !u.convoy))) {
-    let left = 0; for (const x of units) if (x.active && x.alive && x.boss) left++;
+  if (S.bossAlive && u.boss && !u.train) {
+    let left = 0; for (const x of units) if (x.active && x.alive && x.boss && !x.train) left++;
     if (!left) {
       S.bossAlive = false; S.score += 1000;
       addFeed(`STELLUNG ${S.bossName.toUpperCase()} · +1000`);
@@ -528,39 +741,66 @@ function setAi(u, s) {
   u.ai = s; u.aiT = 0; u.safeT = 0; u.jinkT = rnd(1, 2); u.extendT = rnd(5, 8);
   if (s === AI_DEF) { u.side = Math.random() < 0.5 ? -1 : 1; }
 }
-function spawnFighter(wave, boss) {
-  const u = freeUnit('fighter'); if (!u) return null;
+function spawnFighter(wave, boss, kind = 'fighter', escort = null) {
+  const u = freeUnit(kind); if (!u) return null;
   const P = ctx.plane, w = ctx.world;
   // come in from the Karwendel (north) or from the east / south-east, ~11 km from the player, inside the map
   const m = 3500, fromNorth = Math.random() < 0.65 || boss;
   let x, z;
-  if (boss) { x = boss.x + rnd(-2500, 2500); z = boss.z + rnd(-2500, 2500); }
+  if (escort) { _a.set(-escort.fdir.z, 0, escort.fdir.x); const sd = (escort.slotN = (escort.slotN || 0) + 1) % 2 ? 1 : -1; x = escort.pos.x - escort.fdir.x * 500 + _a.x * 450 * sd; z = escort.pos.z - escort.fdir.z * 500 + _a.z * 450 * sd; }
+  else if (boss) { x = boss.x + rnd(-2500, 2500); z = boss.z + rnd(-2500, 2500); }
   else if (fromNorth) { x = clamp(P.pos.x + rnd(-6000, 6000), -w.WM / 2 + m, w.WM / 2 - m); z = -w.DM / 2 + m + rnd(0, 1500); }
   else { x = w.WM / 2 - m - rnd(0, 1500); z = clamp(P.pos.z + rnd(-5000, 5000), -w.DM / 2 + m, w.DM / 2 - m); }
-  u.idx = ++S.unitN.fighter;
+  u.idx = ++S.unitN[kind];
   activate(u, wave);
-  u.pos.set(x, Math.max(w.heightAt(x, z) + 1400, 2900 + rnd(0, 800)), z);
-  u.fdir.copy(P.pos).sub(u.pos).setY(0).normalize(); u.pfdir.copy(u.fdir); u.upv.set(0, 1, 0);
-  u.V = 250; u.vel.copy(u.fdir).multiplyScalar(u.V);
-  u.ai = AI_CAP; setAi(u, AI_ENG); u.los = false; u.losT = rnd(0, 0.3);
-  u.burst = 0; u.burstCd = rnd(1, 3); u.mslCd = rnd(12, 25) * diff().cd; u.evadeT = 0; u.reactT = -1; u.threatM = u.lastM = u.decoyM = null; u.flares = 6; u.flareN = 0;
-  u.warnT = rnd(2.2, 3.4); u.cap.set(x, 0, z); u.capA = Math.random() * 6.28;
-  u.boss = false;
+  u.pos.set(x, escort ? escort.pos.y + 300 : Math.max(w.heightAt(x, z) + 1400, 2900 + rnd(0, 800)), z);
+  if (escort) u.fdir.copy(escort.fdir); else u.fdir.copy(P.pos).sub(u.pos).setY(0).normalize();
+  u.pfdir.copy(u.fdir); u.upv.set(0, 1, 0);
+  u.V = escort ? 190 : 250; u.vel.copy(u.fdir).multiplyScalar(u.V);
+  u.ai = -1; setAi(u, escort ? AI_CAP : AI_ENG); u.los = false; u.losT = rnd(0, 0.3);
+  const ace = kind === 'ace';
+  u.burst = 0; u.burstCd = rnd(1, 3); u.mslCd = rnd(12, 25) * diff().cd * (ace ? ACE.cd : 1); u.evadeT = 0; u.reactT = -1; u.threatM = u.lastM = u.decoyM = null;
+  u.flares = ace ? 9 : 6; u.flareN = 0;
+  u.warnT = ace ? rnd(3, 4) : rnd(2.2, 3.4); u.cap.set(x, 0, z); u.capA = Math.random() * 6.28;
+  u.boss = false; u.escort = escort; u.tgtW = false; u.tgtT = rnd(8, 16); u.overT = 0;
   u.g.quaternion.setFromUnitVectors(NEGZ, u.fdir);
   return u;
 }
+// is someone else already after the wingman? (at most one bandit at a time: the player stays the main focus)
+function wingmanTaken(self) { for (const x of pool.fighter) if (x !== self && x.active && x.alive && x.tgtW) return true; return false; }
+// an escort holds its station while the player is far from its bomber and from itself
+function escortHold(u, distP) {
+  const b = u.escort;
+  if (!b || !b.alive || !b.active) return false;
+  return b.hp >= HP.bomber && distP > 5000 && ctx.plane.pos.distanceTo(b.pos) > 8000;
+}
 function fighterStep(u, dt) {
-  const P = ctx.plane, D = diff(), w = ctx.world;
+  const P = ctx.plane, w = ctx.world, ace = u.kind === 'ace', D0 = diff();
   if (!u.alive) { if (u.falling) fallStep(u, dt); return; }
-  const rel = _a.copy(P.pos).sub(u.pos), dist = Math.max(rel.length(), 1);
-  if ((u.losT -= dt) <= 0) { u.losT = 0.3; u.los = pOk && dist < 14000 && losClear(u.pos, P.pos); }
+  const gMax = D0.g + (ace ? ACE.g : 0), react = D0.react * (ace ? ACE.react : 1), decoy = D0.decoy + (ace ? ACE.decoy : 0);
+  const acc = D0.acc * (ace ? ACE.acc : 1), cd = D0.cd * (ace ? ACE.cd : 1);
+  // ---- whom to attack: the player; now and then (plain bandits, one at a time) the AI wingman
+  const W = ctx.wingman, wOk = !!(W && W.alive && W.pos);
+  if ((u.tgtT -= dt) <= 0) {
+    u.tgtT = u.tgtW ? rnd(14, 22) : rnd(10, 18);
+    u.tgtW = !ace && !u.escort && wOk && pOk && !wingmanTaken(u) && Math.random() < 0.3;
+  }
+  if (u.tgtW && (!wOk || !pOk)) u.tgtW = false;
+  const onW = u.tgtW;
+  const TP = onW ? W.pos : P.pos, TV = onW ? (W.vel || ZERO) : P.vel;
+  const rel = _a.copy(TP).sub(u.pos), dist = Math.max(rel.length(), 1);
+  const relP = onW ? _g.copy(P.pos).sub(u.pos) : rel, distP = onW ? Math.max(relP.length(), 1) : dist;
+  if ((u.losT -= dt) <= 0) {
+    u.losT = 0.3; u.los = pOk && dist < 14000 && losClear(u.pos, TP);
+    u.losP = onW ? pOk && distP < 3000 && losClear(u.pos, P.pos) : u.los;
+  }
   u.aiT += dt;
   // ---- incoming player missile (missiles.js): break + flares after a short reaction time; sometimes the flares work
   if (u.reactT < 0 && u.evadeT <= 0) {
     for (const m of ctx.missiles?.missiles || []) {
       if (!m.alive || !m.lit || m.target !== u.target || m === u.lastM) continue;
       const rr = _b.copy(u.pos).sub(m.pos), md = rr.length(), vc = -rr.dot(_c.copy(u.vel).sub(m.vel)) / md;
-      if (vc > 40 && md / vc < u.warnT) { u.lastM = m; if (Math.random() < 0.9) { u.reactT = rnd(0.15, 0.5) * D.react; u.threatM = m; } }
+      if (vc > 40 && md / vc < u.warnT) { u.lastM = m; if (Math.random() < (ace ? 0.97 : 0.9)) { u.reactT = rnd(0.15, 0.5) * react; u.threatM = m; } }
     }
   }
   if (u.reactT >= 0 && (u.reactT -= dt) < 0) {
@@ -570,7 +810,7 @@ function fighterStep(u, dt) {
       u.evDir.set(-_b.z, 0, _b.x); if (u.evDir.dot(u.fdir) < 0) u.evDir.negate();
       u.evadeT = rnd(2.8, 4);
       const n = Math.min(u.flares, 3); u.flares -= n; u.flareN = n; u.flareT = 0;
-      u.decoyM = n > 0 && Math.random() < D.decoy ? m : null;
+      u.decoyM = n > 0 && Math.random() < decoy ? m : null;
     }
     u.threatM = null;
   }
@@ -578,49 +818,83 @@ function fighterStep(u, dt) {
     dropFlare(u); u.flareN--; u.flareT = rnd(0.15, 0.3);
     if (u.decoyM && u.flareN === 0) { if (u.decoyM.alive && u.decoyM.target === u.target) u.decoyM.target = null; u.decoyM = null; }
   }
-  // ---- state machine
-  const threat = u.los && dist < 2500 && rel.dot(u.fdir) / dist < -0.34 && -rel.dot(P.fwd) / dist > 0.9;
+  // ---- Cobra / hard braking by the player right in front of a pursuer: it cannot shed its speed (energy equation only),
+  // so it is committed to an overshoot for a moment (aces try a high yo-yo out of the plane of the turn)
+  if (!onW && u.overT <= 0 && u.ai === AI_ENG && dist < 1000 && P.alive) {
+    const closing = -rel.dot(_e.copy(P.vel).sub(u.vel)) / dist;
+    if (rel.dot(u.fdir) / dist > 0.7 && closing > 35 && (P.cobra?.active || pDecel > 22)) {
+      u.overT = ace ? rnd(0.9, 1.4) : rnd(1.6, 2.6); u.yoyo = ace && Math.random() < 0.7;
+    }
+  }
+  if (u.overT > 0) u.overT -= dt;
+  // ---- state machine (defensive reactions always against the player)
+  const threat = u.losP && distP < 2500 && relP.dot(u.fdir) / distP < -0.34 && -relP.dot(P.fwd) / distP > 0.9;
   const safe = runwayDist(P.pos) < SAFE_R * 1.5;
   if (!pOk || safe) { if (u.ai !== AI_CAP) setAi(u, AI_CAP); }
   else switch (u.ai) {
-    case AI_CAP: setAi(u, AI_ENG); break;
+    case AI_CAP: if (!escortHold(u, distP)) { setAi(u, AI_ENG); if (u.escort && !S.saidEscort) { S.saidEscort = true; sayRadio('ALPENSCHILD: Begleitschutz löst sich vom Verband — Ass mit roter Nase, Vorsicht!'); } } break;
     case AI_ENG:
       if (threat) setAi(u, AI_DEF);
-      else if (u.V < 180 && dist > 700) setAi(u, AI_EXT);
-      else if (u.aiT > 70) setAi(u, AI_EXT);
+      else if (u.V < (ace ? 165 : 180) && dist > 700) setAi(u, AI_EXT);
+      else if (u.aiT > (ace ? 90 : 70)) setAi(u, AI_EXT);
       break;
     case AI_DEF:
-      if (threat) u.safeT = 0; else if ((u.safeT += dt) > 2.5) setAi(u, u.V < 200 ? AI_EXT : AI_ENG);
+      if (threat) u.safeT = 0; else if ((u.safeT += dt) > (ace ? 1.6 : 2.5)) setAi(u, u.V < 200 ? AI_EXT : AI_ENG);
       break;
     case AI_EXT:
-      if (threat && dist < 1500) setAi(u, AI_DEF);
-      else if ((u.extendT -= dt) <= 0 && (u.V > 230 || u.extendT < -6)) setAi(u, AI_ENG);
+      if (threat && distP < 1500) setAi(u, AI_DEF);
+      else if ((u.extendT -= dt) <= 0 && (u.V > (ace ? 250 : 230) || u.extendT < -6)) setAi(u, AI_ENG);
   }
   // ---- wanted direction
-  const des = _d; let nMax = D.g, thr = 1;
+  const des = _d; let nMax = gMax, thr = 1;
   const agl = u.pos.y - w.heightAt(u.pos.x, u.pos.z);
   if (u.evadeT > 0) {
-    u.evadeT -= dt; des.copy(u.evDir); des.y = agl > 600 ? -0.3 : 0.05; nMax = D.g + 1.5;
+    u.evadeT -= dt; des.copy(u.evDir); des.y = agl > 600 ? -0.3 : 0.05; nMax = gMax + 1.5;
+  } else if (u.overT > 0) {   // committed: fly on (yo-yo: pull up), throttle back, no turn into the target
+    des.copy(u.fdir); if (u.yoyo) des.y += 0.6; thr = ace ? 0.2 : 0.5; nMax = u.yoyo ? gMax : 2;
   } else if (u.ai === AI_CAP) {
-    u.capA += dt * 0.05;
-    const c = u.cap; _e.set(c.x + Math.cos(u.capA) * 4000, 0, c.z + Math.sin(u.capA) * 4000);
-    des.copy(_e).sub(u.pos); des.y = 0; des.normalize();
-    des.y = clamp((Math.max(w.heightAt(u.pos.x, u.pos.z) + 1200, 2800) - u.pos.y) / 1500, -0.25, 0.25); nMax = 2.5; thr = 0.6;
-    if (safe && pOk) { _e.copy(u.pos).sub(w.RUNWAY.a); _e.y = 0; if (runwayDist(u.pos) < 6000) des.addScaledVector(_e.normalize(), 1.5); }
+    const b = u.escort;
+    if (b && b.alive && b.active) {   // escort station: 500 m behind, 450 m to the side, 300 m above the bomber
+      _e.set(-b.fdir.z, 0, b.fdir.x).multiplyScalar(u.idx % 2 ? 450 : -450).addScaledVector(b.fdir, -500).add(b.pos); _e.y += 300;
+      const ds = _e.distanceTo(u.pos);
+      if (ds > 700) des.copy(_e).sub(u.pos); else des.copy(_e).addScaledVector(b.fdir, 2500).sub(u.pos);
+      des.normalize(); nMax = 3; thr = ds > 1500 ? 0.8 : 0.35;
+    } else {
+      u.capA += dt * 0.05;
+      const c = u.cap; _e.set(c.x + Math.cos(u.capA) * 4000, 0, c.z + Math.sin(u.capA) * 4000);
+      des.copy(_e).sub(u.pos); des.y = 0; des.normalize();
+      des.y = clamp((Math.max(w.heightAt(u.pos.x, u.pos.z) + 1200, 2800) - u.pos.y) / 1500, -0.25, 0.25); nMax = 2.5; thr = 0.6;
+      if (safe && pOk) { _e.copy(u.pos).sub(w.RUNWAY.a); _e.y = 0; if (runwayDist(u.pos) < 6000) des.addScaledVector(_e.normalize(), 1.5); }
+    }
   } else if (u.ai === AI_ENG) {
     const tof = dist / 1000;
-    if (dist > 2000) des.copy(P.pos).addScaledVector(P.vel, 0.8).sub(u.pos);
-    else des.copy(P.pos).addScaledVector(P.vel, tof * D.lead).sub(u.pos);
-    des.normalize();
-    const closing = -rel.dot(_e.copy(P.vel).sub(u.vel)) / dist;
-    if (dist < 700 && closing > 50) thr = 0.15;
+    const closing = -rel.dot(_e.copy(TV).sub(u.vel)) / dist;
+    if (ace) {
+      // aspect: > 0 = we are behind the target. Far off its tail: lag pursuit (aim behind it: keeps energy, no overshoot);
+      // close and aligned: lead pursuit with the target's own turn (smoothed acceleration, player only)
+      const tvl = TV.length() || 1, aspect = rel.dot(TV) / (dist * tvl);
+      if (dist > 2500) des.copy(TP).addScaledVector(TV, 1.0).sub(u.pos);
+      else if (aspect < 0.45 || u.V < 205) des.copy(TP).addScaledVector(TV, -0.7).sub(u.pos);
+      else des.copy(TP).addScaledVector(TV, tof).addScaledVector(onW ? ZERO : pAcc, 0.5 * tof * tof).sub(u.pos);
+      des.normalize();
+      if (u.V < 215 && dist > 600) { des.y -= 0.2; nMax = Math.min(nMax, 4.5); }   // energy: unload below ~215 m/s
+      if (dist < 650 && closing > 45) thr = 0.3;
+    } else {
+      if (dist > 2000) des.copy(TP).addScaledVector(TV, 0.8).sub(u.pos);
+      else des.copy(TP).addScaledVector(TV, tof * D0.lead).sub(u.pos);
+      des.normalize();
+      if (dist < 700 && closing > 50) thr = 0.15;
+    }
   } else if (u.ai === AI_DEF) {
-    if ((u.jinkT -= dt) <= 0) { u.jinkT = rnd(1.5, 3); if (Math.random() < D.jink) u.side = -u.side; }
-    des.set(-rel.z, 0, rel.x).normalize().multiplyScalar(u.side);
-    des.y = agl > 1300 ? -0.35 : agl < 500 ? 0.3 : (u.V > 270 ? 0.25 : 0);
-    nMax = D.g + 1;
+    if ((u.jinkT -= dt) <= 0) { u.jinkT = ace ? rnd(0.9, 1.7) : rnd(1.5, 3); if (Math.random() < (ace ? 0.9 : D0.jink)) u.side = -u.side; }
+    des.set(-relP.z, 0, relP.x).normalize().multiplyScalar(u.side);
+    if (ace) {   // rolling scissors: reversals in and out of the vertical, slow down when the player is close behind
+      des.y = agl < 500 ? 0.35 : agl > 1300 ? -0.25 + 0.3 * u.side : 0.3 * u.side;
+      if (distP < 900) thr = 0.35;
+    } else des.y = agl > 1300 ? -0.35 : agl < 500 ? 0.3 : (u.V > 270 ? 0.25 : 0);
+    nMax = gMax + 1;
   } else {   // extend: unload, nose a little low, away from the player
-    des.copy(rel).negate(); des.y = 0; des.normalize(); des.y = agl > 800 ? -0.12 : 0.06; nMax = 3;
+    des.copy(relP).negate(); des.y = 0; des.normalize(); des.y = agl > 800 ? -0.12 : 0.06; nMax = 3;
   }
   des.normalize();
   flyStep(u, des, nMax, thr, dt);
@@ -629,37 +903,42 @@ function fighterStep(u, dt) {
   if (u.ai === AI_ENG || u.ai === AI_DEF) nEngaged++;
   if (u.burstCd > 0) u.burstCd -= dt;
   const tof = dist / 1000;
-  const aim = _e.copy(P.vel).sub(u.vel).multiplyScalar(tof).add(rel), cs = aim.dot(u.fdir) / aim.length();
-  const can = u.ai === AI_ENG && u.evadeT <= 0 && u.los && dist < 900 && dist > 80 && P.alive && pOk && !safe;
+  const aim = _e.copy(TV).sub(u.vel).multiplyScalar(tof).add(rel);
+  if (ace && !onW) aim.addScaledVector(pAcc, 0.5 * tof * tof);
+  const cs = aim.dot(u.fdir) / aim.length();
+  const can = u.ai === AI_ENG && u.evadeT <= 0 && u.overT <= 0 && u.los && dist < 900 && dist > 80 && (onW ? W.alive : P.alive) && pOk && !safe;
   if (u.burst > 0) {
     if (!can || cs < Math.cos(6 * DEG)) { u.burst = 0; u.rwr.guns = false; }
     else {
       u.burst -= dt; u.tracerT -= dt;
+      const om = onW ? 0.1 : pOmega, omK = ace ? 0.2 : 0.14;
       while (u.tracerT <= 0) {
         u.tracerT += 1 / 12;
         const off = Math.acos(Math.min(1, cs)) / (4 * DEG);
-        const pr = 0.3 * D.acc * clamp((900 - dist) / 700, 0.15, 1) / (1 + (pOmega / 0.14) ** 2) * clamp(1 - 0.6 * off, 0.3, 1);
+        const pr = 0.3 * acc * clamp((900 - dist) / 700, 0.15, 1) / (1 + (om / omK) ** 2) * clamp(1 - 0.6 * off, 0.3, 1);
         const hit = Math.random() < pr;
-        _f.copy(P.pos).addScaledVector(P.vel, tof);
+        _f.copy(TP).addScaledVector(TV, tof);
         if (!hit) _f.add(_r.set(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(8, 35)));
         _u.copy(u.pos).addScaledVector(u.fdir, 8);
-        fireTracer(_u, _f, tof, hit, Math.round(rnd(5, 8) * D.dmg), M.tracer, 'bandit gun');
+        fireTracer(_u, _f, tof, hit, Math.round(rnd(5, 8) * D0.dmg), M.tracer, ace ? 'ace gun' : 'bandit gun', onW);
         if (Math.random() < 0.3) ctx.audio.at?.(u.pos, 'impact', 0.45);
       }
     }
   } else if (can && cs > Math.cos(4 * DEG) && u.burstCd <= 0) {
-    u.burst = rnd(0.5, 0.9); u.tracerT = 0; u.burstCd = u.burst + rnd(1.6, 2.8) * D.cd; u.rwr.guns = true;
+    u.burst = rnd(0.5, 0.9) * (ace ? 1.3 : 1); u.tracerT = 0; u.burstCd = u.burst + rnd(1.6, 2.8) * cd; u.rwr.guns = !onW;
   }
-  // ---- missile (rare): from medium range with the player in front
+  // ---- missile (rare; aces more often and from closer in): from medium range with the player in front
   if (u.mslCd > 0) u.mslCd -= dt;
-  else if (u.ai === AI_ENG && u.los && pOk && !safe && dist > 2500 && dist < 7000 && rel.dot(u.fdir) / dist > 0.94) {
+  else if (!onW && u.ai === AI_ENG && u.los && pOk && !safe && dist > (ace ? 1800 : 2500) && dist < 7000 && rel.dot(u.fdir) / dist > (ace ? 0.9 : 0.94)) {
     _e.copy(u.pos).addScaledVector(u.fdir, 12).addScaledVector(u.upv, -2);
-    if (launchMissile(_e, u.vel)) { u.mslCd = rnd(25, 40) * D.cd; addFeed(`BANDIT ${u.idx} · FOX 2`); sayRadio('ALPENSCHILD: Raketenstart! Bandit feuert — abwehren!'); }
-    else u.mslCd = 6;
+    if (launchMissile(_e, u.vel)) {
+      u.mslCd = (ace ? rnd(14, 22) : rnd(25, 40)) * D0.cd; addFeed(`${unitName(u)} ${u.idx} · FOX 2`);
+      sayRadio(ace ? 'ALPENSCHILD: Das Ass feuert — Rakete in der Luft, abwehren!' : 'ALPENSCHILD: Raketenstart! Bandit feuert — abwehren!');
+    } else u.mslCd = 6;
   }
-  rwr(u, pOk && dist < 12000, u.ai === AI_ENG && dist < 6000 ? 'lock' : 'search');
+  rwr(u, pOk && distP < 12000, u.ai === AI_ENG && !onW && dist < 6000 ? 'lock' : 'search');
   orient(u, dt);
-  u.target.radius = RADIUS.fighter;
+  u.target.radius = RADIUS[u.kind];
 }
 // point-mass flight: rotate the velocity direction towards des with a G limit, simple energy equation, terrain + map limits
 function flyStep(u, des, nMax, thr, dt) {
@@ -721,6 +1000,138 @@ function fallStep(u, dt) {
 }
 
 // =====================================================================================================================
+// Bombers ("Bomberverband / Gunship-Eskorte")
+// =====================================================================================================================
+const ENG_POS = [new V3(-5.6, 1.15, 2.8), new V3(5.6, 1.15, 2.8)];
+function spawnBomber(wave, leg, slot) {
+  const u = freeUnit('bomber'); if (!u) return null;
+  const w = ctx.world;
+  u.idx = ++S.unitN.bomber;
+  activate(u, wave);
+  u.leg = leg; u.legI = 1; u.dropped = false;
+  const [ex, ez] = leg.pts[0], [nx, nz] = leg.pts[1];
+  _a.set(nx - ex, 0, nz - ez).normalize(); _b.set(-_a.z, 0, _a.x);
+  // loose formation: lead, then echelon 300 m back and 260 m to alternating sides (kept as a fixed offset on every waypoint)
+  const back = slot * 300, side = slot ? (slot % 2 ? 1 : -1) * 260 * Math.ceil(slot / 2) : 0;
+  u.off.copy(_b).multiplyScalar(side).addScaledVector(_a, -back);
+  u.pos.set(ex + u.off.x, 0, ez + u.off.z);
+  u.cruise = rnd(3300, 3700) + slot * 70;
+  u.pos.y = Math.max(u.cruise, w.heightAt(u.pos.x, u.pos.z) + 1500);
+  u.fdir.copy(_a); u.pfdir.copy(_a); u.upv.set(0, 1, 0); u.V = BOMBER_V; u.vel.copy(_a).multiplyScalar(BOMBER_V);
+  for (const t of u.tur) { t.burst = 0; t.burstCd = rnd(1, 3); t.tracerT = 0; }
+  u.smokeT = 0; u.slotN = 0;
+  u.g.quaternion.setFromUnitVectors(NEGZ, u.fdir);
+  rwr(u, true, 'search');
+  return u;
+}
+function bomberEscape(u) {
+  deactivate(u); S.escaped++;
+  addFeed(`BOMBER ${u.idx} ENTKOMMEN`);
+  sayRadio('ALPENSCHILD: Ein Bomber hat den Luftraum verlassen — der war zu viel.');
+  escortsEngage(u, true);
+}
+const dmgLevel = u => u.hp > HP.bomber * 0.65 ? 0 : u.hp > HP.bomber * 0.35 ? 1 : 2;
+function bomberStep(u, dt) {
+  if (!u.alive) { if (u.falling) bomberFall(u, dt); return; }
+  const w = ctx.world, h = w.heightAt, P = ctx.plane;
+  const wp = u.leg.pts[u.legI];
+  const tx = wp[0] + u.off.x, tz = wp[1] + u.off.z, dx = tx - u.pos.x, dz = tz - u.pos.z, dh = Math.hypot(dx, dz);
+  const last = u.legI === u.leg.pts.length - 1;
+  if (dh < 900) {
+    if (u.legI === 1 && !u.dropped) {
+      u.dropped = true; addFeed(`BOMBER ${u.idx} · ABWURF ${u.leg.site.toUpperCase()}`);
+      sayRadio(`ALPENSCHILD: Bomber über ${u.leg.site} — Abwurf! Abfangen, bevor er wieder draußen ist.`);
+    }
+    if (!last) u.legI++; else { bomberEscape(u); return; }
+  }
+  if (last && (Math.abs(u.pos.x) > w.WM / 2 - 500 || Math.abs(u.pos.z) > w.DM / 2 - 500)) { bomberEscape(u); return; }
+  // heading: ≤ 2°/s turns towards the waypoint
+  const yawNow = Math.atan2(u.fdir.x, -u.fdir.z), yawT = Math.atan2(dx, -dz);
+  let dy = yawT - yawNow; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+  const yaw = yawNow + clamp(dy, -0.035 * dt, 0.035 * dt);
+  const hx = Math.sin(yaw), hz = -Math.cos(yaw);
+  // altitude: cruise, at least 1.4 km above the terrain up to 4.5 km ahead, at most 3 km above the ground here
+  let gmax = h(u.pos.x, u.pos.z);
+  for (let k = 1; k <= 3; k++) gmax = Math.max(gmax, h(u.pos.x + hx * 1500 * k, u.pos.z + hz * 1500 * k));
+  const yT = Math.min(Math.max(u.cruise, gmax + 1400), Math.max(h(u.pos.x, u.pos.z) + 3000, gmax + 1400));
+  const lvl = dmgLevel(u);
+  const vy = clamp((yT - u.pos.y) * 0.04, -6, lvl === 2 ? 3 : 9);
+  u.V += (BOMBER_V * (lvl === 2 ? 0.85 : 1) - u.V) * Math.min(1, dt * 0.3);
+  u.pfdir.copy(u.fdir);
+  const hv = Math.sqrt(Math.max(1, u.V * u.V - vy * vy));
+  u.fdir.set(hx * hv, vy, hz * hv).normalize();
+  u.vel.copy(u.fdir).multiplyScalar(u.V); u.pos.addScaledVector(u.vel, dt);
+  orient(u, dt);
+  u.props[0].rotation.z += dt * (lvl === 2 ? 14 : 38); u.props[1].rotation.z -= dt * (lvl >= 1 ? 24 : 38);
+  engineFx(u, dt, lvl);
+  bomberGuns(u, dt);
+  const dP = u.pos.distanceTo(P.pos);
+  rwr(u, pOk && dP < 12000, u.tur[0].burst > 0 || u.tur[1].burst > 0 ? 'lock' : 'search');
+}
+// engine smoke (level 1: left engine) / fire (level 2: both); falling wreck: both burning
+function engineFx(u, dt, level) {
+  if (level <= 0 || (u.smokeT -= dt) > 0) return;
+  u.smokeT = 0.05 / partQ();
+  for (let i = 0; i < (level >= 2 ? 2 : 1); i++) {
+    _c.copy(ENG_POS[i]).applyQuaternion(u.g.quaternion).add(u.pos);
+    if (level >= 2) emit(_c.x, _c.y, _c.z, rnd(-2, 2), rnd(-2, 2), rnd(-2, 2), rnd(0.5, 0.9), 2.5, 7, 0.1, 0.09, 0.08, 0.9, 1, 0.3, 1.5, 0);
+    emit(_c.x, _c.y, _c.z, rnd(-1.5, 1.5), rnd(0, 2), rnd(-1.5, 1.5), rnd(4, 6.5), 3, rnd(14, 24), level >= 2 ? 0.07 : 0.16, level >= 2 ? 0.065 : 0.155, level >= 2 ? 0.06 : 0.15, 0.55, 0, 0, 1, 0.2);
+  }
+}
+function bomberFall(u, dt) {
+  const h = ctx.world.heightAt;
+  u.fv.y -= 9.81 * 0.7 * dt; u.fv.multiplyScalar(1 - dt * 0.04);
+  u.pos.addScaledVector(u.fv, dt); u.vel.copy(u.fv);
+  u.g.rotateZ(u.spin * dt); u.g.rotateX(-0.1 * dt);
+  u.props[0].rotation.z += dt * 5; u.props[1].rotation.z -= dt * 9;
+  engineFx(u, dt, 2);
+  if ((u.secT -= dt) <= 0) {   // secondary explosions along the burning airframe
+    u.secT = rnd(1.0, 2.6);
+    _a.set(rnd(-9, 9), rnd(-0.5, 2), rnd(-6, 10)).applyQuaternion(u.g.quaternion).add(u.pos); boom(_a, rnd(0.35, 0.6));
+  }
+  const g = h(u.pos.x, u.pos.z);
+  if (u.pos.y < g + 3) { u.pos.y = g + 3; boom(u.pos, 2.0, true); deactivate(u); }
+}
+// defensive turrets: dorsal (upper hemisphere) + tail (63° rear cone), tracer bursts within TURRET_R at the player or the wingman
+function turretArc(u, t, tp, gp) {
+  const R = TURRET_R * diff().range;
+  _c.copy(tp).sub(gp); const d = _c.length(); if (d > R || d < 30) return false;
+  _c.divideScalar(d).applyQuaternion(_q2.copy(u.g.quaternion).invert());
+  return t.arc === 'dorsal' ? _c.y > -0.1 : _c.z > 0.45;
+}
+function bomberGuns(u, dt) {
+  const P = ctx.plane, D = diff(), W = ctx.wingman, safe = runwayDist(P.pos) < SAFE_R;
+  for (const t of u.tur) {
+    if (t.burstCd > 0) t.burstCd -= dt;
+    _u.copy(t.off).applyQuaternion(u.g.quaternion).add(u.pos);
+    let tp = null, tv = null, tw = false;
+    if (pOk && !safe && P.alive && turretArc(u, t, P.pos, _u)) { tp = P.pos; tv = P.vel; }
+    else if (pOk && W?.alive && W.pos && turretArc(u, t, W.pos, _u)) { tp = W.pos; tv = W.vel || ZERO; tw = true; }
+    if (t.arc === 'dorsal' && tp) {   // turret yaw follows the target (bomber frame)
+      _c.copy(tp).sub(_u).applyQuaternion(_q2.copy(u.g.quaternion).invert());
+      u.turret.rotation.y = Math.atan2(-_c.x, -_c.z);
+    }
+    if (t.burst > 0) {
+      if (!tp) { t.burst = 0; continue; }
+      t.burst -= dt; t.tracerT -= dt; nFiring++;
+      const R = TURRET_R * D.range, dist = tp.distanceTo(_u), tof = dist / 850, om = tw ? 0.1 : pOmega;
+      while (t.tracerT <= 0) {
+        t.tracerT += 1 / 11;
+        const pr = 0.13 * D.acc * clamp((R - dist) / (R * 0.7), 0.1, 1) / (1 + (om / 0.18) ** 2);
+        const hit = Math.random() < pr;
+        _f.copy(tp).addScaledVector(tv, tof);
+        if (!hit) _f.add(_r.set(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(10, 45)));
+        fireTracer(_u, _f, tof, hit, Math.round(rnd(3, 6) * D.dmg), M.flakTracer, 'bomber gun', tw);
+      }
+      if (Math.random() < dt * 5) ctx.audio.at?.(u.pos, 'impact', 0.5);
+    } else if (tp && t.burstCd <= 0) {
+      t.burst = rnd(1.2, 2.2); t.tracerT = 0; t.burstCd = t.burst + rnd(1.4, 3) * D.cd;
+      if (!S.saidTurret && !tw) { S.saidTurret = true; sayRadio('EDELWEISS 1: Abwehrfeuer vom Bomber — Rücken- und Heckstand!'); }
+    }
+  }
+}
+
+// =====================================================================================================================
 // Attack helicopters
 // =====================================================================================================================
 const H_TRANSIT = 0, H_POP = 1, H_FIRE = 2, H_HIDE = 3;
@@ -734,7 +1145,7 @@ function spawnHeli(wave, routeKey) {
   routeDir(r, u.s, _a); u.yaw = Math.atan2(-_a.x * u.dir, -_a.z * u.dir);
   u.hState = H_TRANSIT; u.hT = 0; u.hCd = rnd(4, 10); u.salvo = 0; u.losT = rnd(0, 0.5); u.masked = true;
   removeTarget(u);   // terrain-masked until the player sees it
-  u.boss = false;
+  u.boss = false; u.hidden = nightHidden(u);
   return u;
 }
 function heliStep(u, dt) {
@@ -747,8 +1158,9 @@ function heliStep(u, dt) {
     u.losT = 0.3;
     u.los = P.alive && dist < 12000 && losClear(u.pos, P.pos, 4);
     u.masked = !(u.los || dist < 1500);
-    if (u.masked) removeTarget(u); else addTarget(u);
+    syncTarget(u);
   }
+  nightStep(u, dt);
   if (u.hCd > 0) u.hCd -= dt;
   u.hT += dt;
   const safe = runwayDist(P.pos) < SAFE_R;
@@ -773,7 +1185,7 @@ function heliStep(u, dt) {
     case H_FIRE:
       speedT = 0; climb = 70; faceP = true;
       u.salvoT -= dt;
-      if (u.salvo > 0 && u.salvoT <= 0) { fireRocket(u); u.salvo--; u.salvoT = 0.22; }
+      if (u.salvo > 0 && u.salvoT <= 0) { fireRocket(u); u.salvo--; u.salvoT = 0.22; reveal(u, REVEAL_T); }
       if (u.salvo <= 0 && u.salvoT <= -0.6) { u.hState = H_HIDE; u.hT = 0; u.hCd = rnd(12, 18) * D.cd; }
       break;
     case H_HIDE:
@@ -862,7 +1274,9 @@ function groundStep(u, dt) {
     }
     return;
   }
-  if (u.dish) u.dish.rotation.y += dt * (u.kind === 'radar' ? 1.3 : 2.4);
+  nightStep(u, dt);
+  if (u.dish) u.dish.rotation.y += dt * (u.kind === 'radar' || u.variant === 'radar' ? 1.3 : 2.4);
+  if (u.kind === 'aa') searchlightStep(u, dt);
   if (u.kind !== 'aa' && u.kind !== 'sam') return;
   const rel = _a.copy(P.pos).sub(u.pos), dist = rel.length();
   if ((u.losT -= dt) <= 0) { u.losT = 0.35; _b.copy(u.pos); _b.y += 4; u.los = pOk && dist < 9000 && losClear(_b, P.pos); }
@@ -883,7 +1297,7 @@ function groundStep(u, dt) {
         u.burst -= dt; u.tracerT -= dt; nFiring++;
         while (u.tracerT <= 0) {
           u.tracerT += 1 / 10;
-          const tof = dist / 900, pr = 0.1 * D.acc * D.flak * clamp((R - dist) / (R * 0.7), 0.1, 1) / (1 + (pOmega / 0.2) ** 2);
+          const tof = dist / 900, pr = 0.1 * D.acc * D.flak * slAcc(u) * clamp((R - dist) / (R * 0.7), 0.1, 1) / (1 + (pOmega / 0.2) ** 2);
           const hit = Math.random() < pr;
           _f.copy(P.pos).addScaledVector(P.vel, tof);
           if (!hit) _f.add(_r.set(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(12, 60)));
@@ -895,6 +1309,7 @@ function groundStep(u, dt) {
           }
         }
         if (Math.random() < dt * 6) ctx.audio.at?.(u.pos, 'impact', 0.6);
+        reveal(u, REVEAL_T);   // muzzle flashes give it away at night
       }
     } else if (can && u.burstCd <= 0) {
       u.burst = rnd(1.4, 2.4); u.tracerT = 0; u.burstCd = u.burst + rnd(1.5, 3.5) * D.cd;
@@ -902,7 +1317,9 @@ function groundStep(u, dt) {
     }
   } else if (u.kind === 'sam') {
     // launches only with the radar alive; turret slews towards the player
-    let radar = null; for (const x of pool.radar) if (x.active && x.alive && x.boss) radar = x;
+    let radar = null;
+    if (u.train) radar = u.train.radar?.alive ? u.train.radar : null;   // train SAM cars: guided by the radar car
+    else for (const x of pool.radar) if (x.active && x.alive && x.boss) radar = x;
     const yawW = Math.atan2(-rel.x, -rel.z); let ly = yawW - u.g.rotation.y; ly = Math.atan2(Math.sin(ly), Math.cos(ly));
     u.turret.rotation.y += clamp(Math.atan2(Math.sin(ly - u.turret.rotation.y), Math.cos(ly - u.turret.rotation.y)), -0.5 * dt, 0.5 * dt);
     if (u.mslCd > 0) u.mslCd -= dt;
@@ -910,7 +1327,10 @@ function groundStep(u, dt) {
     if (radar && u.los && !safe && P.alive && pOk && dist < 9000 * D.range && dist > 1500 && u.mslCd <= 0 && S.simT - S.lastSam > 9) {
       _b.copy(u.pos); _b.y += 6;
       _c.copy(rel).normalize().multiplyScalar(60); _c.y += 50;
-      if (launchMissile(_b, _c)) { u.mslCd = rnd(25, 40) * D.cd; S.lastSam = S.simT; addFeed('SAM · START'); sayRadio('ALPENSCHILD: SAM-Start aus der Stellung!'); }
+      if (launchMissile(_b, _c)) {
+        u.mslCd = rnd(25, 40) * D.cd; S.lastSam = S.simT; addFeed(u.train ? 'SAM-WAGEN · START' : 'SAM · START'); reveal(u, 8);
+        sayRadio(u.train ? 'ALPENSCHILD: SAM-Start vom Zug!' : 'ALPENSCHILD: SAM-Start aus der Stellung!');
+      }
       else u.mslCd = 5;
     }
   }
@@ -950,49 +1370,250 @@ function buildDecor() {
 }
 
 // =====================================================================================================================
+// Night rule (hidden ground units), flak searchlights
+// =====================================================================================================================
+// seen at night: lit by a parachute flare (ctx.illumFlares, other module; absent -> nothing lit) or close to the jet
+function seenAtNight(u, nf) {
+  try { if (ctx.illumFlares?.illuminates?.(u.pos)) return true; } catch (e) { /* defensive: foreign module */ }
+  const P = ctx.plane;
+  return !!(P?.alive && P.pos.distanceTo(u.pos) < NIGHT_VIS_R * (1 + (1 - nf) * 0.5));
+}
+// true if the unit is hidden right now (also starts / extends the reveal grace period when it is seen)
+function nightHidden(u) {
+  const nf = night();
+  if (nf <= NIGHT_ON || !u.alive) return false;
+  if (u.kind === 'heli' ? u.pos.y - ctx.world.heightAt(u.pos.x, u.pos.z) > HELI_LOW : !GROUND_KIND[u.kind]) return false;
+  if (seenAtNight(u, nf)) u.revealUntil = Math.max(u.revealUntil, S.simT + REVEAL_T);
+  return !(u.revealUntil > S.simT);
+}
+function reveal(u, secs) {
+  u.revealUntil = Math.max(u.revealUntil, S.simT + secs);
+  if (u.hidden) { u.hidden = false; syncTarget(u); }
+}
+function nightStep(u, dt) {
+  if (!u.alive || (u.nvT -= dt) > 0) return;
+  u.nvT = 0.25;
+  u.hidden = nightHidden(u); syncTarget(u);
+}
+// bombs.js only damages ctx.targets: a fresh crater next to a hidden unit still hurts it, and any blast reveals within 600 m
+function craterCheck() {
+  const cr = ctx.bombs?.craters; if (!cr) return;
+  for (const c of cr) {
+    if (!c.used || c.t > 0.5 || (c.cmbX === c.x && c.cmbZ === c.z)) continue;
+    c.cmbX = c.x; c.cmbZ = c.z;
+    for (const u of units) {
+      if (!u.active || !u.alive || !GROUND_KIND[u.kind]) continue;
+      const d = Math.hypot(u.pos.x - c.x, u.pos.z - c.z);
+      if (d < 600) { const wasHidden = u.hidden; reveal(u, 4); if (wasHidden && d < 80 + RADIUS[u.kind]) damage(u, 'bomb'); }
+    }
+  }
+}
+
+// ---- searchlights: one pooled additive cone per flak unit at night / dusk (never a THREE light)
+const beams = [];
+const SL_HALF = Math.atan(70 / 2600), SL_LOCK_R = 2500, SL_ON = 0.35, SL_TRACK = 0.7, SL_HOLD = 2.5;
+// the searchlight rule: it locks on when the target is inside the beam (within its length, 1.6 x the cone half-angle) or
+// within SL_LOCK_R of the lamp, with line of sight either way
+export function searchlightSees(origin, dir, target, los, len = 2600, half = SL_HALF) {
+  if (!los) return false;
+  const dx = target.x - origin.x, dy = target.y - origin.y, dz = target.z - origin.z, d = Math.hypot(dx, dy, dz);
+  if (d < SL_LOCK_R) return true;
+  if (d > len) return false;
+  return (dx * dir.x + dy * dir.y + dz * dir.z) / d > Math.cos(half * 1.6);
+}
+const slAcc = u => (u.sl?.lock ? 1.6 : night() > NIGHT_ON ? 0.6 : 1);   // flak accuracy factor at night
+function releaseBeam(u) {
+  if (!u.sl) return;
+  const b = u.sl.b; b.u = null; b.m.visible = false; b.lamp.visible = false; u.sl = null;
+}
+function searchlightStep(u, dt) {
+  const nf = night(), P = ctx.plane;
+  if (nf < SL_ON || !u.alive || !u.active || u.inTunnel) { releaseBeam(u); return; }
+  if (!u.sl) {
+    const b = beams.find(x => !x.u); if (!b) return;
+    b.u = u; b.m.visible = b.lamp.visible = true;
+    u.sl = { b, yaw: rnd(0, 6.28), pitch: rnd(0.6, 1.1), ph: rnd(0, 6.28), t: 0, lock: false, lockT: 0, dir: new V3(0, 1, 0), said: false };
+  }
+  const sl = u.sl; sl.t += dt;
+  const o = _g.copy(u.pos); o.y += 4.2;
+  if (pOk && P.alive && searchlightSees(o, sl.dir, P.pos, u.los)) sl.lockT = SL_HOLD; else sl.lockT -= dt;
+  sl.lock = sl.lockT > 0 && pOk && P.alive;
+  let yT, pT, rate;
+  if (sl.lock) {
+    _c.copy(P.pos).addScaledVector(P.vel, 0.25).sub(o);
+    yT = Math.atan2(_c.x, -_c.z); pT = Math.atan2(_c.y, Math.hypot(_c.x, _c.z)); rate = SL_TRACK;
+    if (!sl.said && !S.saidLight) { sl.said = S.saidLight = true; sayRadio('EDELWEISS 1: Scheinwerfer hat mich — die Flak schießt jetzt gezielt!'); }
+  } else {   // search: slow sweeping figure across the sky
+    yT = sl.yaw + 0.5; pT = 0.75 + 0.4 * Math.sin(sl.t * 0.31 + sl.ph); rate = 0.3;
+  }
+  let dy = yT - sl.yaw; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+  sl.yaw += clamp(dy, -rate * dt, rate * dt);
+  sl.pitch += clamp(clamp(pT, 0.12, 1.45) - sl.pitch, -rate * dt, rate * dt);
+  const cp = Math.cos(sl.pitch);
+  sl.dir.set(Math.sin(sl.yaw) * cp, Math.sin(sl.pitch), -Math.cos(sl.yaw) * cp);
+  const b = sl.b;
+  b.m.position.copy(o); b.m.quaternion.setFromUnitVectors(NEGZ, sl.dir);
+  b.m.material.color.setScalar(clamp((nf - SL_ON) / 0.3, 0, 1) * (sl.lock ? 1.35 : 1));
+  b.lamp.position.copy(o); b.lamp.scale.setScalar(5 + ctx.camera.position.distanceTo(o) * 0.002);
+}
+
+// =====================================================================================================================
+// Armoured train (boss): Unterinntalbahn, east map edge -> tunnel portal (TRAIN_LINE)
+// =====================================================================================================================
+let train = null;   // { route, s, v, vMax, alert, cars, loco, radar, escaped, warn, smokeT }
+function spawnTrain(wave) {
+  const r = routes.train, D = diff();
+  const T = { route: r, s: TRAIN_START, v: 8, vMax: 17 * D.n ** 0.6, alert: false, cars: [], loco: null, radar: null, escaped: false, warn: 0, smokeT: 0 };
+  TRAIN_CARS.forEach((role, i) => {
+    const kind = role === 'aa' ? 'aa' : role === 'sam' ? 'sam' : 'train', variant = kind === 'train' ? role : 'car';
+    const u = freeUnit(kind, variant); if (!u) return;
+    u.idx = ++S.unitN[kind];
+    activate(u, wave); u.train = T; u.ci = i; u.convoy = null; u.route = null; u.derail = 0; u.inTunnel = false;
+    u.burst = 0; u.burstCd = rnd(1, 3); u.mslCd = rnd(8, 16); u.losT = rnd(0, 0.4); u.vel.set(0, 0, 0); u.saidFlak = false;
+    if (kind === 'aa') u.turret.rotation.y = 0;
+    T.cars.push(u);
+    if (variant === 'loco') T.loco = u;
+    if (variant === 'radar') { T.radar = u; rwr(u, true, 'search'); }
+  });
+  placeTrain(T);
+  train = T;
+  return T;
+}
+function placeTrain(T) {
+  const r = T.route;
+  for (const u of T.cars) {
+    if (u.inTunnel || !u.active) continue;
+    const sc = Math.min(T.s - u.ci * TRAIN_GAP, r.L);
+    routeAt(r, sc, u.pos); routeDir(r, sc, _a);
+    const yaw = Math.atan2(-_a.x, -_a.z), fx = -Math.sin(yaw), fz = -Math.cos(yaw);
+    if (u.derail) { u.pos.x += -fz * u.derail * 2.2; u.pos.z += fx * u.derail * 2.2; }   // wreck: off the rails, keeled over
+    const x = u.pos.x, z = u.pos.z, hF = triHeight(x + fx * 7, z + fz * 7), hB = triHeight(x - fx * 7, z - fz * 7);
+    u.pos.y = Math.max(hF, hB, triHeight(x, z)) + 0.05;
+    u.g.rotation.set(Math.atan2(hF - hB, 14), yaw, u.derail * 0.38, 'YXZ');
+    u.vel.set(fx, 0, fz).multiplyScalar(u.derail ? 0 : T.v);
+  }
+}
+const trainLeft = T => Math.max(0, T.route.L - T.s);   // m to the tunnel portal (loco)
+function trainEscape(T) {
+  T.escaped = true; S.waveFailed = true;
+  for (const u of T.cars) if (u.active) deactivate(u);
+  addFeed('PANZERZUG ENTKOMMEN');
+  ctx.showMsg(poster('Zug entkommen', 'Welle verfehlt · kein Bonus'), 3.5);
+  sayRadio('ALPENSCHILD: Der Zug ist im Tunnel — Auftrag verfehlt. Wir machen weiter.');
+}
+function trainStep(T, dt) {
+  if (T.escaped) return;
+  const loco = T.loco, locoOk = !!(loco && loco.alive);
+  const vT = locoOk ? T.vMax * (T.alert ? 1.15 : 1) : 0;
+  T.v += clamp(vT - T.v, -1.1 * dt, 0.45 * dt);   // heavy train: slow to speed up; brakes to a stop without its loco
+  T.s += T.v * dt;
+  if (locoOk && T.s >= T.route.L) { trainEscape(T); return; }
+  for (const u of T.cars) {   // cars that pass the portal are gone into the tunnel
+    if (!u.active || u.inTunnel || T.s - u.ci * TRAIN_GAP < T.route.L) continue;
+    u.inTunnel = true; u.g.visible = false; removeTarget(u); rwr(u, false); releaseBeam(u);
+  }
+  placeTrain(T);
+  for (const u of T.cars) if (u.active && !u.inTunnel) {
+    groundStep(u, dt);
+    if (u.alive && u.hp < HP[u.kind] * 0.5 && Math.random() < dt * 6 * partQ())   // damaged car: smoke
+      emit(u.pos.x, u.pos.y + 3, u.pos.z, rnd(-1, 1), rnd(4, 7), rnd(-1, 1), rnd(5, 8), 3, rnd(18, 28), 0.14, 0.135, 0.13, 0.5, 0, 0, 0.3, 0.2);
+  }
+  // loco exhaust plume
+  if (locoOk && (T.smokeT -= dt) <= 0) {
+    T.smokeT = 0.09 / partQ();
+    _c.set(0, 5.4, 4.0).applyEuler(loco.g.rotation).add(loco.pos);
+    emit(_c.x, _c.y, _c.z, rnd(-0.6, 0.6), rnd(5, 8), rnd(-0.6, 0.6), rnd(4, 6), 1.5, rnd(10, 16), 0.09, 0.088, 0.085, 0.55, 0, 0, 0.4, 0.15);
+  }
+  // radio countdown
+  if (locoOk && T.v > 1) {
+    const tl = trainLeft(T) / T.v, marks = [120, 60, 30];
+    if (T.warn < marks.length && tl < marks[T.warn]) {
+      sayRadio(`ALPENSCHILD: Zug noch ${marks[T.warn] >= 60 ? marks[T.warn] / 60 + ' Minute' + (marks[T.warn] > 60 ? 'n' : '') : marks[T.warn] + ' Sekunden'} vor dem Tunnel — Lok stoppen!`);
+      T.warn++;
+    }
+  }
+  nEngaged += 0.3;
+}
+
+// =====================================================================================================================
 // Wave director
 // =====================================================================================================================
+// waveSpec(n) -> { boss: site|null, train, fighters (incl. aces), aces, helis: [routeKey], convoy, bombers, leg, escorts, night, region }
+//   boss every 4th wave, alternating: n % 8 == 4 armoured train, n % 8 == 0 radar/SAM complex
+//   bombers on n % 4 == 3 (wave 3, 7, 11, ...); night op on n % 5 == 0
 function waveSpec(n) {
-  const D = diff(), boss = n % 4 === 0;
+  const D = diff(), boss = n % 4 === 0, bomberWave = n % 4 === 3, nightOp = n % 5 === 0;
   const scale = k => Math.max(1, Math.round(k * D.n));
   const pick = (list, k) => list[(k + list.length * 10) % list.length];
+  const base = { boss: null, train: false, fighters: 0, aces: 0, helis: [], convoy: null, bombers: 0, leg: null, escorts: 0, night: nightOp, region: '' };
+  if (boss && n % 8 === 4) return { ...base, train: true, fighters: n >= 12 ? 2 : 1, aces: n >= 12 ? 1 : 0, region: 'Unterinntal' };
   if (boss) {
-    const site = BOSS_SITES[(n / 4 - 1) % BOSS_SITES.length];
-    return { boss: site, fighters: 2, helis: n >= 8 ? [pick(HELI_ROUTES, n)] : [], convoy: null, region: site.name };
+    const site = BOSS_SITES[(n / 8 - 1) % BOSS_SITES.length];
+    return { ...base, boss: site, fighters: 2, aces: n >= 16 ? 1 : 0, helis: n >= 8 ? [pick(HELI_ROUTES, n)] : [], region: site.name };
   }
-  if (n === 1) return { fighters: 1, helis: ['halltal', 'halltal'], convoy: null, region: 'Halltal' };
-  if (n === 2) return { fighters: 0, helis: ['gleirsch'], convoy: { route: 'gleirsch', n: 5 }, region: 'Gleirschtal' };
-  if (n === 3) return { fighters: scale(2), helis: ['wipptal', 'wipptal'], convoy: null, region: 'Nordkette' };
+  if (bomberWave) {
+    const leg = BOMBER_LEGS[((n - 3) / 4) % BOMBER_LEGS.length];
+    const bombers = clamp(Math.round((1 + n / 8) * D.n), 1, 3);
+    const escorts = clamp(Math.round((1 + n / 8) * D.n * 0.9), 1, D.maxAir);
+    return { ...base, bombers, leg, escorts, helis: n >= 11 ? [pick(HELI_ROUTES, n)] : [], region: leg.name };
+  }
+  if (n === 1) return { ...base, fighters: 1, helis: ['halltal', 'halltal'], region: 'Halltal' };
+  if (n === 2) return { ...base, helis: ['gleirsch'], convoy: { route: 'gleirsch', n: 5 }, region: 'Gleirschtal' };
   const helis = []; for (let i = 0; i < scale(2 + Math.floor(n / 5)); i++) helis.push(pick(HELI_ROUTES, n + i));
-  const cr = pick(CONVOY_ROUTES, n);
-  return { fighters: scale(1 + Math.floor(n / 3)), helis, convoy: n % 2 ? { route: cr, n: Math.min(6, 4 + Math.floor(n / 4)) } : null, region: n % 2 ? routes[cr].name : (n % 3 ? 'Nordkette' : 'Karwendel') };
+  const cr = pick(CONVOY_ROUTES, n), fighters = scale(1 + Math.floor(n / 3));
+  const aces = n >= 6 && n % 2 === 0 ? Math.min(fighters, n >= 14 && D.maxAir >= 3 ? 2 : 1) : 0;
+  return { ...base, fighters, aces, helis, convoy: n % 2 ? { route: cr, n: Math.min(6, 4 + Math.floor(n / 4)) } : null, region: n % 2 ? routes[cr].name : (n % 3 ? 'Nordkette' : 'Karwendel') };
+}
+// time of day for night ops (sky.js setTimeOfDay, loaded in init; absent -> the rule only applies if it is night anyway)
+let setTod = null;
+function startNight() {
+  if (night() > NIGHT_ON || !setTod) return false;
+  if (!S.nightForced) S.todPrev = ctx.timeOfDay?.index ?? 0;
+  try { setTod('blue', 8); S.nightForced = true; } catch (e) { return false; }
+  return true;
+}
+function endNight(secs = 8) {
+  if (!S.nightForced) return;
+  S.nightForced = false;
+  try { setTod?.(S.todPrev ?? 0, secs); } catch (e) { /* ignore */ }
 }
 function startWave(n) {
-  S.wave = n; S.phase = 'fight'; S.t = 0;
+  S.wave = n; S.phase = 'fight'; S.t = 0; S.waveFailed = false; S.saidEscort = false; S.saidTurret = false; S.saidLight = false;
   cleanup();
-  const sp = waveSpec(n), D = diff();
-  S.region = sp.region;
+  const sp = waveSpec(n);
+  S.region = sp.region; S.spec = sp;
+  if (sp.night) {
+    const forced = startNight();
+    sayRadio(`ALPENSCHILD: Nachteinsatz${forced ? ' — es wird dunkel' : ''}. Bodenziele nur unter Leuchtfallschirm (2) oder aus der Nähe sichtbar.`);
+  }
   if (sp.boss) spawnBoss(n, sp.boss);
+  if (sp.train) spawnTrain(n);
   if (sp.convoy) spawnConvoy(n, sp.convoy.route, sp.convoy.n);
   for (const k of sp.helis) spawnHeli(n, k);
-  S.fighterQueue = sp.fighters; S.fighterSpawnT = sp.boss ? 2 : 6;
-  ctx.showMsg(poster(`Welle ${n} · Feindkontakt ${sp.region}`, sp.boss ? 'Feindstellung mit Begleitschutz' : 'Übung Alpenschild'), 3.5);
+  const bombers = [];
+  for (let i = 0; i < sp.bombers; i++) { const b = spawnBomber(n, sp.leg, i); if (b) bombers.push(b); }
+  for (let i = 0; i < sp.escorts && bombers.length; i++) spawnFighter(n, null, 'ace', bombers[i % bombers.length]);
+  S.fighterQueue = sp.fighters; S.aceQueue = sp.aces; S.fighterSpawnT = sp.boss || sp.train ? 2 : 6;
+  const sub = sp.boss ? 'Feindstellung mit Begleitschutz' : sp.train ? 'Panzerzug · vor dem Tunnel stoppen' : sp.bombers ? 'Bomberverband mit Begleitschutz' : sp.night ? 'Nachteinsatz' : 'Übung Alpenschild';
+  ctx.showMsg(poster(`Welle ${n} · Feindkontakt ${sp.region}`, sub), 3.5);
   ctx.audio.tone(330, 660, 0.35, 0.08, 'square');
   // radio lines
   if (sp.boss) sayRadio(`ALPENSCHILD: Radar- und SAM-Stellung ${sp.boss.name} aktiv, Begleitjäger in der Luft — Stellung ausschalten!`);
-  if (sp.fighters) sayRadio(`ALPENSCHILD: ${sp.fighters === 1 ? 'Ein Bandit' : sp.fighters + ' Banditen'} aus Nord über dem Karwendel, Höhe ${Math.round(3 + Math.random() * 2)}000 — Edelweiss 1, abfangen.`);
+  if (sp.train) sayRadio(`ALPENSCHILD: Panzerzug auf der Unterinntalbahn Richtung Westen, Flak- und SAM-Wagen — vor dem Tunnel stoppen, Lok zuerst!`);
+  if (sp.bombers) sayRadio(`ALPENSCHILD: ${sp.bombers === 1 ? 'Ein Bomber' : sp.bombers + ' Bomber'} über dem ${sp.leg.name} Richtung ${sp.leg.site}, Begleitschutz ${sp.escorts === 1 ? 'ein Ass' : sp.escorts + ' Asse'} — abfangen!`);
+  if (sp.fighters) sayRadio(`ALPENSCHILD: ${sp.fighters === 1 ? 'Ein Bandit' : sp.fighters + ' Banditen'} aus Nord über dem Karwendel, Höhe ${Math.round(3 + Math.random() * 2)}000${sp.aces ? ', darunter ein Ass mit roter Nase' : ''} — Edelweiss 1, abfangen.`);
   if (sp.convoy) sayRadio(`ALPENSCHILD: Konvoi im ${routes[sp.convoy.route].name}, ${sp.convoy.n} Fahrzeuge mit Flugabwehr — Tiefangriff frei.`);
   if (sp.helis.length) sayRadio(`ALPENSCHILD: ${sp.helis.length} Kampfhubschrauber tief im ${routes[sp.helis[0]].name} — Augen auf die Hänge.`);
-  void D;
 }
 function waveLeft() {
   let n = S.fighterQueue;
-  for (const u of units) if (u.active && u.alive && u.wave === S.wave) n++;
+  for (const u of units) if (u.active && u.alive && u.wave === S.wave && !u.inTunnel) n++;
   return n;
 }
 function cleanup() {   // remove the dead of older waves (wrecks of the last wave stay)
   for (const u of units) if (u.active && (!u.alive && !u.falling) && u.wave < S.wave - 1) deactivate(u);
   for (let i = convoys.length - 1; i >= 0; i--) if (convoys[i].list.every(u => !u.active)) convoys.splice(i, 1);
+  if (train && train.cars.every(u => !u.active)) train = null;
   for (let i = ctx.targets.length - 1; i >= 0; i--) { const t = ctx.targets[i]; if (t.combat && !t.alive) { ctx.targets.splice(i, 1); for (const u of units) if (u.target === t) u.inTargets = false; } }
   if (!S.bossAlive && decor && !units.some(u => u.active && u.boss)) decor.visible = false;
 }
@@ -1005,16 +1626,25 @@ function director(dt) {
     if (S.t > 1.5) startWave(S.wave + 1);
   } else if (S.phase === 'fight') {
     if (S.fighterQueue > 0 && (S.fighterSpawnT -= dt) <= 0) {
-      let air = 0; for (const u of pool.fighter) if (u.active && u.alive) air++;
-      if (air < diff().maxAir) { const sp = waveSpec(S.wave); if (spawnFighter(S.wave, sp.boss || null)) S.fighterQueue--; }
+      let air = 0; for (const k of ['fighter', 'ace']) for (const u of pool[k]) if (u.active && u.alive) air++;
+      if (air < diff().maxAir) {
+        const kind = S.aceQueue > 0 ? 'ace' : 'fighter', sp = S.spec || waveSpec(S.wave);
+        if (spawnFighter(S.wave, sp.boss || null, kind)) { S.fighterQueue--; if (kind === 'ace') S.aceQueue--; }
+      }
       S.fighterSpawnT = rnd(4, 8);
     }
     if (S.t > 3 && waveLeft() === 0) {
-      S.phase = 'clear'; S.t = 0; S.wavesCleared = S.wave;
-      const bonus = 250 * S.wave; S.score += bonus;
+      S.phase = 'clear'; S.t = 0;
+      if (S.waveFailed) {   // train escaped: no bonus, no life lost, the director moves on
+        sayRadio('ALPENSCHILD: Welle verfehlt — kein Bonus. Neue Lage folgt.');
+      } else {
+        S.wavesCleared = S.wave;
+        const bonus = 250 * S.wave; S.score += bonus;
+        ctx.showMsg(poster(`Welle ${S.wave} geschafft`, `Bonus +${bonus} · nächste Welle in ${BREATHER} s`), 4);
+        sayRadio(`ALPENSCHILD: Luftraum ${S.region} frei. Gut gemacht, Edelweiss 1 — kurze Atempause.`);
+      }
       saveBest();
-      ctx.showMsg(poster(`Welle ${S.wave} geschafft`, `Bonus +${bonus} · nächste Welle in ${BREATHER} s`), 4);
-      sayRadio(`ALPENSCHILD: Luftraum ${S.region} frei. Gut gemacht, Edelweiss 1 — kurze Atempause.`);
+      if (S.nightForced) { endNight(8); sayRadio('ALPENSCHILD: Nachteinsatz beendet — es wird wieder hell.'); }
       if (P.alive) sayRadio('ALPENSCHILD: Aufmunitionieren in Innsbruck möglich — landen und anhalten.');
     }
   } else if (S.phase === 'clear') {
@@ -1034,8 +1664,9 @@ function startKillCam(u) {
   if (!S.killcam || cam.on || !P.alive || P.danger || S.over) return;
   if (P.pos.y - ctx.world.heightAt(P.pos.x, P.pos.z) < KILLCAM_AGL) return;
   cam.on = true; cam.t = 0; cam.u = u; cam.real = performance.now();
-  cam.off.copy(P.pos).sub(u.pos).normalize().multiplyScalar(110);
-  _a.crossVectors(cam.off, UP).normalize().multiplyScalar(55); cam.off.add(_a); cam.off.y += 35;
+  const ks = u.kind === 'bomber' ? 2 : 1;
+  cam.off.copy(P.pos).sub(u.pos).normalize().multiplyScalar(110 * ks);
+  _a.crossVectors(cam.off, UP).normalize().multiplyScalar(55 * ks); cam.off.add(_a); cam.off.y += 35 * ks;
   cam.pos.copy(u.pos).add(cam.off); cam.look.copy(u.pos);
   ctx.timeScale = KILLCAM_SCALE;
 }
@@ -1127,21 +1758,38 @@ function whereIs(list) {   // distance + compass direction from the jet to the n
   const a = (Math.atan2(best.pos.x - P.pos.x, -(best.pos.z - P.pos.z)) / DEG + 360) % 360;
   return bd < 1500 ? 'in der Nähe' : `${(bd / 1000).toFixed(bd < 10000 ? 1 : 0).replace('.', ',')} km ${COMPASS[Math.round(a / 45) % 8]}`;
 }
+function whereVis(list) {   // like whereIs, but night-hidden units do not give their position away
+  const vis = list.filter(u => !u.hidden);
+  if (!vis.length) return HIDDEN_HINT;
+  return whereIs(vis) + (vis.length < list.length ? ` · ${list.length - vis.length} versteckt (2: Leuchtfallschirm)` : '');
+}
+const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 function objectives() {
-  const live = units.filter(u => u.active && u.alive && u.wave === S.wave && !(u.kind === 'heli' && u.falling));
+  const live = units.filter(u => u.active && u.alive && u.wave === S.wave && !u.inTunnel && !(u.kind === 'heli' && u.falling));
   const of = f => live.filter(f), rows = [];
   const boss = of(u => u.boss);
   if (boss.length) {
     const radar = boss.filter(u => u.kind === 'radar').length, sam = boss.filter(u => u.kind === 'sam').length, aa = boss.filter(u => u.kind === 'aa').length;
     const parts = [radar && 'Radar', sam && `${sam} SAM`, aa && `${aa} Flak`].filter(Boolean).join(' · ');
-    rows.push([`Stellung ${S.region} zerstören`, `${parts} · ${whereIs(boss)}`, radar ? 'Radar zuerst (führt die SAMs) · Bombe V, Rakete X' : 'Bombe V, Rakete X, Kanone']);
+    rows.push([`Stellung ${S.region} zerstören`, `${parts} · ${whereVis(boss)}`, radar ? 'Radar zuerst (führt die SAMs) · Bombe V, Rakete X' : 'Bombe V, Rakete X, Kanone']);
   }
-  const ft = of(u => u.kind === 'fighter'), nf = ft.length + (S.fighterQueue || 0);
+  const tr = of(u => u.train);
+  if (tr.length && train) {
+    const lo = train.loco?.alive, left = trainLeft(train);
+    const eta = lo ? (train.v > 1 ? ` · Tunnel ${(left / 1000).toFixed(1).replace('.', ',')} km · ${mmss(left / train.v)}` : ' · fährt an') : ' · gestoppt';
+    rows.push([lo ? `Panzerzug stoppen: ${tr.length} Wagen` : `Liegengebliebenen Zug zerstören: ${tr.length} Wagen`, whereVis(tr) + eta,
+      lo ? 'Lok zuerst (stoppt den Zug) · Flakwagen, SAM-Wagen (Radarwagen führt)' : 'Bombe V, Rakete X, Kanone · Achtung Flakwagen']);
+  }
+  const bo = of(u => u.kind === 'bomber');
+  if (bo.length) rows.push([`${bo.length === 1 ? 'Bomber' : bo.length + ' Bomber'} abfangen → ${bo[0].leg?.site || ''}`, whereIs(bo), 'Abwehrstände oben + Heck (~1,5 km) · von vorn / unten angreifen · ~3 Raketen']);
+  const ac = of(u => u.kind === 'ace'), na = ac.length + (S.aceQueue || 0);
+  if (na) rows.push([`${na === 1 ? 'Ass' : na + ' Asse'} (rote Nase) abschießen`, ac.length ? whereIs(ac) + (ac.some(u => u.escort && u.ai === AI_CAP) ? ' · Begleitschutz' : '') : 'kommen aus Nord', 'klebt am Heck · Cobra (K) / hart bremsen → er schießt vorbei']);
+  const ft = of(u => u.kind === 'fighter'), nf = ft.length + Math.max(0, (S.fighterQueue || 0) - (S.aceQueue || 0));
   if (nf) rows.push([`${nf === 1 ? 'Bandit' : nf + ' Banditen'} abschießen`, ft.length ? whereIs(ft) : 'kommen aus Nord', 'Tab: Ziel wählen · X: Rakete · Leer: Kanone']);
   const he = of(u => u.kind === 'heli');
-  if (he.length) rows.push([`${he.length === 1 ? 'Hubschrauber' : he.length + ' Hubschrauber'} im ${he[0].route?.name || 'Tal'}`, whereIs(he), 'fliegen tief an den Hängen · Kanone oder Rakete']);
-  const cv = of(u => !u.boss && (u.kind === 'vehicle' || u.kind === 'aa'));
-  if (cv.length) rows.push([`Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`, whereIs(cv), 'Tiefangriff: Bombe V oder Kanone · Achtung Flak']);
+  if (he.length) rows.push([`${he.length === 1 ? 'Hubschrauber' : he.length + ' Hubschrauber'} im ${he[0].route?.name || 'Tal'}`, whereVis(he), 'fliegen tief an den Hängen · Kanone oder Rakete']);
+  const cv = of(u => !u.boss && !u.train && (u.kind === 'vehicle' || u.kind === 'aa'));
+  if (cv.length) rows.push([`Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`, whereVis(cv), 'Tiefangriff: Bombe V oder Kanone · Achtung Flak']);
   return rows;
 }
 function drawObjectives(hx, w, y0) {
@@ -1174,17 +1822,29 @@ function drawObjectives(hx, w, y0) {
 const DIAG = [[-0.707, -0.707], [0.707, -0.707], [-0.707, 0.707], [0.707, 0.707]];
 function drawMini(mx, toMini) {
   if (ctx.game.mode !== 'combat') return;
-  const red = ctx.hudStyle?.red || '#FF5A48', night = ctx.hudStyle?.night || '#0C1527';
+  const red = ctx.hudStyle?.red || '#FF5A48', night = ctx.hudStyle?.night || '#0C1527', cream = ctx.hudStyle?.cream || '#E6DCC4';
+  if (train && !train.escaped && train.cars.some(u => u.active && u.alive)) {   // train track ahead + tunnel portal
+    const r = routes.train, s0 = Math.max(0, train.s); mx.beginPath();
+    for (let s = s0; s <= r.L; s += 150) { routeAt(r, s, _sv); const [x, y] = toMini(_sv); if (s === s0) mx.moveTo(x, y); else mx.lineTo(x, y); }
+    mx.lineWidth = 1.5; mx.strokeStyle = red; mx.setLineDash([3, 3]); mx.stroke(); mx.setLineDash([]);
+    routeAt(r, r.L, _sv); const [tx, ty] = toMini(_sv); mx.beginPath(); mx.arc(tx, ty, 4, Math.PI, 0); mx.stroke();
+  }
   mx.lineWidth = 1.2; mx.strokeStyle = night;
   for (const u of units) {
     if (!u.active || !u.alive) continue;
-    if (u.kind === 'heli' && u.masked) continue;
+    if ((u.kind === 'heli' && u.masked) || u.hidden || u.inTunnel) continue;
     const [x, y] = toMini(u.pos);
     mx.fillStyle = red;
-    if (u.kind === 'fighter') {
+    if (JET(u.kind)) {
       mx.save(); mx.translate(x, y); mx.rotate(Math.atan2(u.vel.x, -u.vel.z));
-      mx.beginPath(); mx.moveTo(0, -6); mx.lineTo(5, 5); mx.lineTo(-5, 5); mx.closePath(); mx.fill(); mx.stroke(); mx.restore();
-    } else if (u.kind === 'heli') { mx.beginPath(); mx.arc(x, y, 3.5, 0, 7); mx.fill(); mx.stroke(); }
+      mx.beginPath(); mx.moveTo(0, -6); mx.lineTo(5, 5); mx.lineTo(-5, 5); mx.closePath(); mx.fill();
+      if (u.kind === 'ace') { mx.lineWidth = 2; mx.strokeStyle = cream; mx.stroke(); mx.lineWidth = 1.2; mx.strokeStyle = night; } else mx.stroke();
+      mx.restore();
+    } else if (u.kind === 'bomber') {   // big cross-shaped symbol (wing + fuselage)
+      mx.save(); mx.translate(x, y); mx.rotate(Math.atan2(u.vel.x, -u.vel.z));
+      mx.fillRect(-7, -2, 14, 3.5); mx.strokeRect(-7, -2, 14, 3.5); mx.fillRect(-1.6, -6, 3.2, 12); mx.strokeRect(-1.6, -6, 3.2, 12); mx.restore();
+    } else if (u.train) { mx.fillRect(x - 3, y - 1.8, 6, 3.6); mx.strokeRect(x - 3, y - 1.8, 6, 3.6); }
+    else if (u.kind === 'heli') { mx.beginPath(); mx.arc(x, y, 3.5, 0, 7); mx.fill(); mx.stroke(); }
     else { mx.fillRect(x - 2.5, y - 2.5, 5, 5); mx.strokeRect(x - 2.5, y - 2.5, 5, 5); }
   }
 }
@@ -1197,7 +1857,7 @@ function buildOverlay() {
   document.body.appendChild(overlay);
 }
 function showDebrief() {
-  const k = S.kills, rows = [['Bandits', k.fighter], ['Hubschrauber', k.heli], ['Fahrzeuge', k.vehicle], ['Flak', k.aa], ['SAM', k.sam], ['Radar', k.radar]];
+  const k = S.kills, rows = [['Bandits', k.fighter], ['Asse', k.ace], ['Bomber', k.bomber], ['Hubschrauber', k.heli], ['Fahrzeuge', k.vehicle + k.train], ['Flak', k.aa], ['SAM', k.sam], ['Radar', k.radar], ['Rotte', S.wingKills]];
   const gunAcc = S.gunRounds > 0 ? Math.round(100 * S.gunHits / S.gunRounds) : 0, mslAcc = S.mslFired > 0 ? Math.round(100 * Math.min(S.mslHits, S.mslFired) / S.mslFired) : 0;
   const best = S.score >= S.best && S.score > 0;
   const cell = (l, v) => `<div style="padding:4px 14px;border-left:1px solid rgba(201,164,92,.25)"><div style="font:700 10px/1.4 var(--disp);letter-spacing:.24em;color:var(--brass,#C9A45C);text-transform:uppercase">${l}</div><div style="font:800 26px/1 var(--disp)">${v}</div></div>`;
@@ -1206,7 +1866,7 @@ function showDebrief() {
     `<div style="padding:14px 22px 4px"><div style="font:900 52px/.92 var(--disp);text-transform:uppercase;letter-spacing:.02em">Einsatz beendet</div>` +
     `<div style="font:italic 400 19px var(--serif,serif);color:var(--amber,#FFC86B);margin-top:6px">Drei Maschinen verloren — Alarmrotte zurück nach Innsbruck.</div></div>` +
     `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell('Punkte', S.score.toLocaleString('de-AT'))}${cell('Bestwert', (best ? '★ ' : '') + S.best.toLocaleString('de-AT'))}${cell('Wellen', S.wavesCleared)}</div>` +
-    `<div style="display:grid;grid-template-columns:repeat(6,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
+    `<div style="display:grid;grid-template-columns:repeat(5,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
     `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell('Kanone', gunAcc + ' %')}${cell('Raketen', mslAcc + ' %')}${cell('Zeit', ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>` +
     `<div style="margin:12px 22px 0;font:700 13px var(--disp);letter-spacing:.24em;text-transform:uppercase;color:var(--muted,#A8987A)"><span style="border:1.5px solid currentColor;padding:2px 7px;border-radius:2px;color:var(--cream,#E6DCC4)">Esc</span> &nbsp;Menü</div>`;
 }
@@ -1217,6 +1877,7 @@ function showDebrief() {
 function resetAll(mode) {
   stopKillCam();
   for (const u of units) { u.boss = false; u.convoy = null; deactivate(u); }
+  train = null; endNight(0);
   for (let i = ctx.targets.length - 1; i >= 0; i--) if (ctx.targets[i].combat) ctx.targets.splice(i, 1);
   convoys.length = 0; feed.length = 0; radio.length = 0; radioCur = ''; radioT = 0;
   for (const t of tracers) { t.on = false; t.m.visible = false; }
@@ -1225,10 +1886,11 @@ function resetAll(mode) {
   for (const m of emsl) endMissile(m);
   if (decor) decor.visible = false;
   Object.assign(S, { wave: 0, phase: mode === 'combat' ? 'wait' : 'idle', t: 0, region: '', score: 0, losses: 0, over: false, overT: 0,
-    combo: 0, comboT: 0, lastKill: -1e9, sinceSpawn: 0, prevAlive: true, wavesCleared: 0, fighterQueue: 0, bossAlive: false, lastSam: -1e9,
+    combo: 0, comboT: 0, lastKill: -1e9, sinceSpawn: 0, prevAlive: true, wavesCleared: 0, fighterQueue: 0, aceQueue: 0, bossAlive: false, lastSam: -1e9,
+    wingKills: 0, escaped: 0, waveFailed: false, spec: null,
     gunRounds: 0, gunHits: 0, mslFired: 0, mslHits: 0, bmbDropped: 0, bmbHits: 0, marker: 0, intensity: 0, rearmed: true, health: 100 });
   for (const k in S.kills) S.kills[k] = 0;
-  S.unitN = { fighter: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0 };
+  S.unitN = { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 };
   mslPrev.fill(0); bmbPrev.fill(0);
   if (overlay) overlay.style.display = 'none';
   ctx.combatIntensity = 0;
@@ -1272,14 +1934,24 @@ function sim(dt) {
     if (pdOk) pOmega += (Math.acos(clamp(_a.dot(_pd), -1, 1)) / dt - pOmega) * (1 - Math.exp(-dt / 0.3));
     _pd.copy(_a); pdOk = true;
   } else pdOk = false;
+  // smoothed player acceleration (aces lead with the player's turn) + its deceleration along the flight path (overshoot cue)
+  if (P.alive && pvOk && dt > 0) {
+    _a.copy(P.vel).sub(_pv).divideScalar(dt); if (_a.lengthSq() > 1e4) _a.setLength(100);
+    pAcc.lerp(_a, 1 - Math.exp(-dt / 0.25));
+    const v = P.vel.length(); pDecel = v > 1 ? -pAcc.dot(P.vel) / v : 0;
+  } else { pAcc.set(0, 0, 0); pDecel = 0; }
+  _pv.copy(P.vel); pvOk = P.alive;
   if (P.alive) S.sinceSpawn += dt;
   pOk = P.alive && !P.onGround && S.sinceSpawn > GRACE && !S.over;
   nEngaged = 0; nFiring = 0;
   if (!S.over) director(dt);
-  for (const u of pool.fighter) if (u.active) fighterStep(u, dt);
+  for (const k of ['fighter', 'ace']) for (const u of pool[k]) if (u.active) fighterStep(u, dt);
+  for (const u of pool.bomber) if (u.active) bomberStep(u, dt);
   for (const u of pool.heli) if (u.active) heliStep(u, dt);
   for (const c of convoys) convoyStep(c, dt);
+  if (train) trainStep(train, dt);
   for (const k of ['aa', 'sam', 'radar']) for (const u of pool[k]) if (u.active && !u.convoy) groundStep(u, dt);
+  craterCheck();
   updateTracers(dt); updateRockets(dt); updateFlares(dt); updateEnemyMissiles(dt);
   void D;
 }
@@ -1287,13 +1959,16 @@ export async function init() {
   root = new THREE.Group(); root.name = 'combat'; ctx.scene.add(root);
   buildAssets(); buildRoutes(); buildDecor();
   for (let i = 0; i < 3; i++) makeUnit('fighter');
+  for (let i = 0; i < 3; i++) makeUnit('ace');
+  for (let i = 0; i < 3; i++) makeUnit('bomber');
+  for (const role of TRAIN_CARS) { if (role === 'aa' || role === 'sam') makeUnit(role, 'car'); else makeUnit('train', role); }
   for (let i = 0; i < 6; i++) makeUnit('heli');
   for (let i = 0; i < 10; i++) makeUnit('vehicle');
   for (let i = 0; i < 4; i++) makeUnit('aa');
   for (let i = 0; i < 3; i++) makeUnit('sam');
   makeUnit('radar');
   const trGeo = new THREE.BoxGeometry(0.4, 0.4, 18);
-  for (let i = 0; i < 96; i++) { const m = new THREE.Mesh(trGeo, M.tracer); m.visible = false; m.frustumCulled = false; root.add(m); tracers.push({ m, v: new V3(), hp: new V3(), on: false, age: 0, tof: 0, life: 0, hit: false, dmg: 0, src: '' }); }
+  for (let i = 0; i < 160; i++) { const m = new THREE.Mesh(trGeo, M.tracer); m.visible = false; m.frustumCulled = false; root.add(m); tracers.push({ m, v: new V3(), hp: new V3(), on: false, age: 0, tof: 0, life: 0, hit: false, dmg: 0, src: '' }); }
   const rkGeo = merge([cylZ(0.07, 0.07, 1.6, 6, 0, 0, 0), new THREE.ConeGeometry(0.07, 0.3, 6).rotateX(-Math.PI / 2).translate(0, 0, -0.95)]);
   for (let i = 0; i < 18; i++) {
     const m = new THREE.Mesh(rkGeo, M.dark); m.visible = false; root.add(m);
@@ -1309,9 +1984,16 @@ export async function init() {
     m.rwr = { pos: m.pos, vel: m.vel, kind: 'missile', state: 'launch' };
     emsl.push(m);
   }
+  // searchlight beams: pooled, built hidden (precompiled by main.js); one material each for its own intensity
+  for (let i = 0; i < 8; i++) {
+    const m = new THREE.Mesh(G.beam, M.beam.clone()); m.visible = false; m.frustumCulled = false; m.renderOrder = 2; root.add(m);
+    const lamp = new THREE.Sprite(M.flare); lamp.visible = false; root.add(lamp);
+    beams.push({ m, lamp, u: null });
+  }
+  try { const sky = await import('./sky.js'); setTod = typeof sky.setTimeOfDay === 'function' ? sky.setTimeOfDay : null; } catch (e) { setTod = null; }
   buildOverlay();
   try { S.best = +localStorage.getItem(LS_BEST) || 0; S.killcam = localStorage.getItem(LS_CAM) !== '0'; } catch (e) { /* ignore */ }
-  S.unitN = { fighter: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0 };
+  S.unitN = { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 };
   ctx.timeScale ??= 1;
   ctx.combatIntensity = 0;
   ctx.input.onPress(code => {
@@ -1335,9 +2017,21 @@ export async function init() {
     state: S, units, pool, routes, convoys, feed, ROUTES, BOSS_SITES, killCam: cam, tracers, rockets, emsl,
     missionText, startWave: n => { S.phase = 'fight'; startWave(n); }, setFast: n => { FAST = Math.max(1, n | 0); },
     killAll: (src = 'missile') => { for (const u of units) if (u.active && u.alive) damage(u, src, 999); },
-    spawnFighter: () => spawnFighter(S.wave || 1, null),
+    spawnFighter: (kind = 'fighter') => spawnFighter(S.wave || 1, null, kind),
+    // live, visible enemy air units (fighter, ace, bomber, heli) as their ctx.targets entries (array reused per call) - for wingman.js
+    enemyAir, waveSpec, isHidden: u => !!u.hidden, get train() { return train; }, beams,
   };
 }
+const _air = [];
+function enemyAir() {
+  _air.length = 0;
+  for (const u of units) if (u.active && u.alive && AIR_KIND[u.kind] && u.inTargets) _air.push(u.target);
+  return _air;
+}
+// unit-test hooks (node): internal functions / state
+export const _test = { S, units, pool, cam, waveSpec, startWave, damage, kill, nightHidden, nightStep, reveal, syncTarget, spawnFighter, spawnBomber,
+  spawnTrain, trainStep, trainLeft, searchlightSees, searchlightStep, fighterStep, bomberStep, enemyAir, sim, routes, get train() { return train; },
+  setNightSetter: f => { setTod = f; }, resetAll, beams };
 function missionText() {
   if (S.phase === 'idle') return '';
   const lives = Math.max(0, LIVES - S.losses);
@@ -1371,6 +2065,6 @@ export function update(dt, now) {
   intensity(dt);
   // distance culling of small ground units
   const cp = ctx.camera.position;
-  for (const u of units) if (u.active && u.kind !== 'fighter' && (u.alive || u.wreckT > 0 || u.falling)) u.g.visible = u.pos.distanceToSquared(cp) < 1.6e8;
+  for (const u of units) if (u.active && !u.inTunnel && !JET(u.kind) && u.kind !== 'bomber' && (u.alive || u.wreckT > 0 || u.falling)) u.g.visible = u.pos.distanceToSquared(cp) < 1.6e8;
   updateKillCam();
 }

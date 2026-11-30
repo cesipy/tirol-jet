@@ -3,6 +3,11 @@
 // Also: cannon impact effects (ctx.fx.impact) and the ejection sequence (ctx.eject).
 // All geometry is pooled; update() does no allocations.
 //
+// Supersonic shock cone: when Mach rises through 1.0 (makeBoomDetector from audio/mix.js with audio.js' parameters and gating,
+// so it fires on the same frame as ctx.audio's sonic boom) a white condensation bell pops out around the canopy / wing roots,
+// expands backwards and outwards and fades in ~0.8 s. Stronger low down and in humid weather (fog, rain, snow), weaker high up.
+// ctx.fx.shockCone(strength = 1, hold) triggers it by hand (debug / photo mode; hold = 0..1 freezes it at that phase).
+//
 // ctx.fx.impact(pos, surface)  surface 'ground' (dust + sparks), 'roof' (sparks + grey dust), 'water' (spray column + mist).
 //   Particles go through bombs.js' GPU ring buffer (ctx.bombs.emit); without bombs.js the legacy ctx.fx.explode is used.
 // ctx.eject = { phase: 'idle' | 'doomed' | 'ejected', t (s in this phase), window: EJECT_WINDOW, doom() → bool, eject() }
@@ -12,6 +17,7 @@
 //   No J within the window → ctx.crash('Shot down!') as before. The sequence ends at the respawn.
 import { ctx, THREE } from './ctx.js';
 import { setView } from './flight.js';
+import { makeBoomDetector } from './audio/mix.js';
 
 const N = 90, LIFE = 1.3;
 // wing tips, then canard tips (jet-local: right, up, back)
@@ -64,9 +70,11 @@ function warmExplodeProgram() {
 export async function init() {
   for (let i = 0; i < TIPS.length; i++) trails.push(makeTrail());
   ctx.fx.impact = impact;
+  ctx.fx.shockCone = triggerShock;
   warmExplodeProgram();
   initEject();
   const jet = ctx.jet; if (!jet) return;
+  initShock(jet);
   // over-wing condensation sheets (leading edge opaque → trailing edge clear)
   const tex = softTex();
   const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, color: 0xf4f8ff });
@@ -152,7 +160,9 @@ function updateTrail(tr, tipLocal, inten, dt, emit, plane, cam) {
 export function update(dt, now) {
   const p = ctx.plane, g = ctx.game, live = !!(g.mode && p.alive);
   if (!trails.length) return;
+  updateShock(dt);   // also while paused: a cone triggered in photo mode still plays / holds
   if (g.paused && g.mode) return;
+  if (shockWatch.step(p, g, dt)) triggerShock(shockStrength(p));
   updateEject(dt);
   const agl = live ? p.pos.y - ctx.world.heightAt(p.pos.x, p.pos.z) : 1e9;
   // vapour intensity: G and AoA driven; thinner air → less condensation; nothing on the ground
@@ -188,6 +198,138 @@ export function update(dt, now) {
   const useLight = lvl !== 'low' && ctx.jet?.visible !== false;
   light.position.copy(NOZZLE).applyQuaternion(p.q).add(p.pos);
   light.intensity = useLight ? ab * 260 * flick * (agl < 120 ? 1.5 : 1) : 0;
+}
+
+// =====================================================================================================================
+// Supersonic shock cone (Mach 1 crossing)
+// =====================================================================================================================
+// Same detection as audio.js' sonic boom: makeBoomDetector() (on 1.0, re-arm below 0.97), stepped only in a live, unpaused game,
+// not on the ground, with mach 0 for a dead plane, and reset on a teleport / respawn jump (> 64 m in one frame).
+export function makeShockWatch(det = makeBoomDetector()) {
+  let px = 0, py = 0, pz = 0, seen = false;
+  return {
+    det,
+    reset() { det.reset(); seen = false; },
+    step(p, game, dt) {
+      if (!p || !game?.mode || game.paused) return false;
+      const moved = Math.hypot(p.pos.x - px, p.pos.y - py, p.pos.z - pz); px = p.pos.x; py = p.pos.y; pz = p.pos.z;
+      if (!seen || moved > 400 * Math.max(dt, 0.016) * 10) det.reset();
+      seen = true;
+      return !p.onGround && det.step(p.alive !== false ? p.mach || 0 : 0);
+    },
+  };
+}
+const shockWatch = makeShockWatch();
+// visibility: the transonic cone's altitude fade (full below 2.5 km, gone by 8 km - a faint floor so the event still reads up high)
+// times humidity (weather.js: fog sea, rain, snow, overcast = moist; Föhn = dry)
+export function shockStrength(p, wx = ctx.weather?.state) {
+  const ss = THREE.MathUtils.smoothstep;
+  const alt = 0.12 + 0.88 * (1 - ss(p.pos.y, 2500, 8000));
+  let wet = 0.8;
+  if (wx) wet = Math.min(1.25, Math.max(0.45, 0.8 + 0.4 * Math.max(wx.fog || 0, wx.rain || 0, wx.snowfall || 0, wx.deckFog || 0) + 0.15 * (wx.grey || 0) - 0.3 * ss(wx.wFoehn ?? 1, 1, 3.2)));
+  return alt * wet;
+}
+const SHOCK_DUR = 0.85;
+// two shells: a narrow bell from the canopy, a wide one around the wing roots (jet-local z0 = start, len, r0 -> r1)
+const SHOCK_SHELLS = [{ z0: -3.6, len: 6.5, r0: 0.9, r1: 3.4, a: 0.7, d: 0.06 }, { z0: -0.6, len: 8.5, r0: 1.6, r1: 6.6, a: 1, d: 0 }];
+const SHOCK = { t: 99, s: 0, hold: -1, n: 0, meshes: [] };   // n = triggers so far (debug)
+const SHOCK_VS = /* glsl */`
+uniform float uT; uniform vec4 uShape;   // z0, len, r0, r1
+varying vec3 vN, vV; varying vec2 vUv;
+#include <common>
+#include <fog_pars_vertex>
+#include <logdepthbuf_pars_vertex>
+void main() {
+  // uv.x = angle around the axis, uv.y = 0 front .. 1 back. The bell expands outwards and stretches backwards with age.
+  float s = uv.y, e = 1.0 - (1.0 - uT) * (1.0 - uT);
+  float r = (uShape.z + (uShape.w - uShape.z) * (1.0 - pow(1.0 - s, 2.2))) * (1.0 + 0.55 * e + 0.25 * e * s);
+  float a = uv.x * 6.2831853;
+  vec3 p = vec3(cos(a) * r, sin(a) * r * 0.86, uShape.x + s * uShape.y * (1.0 + 0.6 * e) + 2.5 * e);
+  // outward normal of the surface of revolution (dr/dz slope)
+  float dr = (uShape.w - uShape.z) * 2.2 * pow(1.0 - s, 1.2) / (uShape.y * (1.0 + 0.6 * e));
+  vec3 nl = normalize(vec3(cos(a), sin(a) / 0.86, -dr));
+  vec4 wp = modelMatrix * vec4(p, 1.0);
+  vN = normalize(mat3(modelMatrix) * nl); vV = normalize(cameraPosition - wp.xyz); vUv = uv;
+  vec4 mvPosition = viewMatrix * wp;
+  gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
+  #include <fog_vertex>
+}`;
+const SHOCK_FS = /* glsl */`
+uniform float uA, uT, uSeed;
+varying vec3 vN, vV; varying vec2 vUv;
+#include <common>
+#include <fog_pars_fragment>
+#include <logdepthbuf_pars_fragment>
+float shkHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// value noise, periodic in x (period P cells: seamless around the cone)
+float shkNoise(vec2 p, float P) {
+  vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  float x0 = mod(i.x, P), x1 = mod(i.x + 1.0, P);
+  return mix(mix(shkHash(vec2(x0, i.y)), shkHash(vec2(x1, i.y)), f.x), mix(shkHash(vec2(x0, i.y + 1.0)), shkHash(vec2(x1, i.y + 1.0)), f.x), f.y);
+}
+void main() {
+  #include <logdepthbuf_fragment>
+  float s = vUv.y;
+  // thin shell: brighter where the view grazes it (fresnel), a faint veil face-on
+  float f = 1.0 - abs(dot(normalize(vN), normalize(vV)));
+  float rim = pow(f, 2.5) * 0.85 + 0.12;
+  // crisp shock front, wispy trailing edge that dissolves forward as the cone ages
+  float front = smoothstep(0.0, 0.06 + 0.25 * uT, s);
+  float back = 1.0 - smoothstep(0.25 - 0.15 * uT, 0.95 - 0.35 * uT, s);
+  // streamwise streaks + patchy noise (periodic around the axis: no seam)
+  vec2 q = vec2(vUv.x * 24.0, s * 3.0 - uT * 2.5 + uSeed);
+  float n = shkNoise(q, 24.0) * 0.6 + shkNoise(vec2(q.x * 2.0, q.y * 2.3 + 7.0), 48.0) * 0.4;
+  float a = uA * rim * front * back * smoothstep(0.15, 0.75, n + 0.25 - 0.35 * uT);
+#ifdef USE_FOG
+  vec3 c = atmAmbSky * 1.5 + atmSunCol * 0.85 + vec3(0.35);
+#else
+  vec3 c = vec3(1.2);
+#endif
+  c = min(c, vec3(1.3));   // stays below the bloom threshold: vapour, not a light
+  gl_FragColor = vec4(c, a);
+  #include <fog_fragment>
+  gl_FragColor = vec4(gl_FragColor.rgb * a, a);   // premultiplied
+}`;
+function initShock(jet) {
+  // unit lathe grid: uv only matters (the vertex shader builds the bell); 48 around x 16 along
+  const geo = new THREE.PlaneGeometry(1, 1, 48, 16);
+  const base = new THREE.ShaderMaterial({
+    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uA: { value: 0 }, uT: { value: 0 }, uSeed: { value: 0 }, uShape: { value: new THREE.Vector4() } }]),
+    vertexShader: SHOCK_VS, fragmentShader: SHOCK_FS, fog: true, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+  });
+  SHOCK_SHELLS.forEach((sh, i) => {
+    const mat = i ? base.clone() : base;
+    mat.uniforms.uShape.value.set(sh.z0, sh.len, sh.r0, sh.r1);
+    const m = new THREE.Mesh(geo, mat);
+    m.visible = false; m.frustumCulled = false; m.renderOrder = 4; m.name = 'fx-shock-cone';
+    m.userData.shell = sh;
+    jet.add(m); SHOCK.meshes.push(m);
+  });
+}
+function triggerShock(strength = 1, hold) {
+  SHOCK.s = Math.max(0, +strength || 0); SHOCK.t = 0; SHOCK.n++;
+  SHOCK.hold = typeof hold === 'number' ? THREE.MathUtils.clamp(hold, 0, 1) : hold === true ? 0.22 : -1;
+  for (const m of SHOCK.meshes) m.material.uniforms.uSeed.value = Math.random() * 50;
+  updateShock(0);
+}
+triggerShock.clear = () => { SHOCK.t = 99; SHOCK.hold = -1; updateShock(0); };
+triggerShock.state = SHOCK;
+function updateShock(dt) {
+  if (!SHOCK.meshes.length) return;
+  if (SHOCK.hold < 0) SHOCK.t += dt / SHOCK_DUR;
+  const t = SHOCK.hold >= 0 ? SHOCK.hold : SHOCK.t, on = t < 1 && SHOCK.s > 0;
+  for (const m of SHOCK.meshes) {
+    m.visible = on;
+    if (!on) continue;
+    const sh = m.userData.shell, tt = THREE.MathUtils.clamp((t - sh.d) / (1 - sh.d), 0, 1);
+    // pops in within ~50 ms, then fades (ease-out)
+    const env = t < sh.d ? 0 : THREE.MathUtils.smoothstep(tt, 0, 0.06) * Math.pow(1 - tt, 1.6);
+    const U = m.material.uniforms;
+    U.uT.value = tt; U.uA.value = Math.min(1.25, SHOCK.s) * sh.a * env * 0.72;
+  }
 }
 
 // =====================================================================================================================

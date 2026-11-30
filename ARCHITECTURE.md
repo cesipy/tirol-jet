@@ -130,3 +130,15 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 `targets` [{pos,vel,radius,alive,kind,hit(src)}] · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
 `render()` (replace for post-processing) · `onResize` [fn] · `warning()`→string · `spawnPlane(mode)` ·
 `showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet`.
+
+### Combat & stunt bundle (airshow.js, wingman.js, flight.js Cobra, combat.js waves)
+| feature | key | module / API |
+|---|---|---|
+| Red-white-red smoke (wing tips red, tail white, ~32 s persistent ribbons, lit by ATMOS + flare light, freezes in photo mode) | **1** | `airshow.js`: `ctx.illumFlares.smoke {on, toggle(), set(v, quiet)}`; one instanced ring-buffer draw call (double-sided) |
+| Parachute illumination flares (8 / sortie, ~20 s burn, 3 fixed PointLights assigned to the brightest flares) | **2** | `ctx.illumFlares {list, illuminates(pos), light(pos) → 0..1, drop(), stock, reset()}` |
+| Cobra / AoA override (FCS limiter off, ~90° AoA, post-stall braking, auto-recovery on release; ~250–700 km/h, gear up, ≤ 4 s) | hold **K** | `flight.js`: `controls.cobra`, `plane.cobra {active, aoa, t, rec, block, latch}`; HUD cue via hudHooks |
+| Photomesh prototype toggle (moved from K) | **0** | `photomesh.js` |
+| Mach-1 shock cone (same detector as the sonic boom) | – | `effects.js`: `ctx.fx.shockCone(strength, hold)`, `.clear()`, `.state` |
+| Bomb impacts → blast.js (one call per GP impact, one per cluster pattern; legacy visuals only as fallback) | – | `bombs.js` |
+| Bomber/gunship escort waves (n % 4 == 3), Ace bandits, armoured-train boss on the Unterinntalbahn (n % 8 == 4, escapes into a tunnel), night ops (every 5th wave: ground units hidden unless flare-lit / < 1.2 km / firing), flak searchlights (8 pooled cones, nightFactor ≥ 0.35) | – | `combat.js`: `ctx.combat.{enemyAir(), waveSpec(n), isHidden(u), train, beams}`; rail polyline from `tools/build_rail.py` (OSM) |
+| Wingman "Falke 2" (Luftkampf only, loose formation, own gun/missiles, not in ctx.targets) | – | `wingman.js`: `ctx.wingman {pos, vel, alive, hp, hit(dmg), callsign, state}`; kills via `target.hit('wingman', dmg)` → kill feed ROTTE, 50 % score |

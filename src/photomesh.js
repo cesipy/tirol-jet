@@ -23,7 +23,7 @@
 //    correction, normals, AO, footprint raster, RTIN, attributes) runs in 2 workers; the main thread only uploads (≤ 1 tile
 //    per frame, time-budgeted) and animates fades. Triangle budget: 'high' 1.5 M, 'medium' 0.7 M, 'low' off.
 //    Hidden-tile LRU; tiles are re-requested from the HTTP cache otherwise.
-// Toggle: key K, or URL ?photomesh=1 (default OFF). ?pmdebug tints tiles by LOD (red L0, green L1, blue L2).
+// Toggle: key 0 (Digit0; K is the Cobra manoeuvre in flight.js), or URL ?photomesh=1 (default OFF). ?pmdebug tints tiles by LOD (red L0, green L1, blue L2).
 import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
 
@@ -816,7 +816,7 @@ export async function init() {
     enabled: false, stats, covers: (x, z) => coverAt(x, z) > 0.5, coverAt, toggle: () => setEnabled(!enabled), setEnabled,
     patchMaterial, uniforms: PM_U, glsl: { pars: PM_GLSL_PARS, discard: PM_GLSL_DISCARD }, tiles, group, CONFIG,
   };
-  ctx.input.onPress(code => { if (code === 'KeyK') setEnabled(!enabled); });
+  ctx.input.onPress(code => { if (code === 'Digit0') setEnabled(!enabled); });
   ctx.onQualityChange?.push(() => {
     const was = level; applyQuality();
     if (was !== level && grid) { if (!cfg && enabled) setEnabled(false, true); else evaluate(); }

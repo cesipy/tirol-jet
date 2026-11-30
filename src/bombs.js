@@ -11,6 +11,9 @@
 // so cannon / missiles can damage them too. Destroyed sites stay as burnt wreckage with a smoke column.
 // Bombs never destroy the real buildings (buildings.js, collisions unchanged) — craters go on the terrain; scorch areas,
 // fires, burnt trees and cosmetic soot / blown windows on houses come from damage.js (ctx.damage.blast).
+// Explosion visuals (fireball, smoke, debris, flash, ground shock, camera shake) come from blast.js (ctx.blast): one call per GP
+// impact (kind 'he'), one call per cluster pattern (kind 'cluster' with the predicted bomblet points). bombs.js keeps the sound,
+// craters, damage and target hits, and falls back to its own (older) visuals + shake when blast.js is not loaded.
 //
 // Debug / screenshots:  ?autobomb[=siteIndex]  drops a stick of test bombs onto a site ~1 s after the start,
 //                       &bombcam               parks the camera near that site,
@@ -71,6 +74,7 @@ const sites = [], bombs = [], craters = [], debris = [], sprites = [], shakes = 
 let craterIdx = 0, spriteIdx = 0, debrisIdx = 0;
 const ccip = { valid: false, p: new V3(), t: 0, onTarget: null, radius: FULL_R, mode: 'GP' };
 let mode = 'GP';   // 'GP' | 'CLU' (key N)
+let cluSeq = 0;   // dispenser id (bomblets of one pattern share it)
 const subs = [], clusters = [];   // bomblets in flight; open dispensers waiting for their first bomblet impact (one damage.js blast each)
 const railBombs = [];
 let siteGroup, fxGroup;
@@ -533,6 +537,7 @@ const _sa = new V3();
 function burstCluster(b) {
   b.alive = false; b.g.visible = false;
   const remain = Math.max(0.5, b.tti - b.t), n = 12 + Math.floor(Math.random() * 5), nf = night();
+  cluSeq++;
   // the dispenser opens: small flash, grey puff, a crack
   fxSprite(b.pos, 'flash', 16 * (1 + 0.5 * nf), 0.18);
   for (let i = 0; i < 16; i++) {
@@ -546,7 +551,7 @@ function burstCluster(b) {
     const a = (i + rnd(-0.35, 0.35)) / n * 6.2832, r = CLU_R * Math.sqrt(rnd(0.06, 1));
     s.pos.copy(b.pos); s.vel.copy(b.vel);
     s.vel.x += Math.cos(a) * r / remain; s.vel.z += Math.sin(a) * r / remain; s.vel.y += rnd(-2, 2);
-    s.alive = true; s.t = 0; s.snd = i % 2 === 0; s.m.visible = true; s.m.position.copy(s.pos);
+    s.alive = true; s.t = 0; s.snd = i % 2 === 0; s.m.visible = true; s.m.position.copy(s.pos); s.cid = cluSeq; s.fx = false;
     s.w.set(rnd(-9, 9), rnd(-9, 9), rnd(-9, 9));
   }
   clusters.push({ p: b.impact.clone(), done: false });
@@ -563,17 +568,60 @@ function updateSubs(dt) {
     const h0 = _sa.y - groundAt(_sa.x, _sa.z), h1 = s.pos.y - g, f = h0 > 0 ? h0 / (h0 - h1) : 0;
     s.pos.lerpVectors(_sa, s.pos, f); s.pos.y = groundAt(s.pos.x, s.pos.z);
     s.alive = false; s.m.visible = false;
-    subDetonate(s.pos, s.snd);
+    subDetonate(s);
   }
 }
-// one bomblet: small fireball, dirt spurt, sparks, a ~9 m crater, graded damage close by
-function subDetonate(p, sound) {
-  const nf = night();
+// Predicted landing points of a pattern: the first bomblet that lands calls ctx.blast ONCE with the landing points of all
+// bomblets of its dispenser (this one + the ones still falling, integrated ahead like updateSubs) and the spread of their landing
+// times, so blast.js ripples the pops over the pattern; the others only make their crater / sound / damage when they land.
+const PTS = Array.from({ length: 64 }, () => ({ x: 0, y: 0, z: 0 })), _pts = [], _cpP = new V3(), _cpV = new V3(), _ctr = new V3();
+function clusterPlan(s) {
+  _pts.length = 0; _ctr.set(0, 0, 0);
+  let tMax = 0;
+  const add = (x, y, z) => { const o = PTS[_pts.length]; o.x = x; o.y = y; o.z = z; _pts.push(o); _ctr.x += x; _ctr.y += y; _ctr.z += z; };
+  add(s.pos.x, s.pos.y, s.pos.z); s.fx = true;
+  for (const o of subs) {
+    if (!o.alive || o.cid !== s.cid || _pts.length >= PTS.length) continue;
+    _cpP.copy(o.pos); _cpV.copy(o.vel);
+    let t = 0;
+    while (t < 8 && _cpP.y > groundAt(_cpP.x, _cpP.z)) { _cpV.addScaledVector(bombAccel(_cpV.x, _cpV.y, _cpV.z, _cpP.y), SIM_H); _cpP.addScaledVector(_cpV, SIM_H); t += SIM_H; }
+    add(_cpP.x, groundAt(_cpP.x, _cpP.z), _cpP.z); o.fx = true;
+    if (t > tMax) tMax = t;
+  }
+  _ctr.multiplyScalar(1 / _pts.length);
+  return { points: _pts, centre: _ctr, spread: clamp(tMax, 0.12, 1.2) };
+}
+// one bomblet: a ~9 m crater, graded damage close by; visuals from blast.js (one pattern call) or the legacy fallback
+function subDetonate(s) {
+  const p = s.pos, sound = s.snd;
   // the first bomblet of a pattern triggers one area blast in damage.js (scorch, fires, trees) instead of 16 small ones
   for (let i = clusters.length - 1; i >= 0; i--) {
     const c = clusters[i];
     if (Math.hypot(c.p.x - p.x, c.p.z - p.z) < CLU_R * 1.6) { ctx.damage?.blast?.(c.p, CLU_R * 1.15, 0.45); clusters.splice(i, 1); break; }
   }
+  let covered = !!s.fx;
+  if (!covered && typeof ctx.blast === 'function') {
+    const plan = clusterPlan(s), surf = surfaceAt(ctx, p.x, p.y, p.z, triHeight, _surf);
+    covered = blastOrFallback(ctx, plan.centre, clusterBlastOpts(plan.points, plan.spread, surf), null) >= 0;
+    if (!covered) for (const o of subs) if (o.cid === s.cid) o.fx = false;
+  }
+  if (!covered) legacySubFx(p);
+  addCrater(p.x, p.z, rnd(10, 12.5));   // ~8-9 m bomblet craters
+  if (sound) ctx.audio.at?.(p, 'secondary', 0.5);
+  for (const s of sites) {
+    if (!s.alive || !s.active) continue;
+    const d = p.distanceTo(s.center);
+    if (d < SUB_R) damageSite(s, 'bomb', SUB_DMG * (1 - 0.6 * d / SUB_R));
+  }
+  for (let i = ctx.targets.length - 1; i >= 0; i--) {
+    const tg = ctx.targets[i];
+    if (!tg || !tg.alive || tg.kind === 'ground' || tg.kind === 'flare') continue;
+    if (tg.pos.distanceTo(p) < SUB_HIT_R + (tg.radius || 0)) tg.hit('bomb');
+  }
+}
+// legacy bomblet visuals + shake (only without blast.js)
+function legacySubFx(p) {
+  const nf = night();
   _e.copy(p); _e.y += 5;
   fxSprite(_e, 'flash', 26 * (1 + 0.5 * nf), 0.2);
   for (let i = 0; i < 12; i++) {
@@ -590,20 +638,8 @@ function subDetonate(p, sound) {
     emit(p.x, p.y + 1, p.z, _d.x, _d.y, _d.z, rnd(0.6, 1.4), 1.6, 0.9, 0.3, 0.12, 0.05, 1, 1, 4, 0.6, -9.8);
   }
   emit(p.x, p.y + 4, p.z, rnd(-1, 1), rnd(2, 5), rnd(-1, 1), rnd(7, 11), 8, rnd(24, 34), 0.2, 0.19, 0.18, 0.45, 0, 0, 0.3, 0.25);
-  addCrater(p.x, p.z, rnd(10, 12.5));   // ~8-9 m bomblet craters
-  if (sound) ctx.audio.at?.(p, 'secondary', 0.5);
   const dist = ctx.camera.position.distanceTo(p);
   if (dist < 900) shakes.push({ t: -dist / 340 * 0.6, amp: 0.8 * (1 - dist / 900) ** 2 });
-  for (const s of sites) {
-    if (!s.alive || !s.active) continue;
-    const d = p.distanceTo(s.center);
-    if (d < SUB_R) damageSite(s, 'bomb', SUB_DMG * (1 - 0.6 * d / SUB_R));
-  }
-  for (let i = ctx.targets.length - 1; i >= 0; i--) {
-    const tg = ctx.targets[i];
-    if (!tg || !tg.alive || tg.kind === 'ground' || tg.kind === 'flare') continue;
-    if (tg.pos.distanceTo(p) < SUB_HIT_R + (tg.radius || 0)) tg.hit('bomb');
-  }
 }
 function setMode(m) {
   mode = m === 'CLU' ? 'CLU' : 'GP';
@@ -612,10 +648,42 @@ function setMode(m) {
 }
 
 // =====================================================================
-// Explosion + aftermath
+// blast.js wiring (pure helpers, exported for tests/unit/blast_wiring.test.mjs)
 // =====================================================================
-function detonate(p, scale, spd = 250) {
-  const nf = night(), cam = ctx.camera.position, dist = cam.distanceTo(p), k = scale * BLAST_VIS;
+const SUB_E = 0.15;   // blast.js energy of one bomblet (1 = Mk-82)
+// impact surface: roof (building top under the point), water (ctx.water), terrain normal from the rendered triangles (hFn)
+export function surfaceAt(c, x, y, z, hFn, out = {}) {
+  const g = hFn(x, z), top = c.buildingTopAt ? c.buildingTopAt(x, z) : -Infinity;
+  const onRoof = top > g + 0.5 && Math.abs(y - top) < 1.5;
+  const onWater = !onRoof && !!c.water?.isWater?.(x, z);
+  const n = out.normal || (out.normal = { x: 0, y: 1, z: 0 });
+  if (onRoof || onWater) { n.x = 0; n.y = 1; n.z = 0; }
+  else {
+    const gx = (hFn(x + 3, z) - hFn(x - 3, z)) / 6, gz = (hFn(x, z + 3) - hFn(x, z - 3)) / 6, l = Math.hypot(gx, 1, gz);
+    n.x = -gx / l; n.y = 1 / l; n.z = -gz / l;
+  }
+  out.onRoof = onRoof; out.onWater = onWater;
+  return out;
+}
+// ctx.blast(pos, opt) when blast.js is loaded -> shock delay (s); else (or if it throws) run the fallback and return -1
+export function blastOrFallback(c, pos, opt, fallback) {
+  if (typeof c.blast === 'function') {
+    try { const d = c.blast(pos, opt); return d >= 0 ? d : 0; } catch (e) { console.warn('[bombs] ctx.blast failed, legacy visuals', e); }
+  }
+  fallback?.();
+  return -1;
+}
+// GP bomb (scale 1 = Mk-82; 0.5 = a cluster dispenser that hit the ground unopened). sound: false = bombs.js plays it.
+export const gpBlastOpts = (scale, surf, delay) =>
+  ({ kind: 'he', energy: scale, onWater: surf.onWater, onRoof: surf.onRoof, normal: surf.normal, delay, sound: false });
+// whole cluster pattern in one call: landing points + ripple spread (blast.js pops each point after rnd(0, spread) s)
+export const clusterBlastOpts = (points, spread, surf) =>
+  ({ kind: 'cluster', energy: SUB_E, points, count: points.length, radius: CLU_R, spread, onWater: surf.onWater, onRoof: surf.onRoof, normal: surf.normal, sound: false });
+const _surf = { onRoof: false, onWater: false, normal: { x: 0, y: 1, z: 0 } };
+
+// legacy GP visuals + shake (only without blast.js)
+function legacyBlastFx(p, scale, dist, delay) {
+  const nf = night(), k = scale * BLAST_VIS;
   _e.copy(p); _e.y += 3 + 20 * k;
   fxSprite(_e, 'flash', 85 * k * (1 + 0.5 * nf), 0.32);
   groundRing(p, 300 * k, 1.3);
@@ -646,11 +714,15 @@ function detonate(p, scale, spd = 250) {
     emit(p.x, p.y + 2, p.z, _d.x, _d.y, _d.z, rnd(1, 2.4), 2.2, 1.2, 0.3, 0.12, 0.05, 1, 1, 4, 0.6, -9.8);
   }
   throwDebris(p, Math.round(14 * partQ), 60, true);
-  // crater: diameter 24-44 m with the impact energy (k·v², reference 250 m/s → ~34 m); always on the ground (roofs stay intact)
-  const crD = clamp(20 + 14 * scale * (spd / 250) ** 2, 24, 44) * rnd(0.92, 1.08);
-  addCrater(p.x, p.z, crD / 0.75);
-  ctx.damage?.blast?.(p, MAX_R * scale, scale);   // damage.js: scorch area, ground / roof fires, burnt trees + houses
-  // sound (delayed by distance; spatial engine if present) + camera shake when close
+  if (dist < SHAKE_RANGE) shakes.push({ t: -delay * 0.6, amp: 4.4 * scale * (1 - dist / SHAKE_RANGE) ** 2 + (dist < 400 ? 3 * scale * (1 - dist / 400) : 0) });
+}
+
+// =====================================================================
+// Explosion + aftermath
+// =====================================================================
+function detonate(p, scale, spd = 250) {
+  const dist = ctx.camera.position.distanceTo(p);
+  // sound first (delayed by distance; spatial engine if present): its delay also times blast.js' shock / camera shake
   let delay = ctx.audio.at ? ctx.audio.at(p, 'bomb', scale) : -1;
   if (!ctx.audio.at) {
     const vol = Math.max(0.03, Math.min(1, 1.25 / (1 + dist / 600)));
@@ -662,7 +734,13 @@ function detonate(p, scale, spd = 250) {
     if (delay > 0.15) setTimeout(snd, delay * 1000); else snd();
   }
   if (!(delay >= 0)) delay = Math.min(dist / 340, 6);
-  if (dist < SHAKE_RANGE) shakes.push({ t: -delay * 0.6, amp: 4.4 * scale * (1 - dist / SHAKE_RANGE) ** 2 + (dist < 400 ? 3 * scale * (1 - dist / 400) : 0) });
+  // visuals: blast.js (fireball, smoke column, debris, flash, ground shock, shake), else the legacy particles
+  const surf = surfaceAt(ctx, p.x, p.y, p.z, triHeight, _surf);
+  blastOrFallback(ctx, p, gpBlastOpts(scale, surf, delay), () => legacyBlastFx(p, scale, dist, delay));
+  // crater: diameter 24-44 m with the impact energy (k·v², reference 250 m/s → ~34 m); always on the ground (roofs stay intact)
+  const crD = clamp(20 + 14 * scale * (spd / 250) ** 2, 24, 44) * rnd(0.92, 1.08);
+  addCrater(p.x, p.z, crD / 0.75);
+  ctx.damage?.blast?.(p, MAX_R * scale, scale);   // damage.js: scorch area, ground / roof fires, burnt trees + houses
   // damage: target sites get graded damage, other targets (drones, balloons) a hit when close
   for (const s of sites) {
     if (!s.alive || !s.active) continue;
@@ -1003,6 +1081,7 @@ function wrapRender() {
       cam.position.copy(shakeSaveP); cam.quaternion.copy(shakeSaveQ); cam.updateMatrixWorld();
     } else inner();
   };
+  for (const k of Object.keys(inner)) if (k.startsWith('__')) wrapped[k] = inner[k];   // keep other wrappers' markers (blast.js)
   wrapped.__bombShake = true;
   ctx.render = wrapped;
 }
@@ -1229,7 +1308,7 @@ export async function init() {
   const subGeo = new THREE.CylinderGeometry(0.07, 0.07, 0.42, 6).rotateX(Math.PI / 2);   // bomblet
   for (let i = 0; i < 64; i++) {
     const m = new THREE.Mesh(subGeo, bandMat); m.visible = false; fxGroup.add(m);
-    subs.push({ m, pos: new V3(), vel: new V3(), w: new V3(), t: 0, alive: false, snd: false });
+    subs.push({ m, pos: new V3(), vel: new V3(), w: new V3(), t: 0, alive: false, snd: false, cid: 0, fx: false });
   }
   attachRails();
   SITE_DEFS.forEach((d, i) => sites.push(buildSite(d, i)));

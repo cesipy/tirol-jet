@@ -204,6 +204,7 @@
         font: 700 12px/1.1 var(--disp); letter-spacing: .06em; color: var(--cream); background: var(--ink); box-shadow: 0 2px 0 #000, inset 0 1px 0 rgba(255,255,255,.18); vertical-align: 1px; }
   .check kbd { font-size: 11px; }
   .sep { font: italic 13px var(--serif); color: #8a7a5a; margin: 0 1px; }
+  .knee .note { margin: 6px 0 0; font-size: 12.5px; line-height: 1.35; color: #5a4c33; }
   .knee .foot { margin-top: 8px; font: italic 13.5px/1.3 var(--serif); color: #6a5a3c; text-align: right; }
 
   /* settings rows */
@@ -414,6 +415,7 @@
             <tr><td><kbd>Shift</kbd><kbd>R</kbd> <span class="sep">·</span> <kbd>F</kbd></td><td>Throttle up (full = afterburner) · down</td></tr>
             <tr><td><kbd>B</kbd></td><td>Air brake / wheel brakes</td></tr>
             <tr><td><kbd>G</kbd></td><td>Landing gear</td></tr>
+            <tr><td><kbd>K</kbd> <em>hold</em></td><td>Cobra – AoA limiter off: nose up to ~90°, hard braking so a bandit on your six overshoots · release = nose back down <em>(~250–700 km/h, gear up · ends by itself after 4 s)</em></td></tr>
           </table>
           <h3>View &amp; system</h3>
           <table>
@@ -423,6 +425,7 @@
             <tr><td><kbd>.</kbd> / <kbd>F4</kbd></td><td>Weather: Klar · Inversion · Föhn · Schneefall · Gewitter</td></tr>
             <tr><td><kbd>P</kbd> <span class="sep">·</span> <kbd>F2</kbd></td><td>Graphics quality · profiler</td></tr>
             <tr><td><kbd>M</kbd> <span class="sep">·</span> <kbd>Esc</kbd></td><td>Sound on / off · pause</td></tr>
+            <tr><td><kbd>0</kbd></td><td>Photomesh prototype (laser 3D near field) on / off</td></tr>
           </table>
         </div>
         <div>
@@ -441,6 +444,12 @@
             <tr><td><kbd>J</kbd></td><td>Eject – only in the 3 s after integrity hits 0</td></tr>
             <tr><td><kbd>U</kbd></td><td>Kill cam on / off <em>(Luftkampf)</em></td></tr>
           </table>
+          <h3>Airshow &amp; night</h3>
+          <table>
+            <tr><td><kbd>1</kbd></td><td>Rot-Weiß-Rot smoke on / off <em>(wingtips red, tail white – stays in the sky for your photo shots)</em></td></tr>
+            <tr><td><kbd>2</kbd></td><td>Parachute illumination flare (8 per sortie, ~20 s of light) – at night, ground targets stay hidden until lit up or within close visual range</td></tr>
+          </table>
+          <p class="note"><em>Luftkampf:</em> your wingman <b>Falke 2</b> (Rotte) flies loose formation and engages enemy aircraft by itself. At night, sweeping flak searchlights give away hidden sites – light them up with <kbd>2</kbd>. Some boss waves bring an armoured train up the Inn valley: stop it before it escapes.</p>
           <div class="foot">Guten Flug — und Hals- und Beinbruch.</div>
         </div>
       </div>

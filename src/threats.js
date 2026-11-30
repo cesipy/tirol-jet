@@ -817,7 +817,7 @@ function updateTones(dt) {
   }
 }
 function warning() {
-  if (!FIGHT(ctx.game.mode) || !ctx.plane.alive || ctx.plane.danger || ctx.plane.doomed) return '';   // PULL UP (main.js) / EJECT (effects.js) win
+  if (!FIGHT(ctx.game.mode) || ctx.tutorialActive || !ctx.plane.alive || ctx.plane.danger || ctx.plane.doomed) return '';   // PULL UP (main.js) / EJECT (effects.js) win
   if (missileOnPlayer()) return 'MISSILE';
   if (anyLock()) return 'SAM LOCK';
   return '';
@@ -1030,7 +1030,7 @@ export function update(dt, now) {
   if (plane.alive && !S.prevAlive) resetAll();
   if (!plane.alive && S.prevAlive) { for (const m of missiles) if (m.alive) loseMissile(m, 'dead'); S.qF = S.qC = 0; }
   S.prevAlive = plane.alive;
-  if (!FIGHT(game.mode)) {   // race mode: nothing lives here
+  if (!FIGHT(game.mode) || ctx.tutorialActive) {   // race mode / tutorial: nothing lives here
     if (missiles.some(m => m.alive) || flares.some(f => f.alive) || chaffs.some(c => c.alive) || tow.out) resetAll();
     S.active = false; flushParticles(); flushChaff(); return;
   }

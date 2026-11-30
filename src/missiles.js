@@ -889,7 +889,7 @@ function updateDrones(dt) {
   if (!(dt > 0)) return;
   const world = ctx.world, P = ctx.plane;
   // player state shared by all drones: alive in the air, and its smoothed velocity-vector turn rate (rad/s)
-  const pOk = DF_ON && (ctx.game.mode === 'free' || ctx.game.mode === 'combat') && P.alive && !P.onGround;
+  const pOk = DF_ON && !ctx.tutorialActive && (ctx.game.mode === 'free' || ctx.game.mode === 'combat') && P.alive && !P.onGround;
   if (P.alive && P.vel.lengthSq() > 100) {
     _t1.copy(P.vel).normalize();
     if (pdOk) pOmega += (Math.acos(THREE.MathUtils.clamp(_t1.dot(_pd), -1, 1)) / dt - pOmega) * (1 - Math.exp(-dt / 0.3));

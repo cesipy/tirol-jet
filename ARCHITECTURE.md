@@ -114,6 +114,17 @@ rings on a low-passed look-ahead direction. graphics.js cumulus: full O(n log n)
 | Ejection: integrity 0 → `ctx.eject.doom()` (threats.js), `plane.doomed` (flight.js: dead stick, spiral; weapons safe), 3 s EJECT window, **J** = canopy + rocket seat + chute; no E → `crash('Shot down!')` | effects.js `ctx.eject {phase, t, window, doom(), eject()}`; also owns the camera while ejected | hud.js EJECT prompt; main.js master caution "EJECT · J" via `ctx.warning` |
 | Radio callouts Fox Two / Splash / Missile Warning / Winchester | `ctx.audio.radio(kind)`; table + cooldown gate `RADIO`, `makeRadioGate` in audio/mix.js; triggers in missiles.js (launch, kill, last missile) and threats.js (new inbound) | audio.js: squelch, static, tones through a band-pass + soft-clip chain, SpeechSynthesis (`?novoice` = tones only); `ctx.radioCaption` subtitle (hud.js) |
 
+### Bomb explosion visuals (`blast.js`)
+`ctx.blast(pos, {energy, kind: 'he'|'guided'|'cluster'|'practice', onWater, onRoof, normal, delay, sound, points|count+radius, spread})`
+→ delay (s) until the shock reaches the camera. Visuals only (no damage / craters / scorch: the caller keeps those): HDR flash
+sprites + one always-present PointLight (intensity 0 when idle) + lens dirt / streak overlay, terrain-draped ground disc (light pool,
+shock edge, dust skirt, grass ripples, water foam), condensation shell, fireball → billowing smoke with a mushroom cap for energy > 0.5,
+earth fountain / water column, sparks, instanced ballistic debris (bounce, landing dust, trails, burning spots), 60–110 s smoke
+column drifting with `ctx.wind`; camera shake + FOV punch delayed by distance / 340 m/s (render wrapper, keeps bombs.js' marker).
+Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting + aerial perspective per vertex (sky.js
+`ATMOS_GLSL` / `ATM_UNIFORMS`), counts scaled by `quality.particles`. All pools are built hidden in init() → main.js precompile.
+`ctx.blast.reset()`, `.stats()`, `.now`, `.cam = {p, look}` (debug camera).
+
 ### Hooks on ctx
 `hudHooks` fn(hx,w,h) · `miniHooks` fn(mx,toMini) · `resetHooks` fn(mode) · `statHooks` fn()→html ·
 `targets` [{pos,vel,radius,alive,kind,hit(src)}] · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·

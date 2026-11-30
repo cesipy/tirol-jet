@@ -74,6 +74,7 @@ ctx.toScreen = toScreen;
 // moving map: north up, centred on the plane. toMini maps world -> minimap CSS px (hooks draw in that space)
 const MR = MSZ / 2, MAP_R = MR - 15, RANGE = 8000;   // map radius in px, metres from centre to map edge
 let mcx = 0, mcz = 0;
+const RANGE_TXT = `${RANGE / 2000} KM`;
 const toMini = p => [MR + (p.x - mcx) * MAP_R / RANGE, MR + (p.z - mcz) * MAP_R / RANGE];
 
 const clean = n => n.replace(/^[▲✈] /, '').replace(/ \d+ m$/, '');
@@ -86,21 +87,25 @@ const tapeHalfH = h => Math.min(140, h * 0.14);                           // ...
 const RD_W = 62, RD_TIP = 9;                                              // speed / altitude readout box: width, pointer length
 
 // ---- keep-out zones for the 3D place labels: a label whose screen box touches an instrument fades out. The tapes come from
-// the layout above (+ room for their captions); the cluster, banners and moving map are DOM elements and are measured; the missile
-// HUD (ctx.missiles, missiles.js) adds its target list, status line and a box around every target. Labels also fade near the gun
-// cross / flight-path marker and (most of them) while a missile lock is in progress. All of it runs at the label rate.
+// the layout above (+ room for their captions); the cluster, banners and moving map are DOM elements and are measured; the
+// RWR + wind dial column above the map (threats.js / environment.js), the kill feed (combat.js, top right) and the missile HUD
+// (ctx.missiles, missiles.js: target list, status line, a box around every target) are derived from what those modules draw.
+// Labels also fade near the gun cross / flight-path marker and (most of them) during an engagement. All of it runs at the label rate.
 const zTape = new Float64Array(12);   // 3 rects (heading, speed, altitude): x0 y0 x1 y1
 const zMsl = new Float64Array(8);     // 2 rects drawn by missiles.js: target list (left edge), weapon status line (bottom centre)
 const zDom = new Float64Array(16);    // measured rects (instrument cluster, mission banner, start text, master caution)
+const zMod = new Float64Array(8);     // module rects: RWR / wind column above the map, combat kill feed (rebuilt every label update)
 const zTgt = new Float64Array(4 * 40);   // target boxes + their captions on screen (rebuilt with every label update)
-const zMap = new Float64Array(3);     // round moving map: centre x, y, radius
+const zMap = new Float64Array(4);     // round moving map: centre x, y, radius, top edge
 const zBox = new Float64Array(4);     // the screen box being tested (x0 y0 x1 y1); typed array: no numbers get boxed per call
 const sight = { g: false, gx: 0, gy: 0, f: false, fx: 0, fy: 0 };   // gun cross + flight-path marker as last drawn by drawHUD
 const scrT = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };   // scratch for the target boxes
-let nDom = 0, nTgt = 0, mapOn = false, zDirty = true, zW = 0, zH = 0, domT = -1e9, menuWas = false;
+let nDom = 0, nMod = 0, nTgt = 0, mapOn = false, zDirty = true, zW = 0, zH = 0, domT = -1e9, menuWas = false, engT = 0;
 const TGT_RANGE2 = 10000 * 10000;     // missiles.js LIST_RANGE: targets inside it carry a box
-const SIGHT_R0 = 50, SIGHT_R1 = 120, SIGHT_MIN = 0.12;   // labels fade between 120 px and 50 px from the gun cross / flight-path marker
-const LOCK_FADE = 0.15, LOCK_FADE_BIG = 0.32;           // opacity left while a lock is in progress (towns keep a little more)
+const SIGHT_R0 = 60, SIGHT_R1 = 140, SIGHT_MIN = 0.1;   // labels fade between 140 px and 60 px from the gun cross / flight-path marker
+const ENG_FADE = 0.12, ENG_FADE_BIG = 0.3, ENG_HOLD = 2.5;   // opacity left during an engagement (towns a little more); hold time (s)
+const MAX_LABELS = 7, MAX_LABELS_ENG = 3;                 // labels on screen at once (calm flight / engagement)
+const FIGHT = m => m === 'free' || m === 'combat';        // modes in which threats.js draws the RWR
 function layoutTapeZones(w, h) {
   const cx = w / 2, cy = h / 2, hw = hdgHalfW(w), off = tapeOffset(w), H = tapeHalfH(h), xs = cx - off, xa = cx + off, z = zTape;
   // heading tape: ticks, numerals, beacon codes, the readout box above
@@ -122,7 +127,41 @@ function readDomZones() {   // layout reads: only a few times per second (and on
   }
   const m = mini.getBoundingClientRect();
   mapOn = m.width > 0 && m.height > 0;
-  if (mapOn) { zMap[0] = m.left + m.width / 2; zMap[1] = m.top + m.height / 2; zMap[2] = Math.max(m.width, m.height) / 2 + 8; }
+  if (mapOn) { zMap[0] = m.left + m.width / 2; zMap[1] = m.top + m.height / 2; zMap[2] = Math.max(m.width, m.height) / 2 + 8; zMap[3] = m.top; }
+}
+// RWR (threats.js, centred above the map) + wind dial (environment.js, just above the map), and the kill feed / combo /
+// FEIND lines combat.js stacks in the top-right corner. Cheap: a few numbers, no layout reads.
+function buildModuleZones(w, game) {
+  nMod = 0;
+  if (mapOn) {
+    const rw = ctx.threats?.rwrRect, rwr = FIGHT(game.mode) && rw && rw.r > 0;
+    const hw = Math.max(rwr ? rw.r : 0, 30) + 10, top = rwr ? Math.min(rw.y - rw.r - 10, zMap[3] - 76) : zMap[3] - 76;
+    zMod[0] = zMap[0] - hw; zMod[1] = top; zMod[2] = zMap[0] + hw; zMod[3] = zMap[3]; nMod = 4;
+  }
+  if (game.mode === 'combat') {
+    const F = ctx.combat?.feed; let n = 0;
+    if (F) for (let i = 0; i < F.length; i++) if (F[i].t <= 6) n++;
+    zMod[nMod] = w - 300; zMod[nMod + 1] = 10; zMod[nMod + 2] = w; zMod[nMod + 3] = 34 + 21 * n + 40; nMod += 4;
+  }
+}
+// an engagement: a lock in progress / held, own or enemy missiles in the air, an RWR lock, a salvo, the gun pipper, the kill cam
+// or a fresh kill-feed line. Held for ENG_HOLD s afterwards, so labels do not pop back between two shots.
+function engagedNow(lk, game) {
+  if (lk && lk.tgt && (lk.vis || lk.locked)) return true;
+  if (ctx.salvo?.active || ctx.gunLead?.valid) return true;
+  const M = ctx.missiles?.missiles;
+  if (M) for (let i = 0; i < M.length; i++) if (M[i].alive) return true;
+  const T = ctx.threats;
+  if (T && FIGHT(game.mode)) {
+    const E = T.missiles; if (E) for (let i = 0; i < E.length; i++) if (E[i].alive && E[i].guided) return true;
+    const R = T.emitters; if (R) for (let i = 0; i < R.length; i++) if (R[i].state === 'lock' || R[i].state === 'launch') return true;
+  }
+  const C = ctx.combat;
+  if (game.mode === 'combat' && C) {
+    if (C.killCam?.on) return true;
+    const F = C.feed; if (F) for (let i = 0; i < F.length; i++) if (F[i].t < 2.5) return true;
+  }
+  return false;
 }
 // the boxes missiles.js draws around targets (+ the numbers / ranges / lock text next to them; bombs.js ground sites carry a marker
 // above the target), from the same formulas; the selected target gets the larger lock reticle. Returns nothing: fills zTgt / nTgt.
@@ -159,7 +198,7 @@ function rectsHit(z, n) {
 function inZone(tapes, msl) {   // does zBox touch any active zone? (only asked while the menu is closed)
   if (tapes && rectsHit(zTape, 12)) return true;
   if (msl && (rectsHit(zMsl, 8) || rectsHit(zTgt, nTgt))) return true;
-  if (rectsHit(zDom, nDom)) return true;
+  if (rectsHit(zDom, nDom) || rectsHit(zMod, nMod)) return true;
   if (!mapOn) return false;
   const dx = Math.min(Math.max(zMap[0], zBox[0]), zBox[2]) - zMap[0], dy = Math.min(Math.max(zMap[1], zBox[1]), zBox[3]) - zMap[1];   // nearest point of the box
   return dx * dx + dy * dy < zMap[2] * zMap[2];
@@ -171,8 +210,11 @@ function sightDist() {   // distance (px) from the gun cross / flight-path marke
   return Math.sqrt(d2);
 }
 
-// ---- place labels (DOM). Moved with transform only; styles are written when the value changed. Labels are decluttered:
-// higher-priority (towns > peaks > others, then nearer) labels claim their box first.
+// ---- place labels (DOM). Moved with transform only; styles are written when the value changed. Declutter: labels are sorted by
+// priority (towns > peaks > airport > villages, then nearer; a label already on screen keeps a small bonus, so two similar labels
+// do not swap places every update) and claim their screen box in that order; a label whose box is taken, or beyond the
+// MAX_LABELS budget, fades out. Range: villages ~12 km, towns ~15 km, peaks and Innsbruck ~24 km, each with a soft fade.
+// Every opacity change is eased (fast out of an instrument, gentle in), so nothing flickers.
 const PRIO = { big: 0, peak: 1 };
 let LB = [], vis = [], pbox = new Float64Array(0), lblW = true;   // label records (parallel to world.places), visible subset, claimed boxes
 document.fonts?.addEventListener?.('loadingdone', () => { lblW = true; zDirty = true; });
@@ -181,15 +223,17 @@ export function initLabels() {
   for (const p of ctx.world.places) {
     const el = p.el = document.createElement('div');
     el.className = 'lbl ' + (p.cls || '');
-    const m = p.n.match(/^▲ (.+?) (\d+) m$/);
+    const m = p.n.match(/^▲ (.+?) (\d+) m$/), apt = p.n.startsWith('✈ ');
     if (m) el.innerHTML = `<span class="nm"><span class="tri">▲</span>${m[1]}</span><span class="el">${Number(m[2]).toLocaleString('de-AT')} m</span>`;
-    else if (p.n.startsWith('✈ ')) { el.classList.add('apt'); el.innerHTML = `<span class="nm"><span class="ic">✈</span>${p.n.slice(2)}</span>`; }
+    else if (apt) { el.classList.add('apt'); el.innerHTML = `<span class="nm"><span class="ic">✈</span>${p.n.slice(2)}</span>`; }
     else el.innerHTML = `<span class="nm">${p.n}</span>`;
     el.style.cssText = 'display:none;left:0;top:0;will-change:transform,opacity';   // positioned by transform only (see updateLabels)
     labelsEl.appendChild(el);
+    const prio = PRIO[p.cls] ?? (apt ? 2 : 3), far = p.cls === 'peak' || p.n === 'Innsbruck' ? 24000 : p.cls === 'big' || apt ? 15000 : 12000;
     LB.push({
-      p, el, prio: PRIO[p.cls] ?? 2, s: { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 }, k: 0, lw: 0, lh: 0,
-      shown: false, on: false, was: false, hv: 1,   // displayed / passed culling + declutter (now, last update) / 0..1 clearance fade from the HUD
+      p, el, prio, far, near: far * 0.7,   // distance fade: full opacity up to `near`, gone at `far`
+      s: { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 }, k: 0, lw: 0, lh: 0,
+      shown: false, hv: 0,                          // displayed / eased 0..1 opacity factor
       tx: NaN, ty: NaN, op: -1,                     // what the DOM currently holds
     });
   }
@@ -200,7 +244,7 @@ function measureLabels() {   // measure once (and again after web fonts arrive);
   for (let i = 0; i < LB.length; i++) { const L = LB[i]; L.lw = L.p.lw = L.el.offsetWidth; L.lh = L.p.lh = L.el.offsetHeight; L.shown = true; }
   lblW = false;
 }
-const hideLabel = L => { if (L.shown) { L.el.style.display = 'none'; L.shown = false; } };
+const hideLabel = L => { L.hv = 0; if (L.shown) { L.el.style.display = 'none'; L.shown = false; } };
 export function updateLabels() {
   const now = performance.now();
   if (!due(lblSched, now, 1000 / 30)) return;
@@ -212,24 +256,26 @@ export function updateLabels() {
   if (menuOpen !== menuWas) { menuWas = menuOpen; zDirty = true; }
   if (w !== zW || h !== zH) { zW = w; zH = h; layoutTapeZones(w, h); zDirty = true; }
   if (domUp && (zDirty || now - domT > 250)) { readDomZones(); domT = now; zDirty = false; }
-  // missile HUD (ctx.missiles): its target boxes, list and status line are keep-out zones, and a lock in progress / held fades the labels
-  const lk = ctx.missiles?.lock, msl = tapesUp && !!lk && !game.paused, engaged = msl && !!lk.tgt && !!(lk.vis || lk.locked);
+  if (domUp && game.mode) buildModuleZones(w, game); else nMod = 0;
+  // missile HUD (ctx.missiles): its target boxes, list and status line are keep-out zones
+  const lk = ctx.missiles?.lock, msl = tapesUp && !!lk && !game.paused;
   if (msl) buildTargetZones(w, h, lk); else nTgt = 0;
+  if (tapesUp && !game.paused && engagedNow(lk, game)) engT = ENG_HOLD; else engT = Math.max(0, engT - dt);
+  const engaged = engT > 0 && tapesUp, budget = engaged ? MAX_LABELS_ENG : MAX_LABELS;
   const sights = tapesUp && (sight.g || sight.f);   // gun cross / flight-path marker on screen
-  const kOut = 1 - Math.exp(-dt / 0.05), kIn = 1 - Math.exp(-dt / 0.12);   // quick fade out of the instruments, gentler fade back in
+  const kOut = 1 - Math.exp(-dt / 0.08), kIn = 1 - Math.exp(-dt / 0.2);   // quick fade out, gentler fade back in
   // project + cull, then sort by priority (insertion sort: the order barely changes from one update to the next)
   let nv = 0;
   for (let i = 0; i < LB.length; i++) {
     const L = LB[i], s = project(L.p.p, L.s);
-    L.was = L.on; L.on = false;
-    if (s.behind || s.dist > 24000 || s.x < -100 || s.x > w + 100 || s.y < -30 || s.y - L.lh > h + 30) hideLabel(L);
-    else { L.k = L.prio * 1e6 + s.dist; vis[nv++] = L; }
+    if (s.behind || s.dist > L.far || s.x < -100 || s.x > w + 100 || s.y < -30 || s.y - L.lh > h + 30) hideLabel(L);
+    else { L.k = L.prio * 1e6 + s.dist - (L.hv > 0.5 ? 2500 : 0); vis[nv++] = L; }
   }
   for (let i = 1; i < nv; i++) { const L = vis[i]; let j = i - 1; for (; j >= 0 && vis[j].k > L.k; j--) vis[j + 1] = vis[j]; vis[j + 1] = L; }
-  let np = 0;
+  let np = 0, nOn = 0;
   for (let i = 0; i < nv; i++) {
     const L = vis[i], s = L.s, sx = s.x, sy = s.y;
-    const x0 = sx - L.lw / 2 - 3, x1 = sx + L.lw / 2 + 3, y0 = sy - L.lh, y1 = sy - 14;
+    const x0 = sx - L.lw / 2 - 4, x1 = sx + L.lw / 2 + 4, y0 = sy - L.lh - 2, y1 = sy - 14;
     // clear of the instruments, target boxes and the sight? Tested for the text box and for the leader line down to the anchor.
     // hit = touches an instrument / target box (fades out completely); sd = distance to the gun cross / flight-path marker.
     let hit = false, sd = 1e9;
@@ -240,37 +286,51 @@ export function updateLabels() {
         if (sights) { const d = sightDist(); if (d < sd) sd = d; }
       }
     }
-    let f = 1;   // how much of the label may stay visible
-    if (!hit && sights) f = SIGHT_MIN + (1 - SIGHT_MIN) * Math.min(1, Math.max(0, (sd - SIGHT_R0) / (SIGHT_R1 - SIGHT_R0)));
-    if (!hit && f > 0.5) {   // labels faded out by the zones / the sight claim no declutter space
-      let clash = false;
-      for (let j = 0; j < np; j += 4) if (x0 < pbox[j + 2] && x1 > pbox[j] && y0 < pbox[j + 3] && y1 > pbox[j + 1]) { clash = true; break; }
-      if (clash) { hideLabel(L); continue; }
-      pbox[np] = x0; pbox[np + 1] = y0; pbox[np + 2] = x1; pbox[np + 3] = y1; np += 4;
+    // how much of the label may stay visible: distance fade x sight fade
+    let f = s.dist > L.near ? 1 - (s.dist - L.near) / (L.far - L.near) : 1;
+    if (sights) f *= SIGHT_MIN + (1 - SIGHT_MIN) * Math.min(1, Math.max(0, (sd - SIGHT_R0) / (SIGHT_R1 - SIGHT_R0)));
+    if (hit) f = 0;
+    else if (f > 0.3) {   // visible enough to count: claim the box (labels faded by range / the sight claim no space)
+      let clash = nOn >= budget;
+      for (let j = 0; !clash && j < np; j += 4) if (x0 < pbox[j + 2] && x1 > pbox[j] && y0 < pbox[j + 3] && y1 > pbox[j + 1]) clash = true;
+      if (clash) f = 0;
+      else { pbox[np] = x0; pbox[np + 1] = y0; pbox[np + 2] = x1; pbox[np + 3] = y1; np += 4; nOn++; }
     }
-    L.on = true;
-    if (engaged && !hit) f = Math.min(f, L.prio === 0 ? LOCK_FADE_BIG : LOCK_FADE);
-    const tgt = hit ? 0 : f;
-    L.hv = L.was ? L.hv + (tgt - L.hv) * (tgt < L.hv ? kOut : kIn) : tgt;   // a label that just came into play starts at its target
-    const op = (s.dist > 16000 ? (24000 - s.dist) / 8000 : 1) * L.hv;
-    if (op < 0.02) { hideLabel(L); continue; }
+    if (engaged) f = Math.min(f, L.prio === 0 ? ENG_FADE_BIG : ENG_FADE);
+    L.hv += (f - L.hv) * (f < L.hv ? kOut : kIn);
+    if (L.hv < 0.02 && f < 0.02) { hideLabel(L); continue; }
     if (!L.shown) { L.el.style.display = 'block'; L.shown = true; }
     const tx = Math.round((sx - L.lw / 2) * dpr) / dpr, ty = Math.round((sy - L.lh) * dpr) / dpr;   // device-pixel aligned: crisp text
     if (tx !== L.tx || ty !== L.ty) { L.tx = tx; L.ty = ty; L.el.style.transform = `translate3d(${tx}px,${ty}px,0)`; }
-    const o = Math.round(op * 50) / 50;
+    const o = Math.round(L.hv * 50) / 50;
     if (o !== L.op) { L.op = o; L.el.style.opacity = o; }
   }
 }
 
-// ---- drawing helpers: every line/glyph gets a dark halo underneath, then amber on top
-function ink(lw = 1.4, col = AMB) { hx.lineWidth = lw + 2.4; hx.strokeStyle = HALO; hx.stroke(); hx.lineWidth = lw; hx.strokeStyle = col; hx.stroke(); }
+// ---- drawing helpers: every line/glyph gets a dark halo underneath, then amber on top.
+// Line weights: LW_THIN = spines, minor ticks, secondary rings; LW = ticks, boxes, symbols; LW_SIGHT = gun cross, flight-path
+// marker, heading caret. Minor ticks are drawn in a lighter amber; only the primary readouts use the heavy (800) weight.
+const LW_THIN = 1, LW = 1.3, LW_SIGHT = 1.5;
+const AMB_MINOR = 'rgba(255,216,145,0.6)';
+const FONTS = new Map();   // font strings, built once per weight/size (no template string per draw call)
+function fnt(wt, px) { const k = wt * 1000 + px; let f = FONTS.get(k); if (f === undefined) FONTS.set(k, f = `${wt} ${px}px ${FONT}`); return f; }
+// values drawn every frame: the string is only rebuilt when the shown (rounded) value changes, so a steady HUD allocates nothing
+const memo = () => ({ v: NaN, s: '' });
+function num(m, v, make) { if (v !== m.v) { m.v = v; m.s = make(v); } return m.s; }
+const NUMS = new Map();    // tape / ladder numerals (small set of integers)
+function numS(v) { let t = NUMS.get(v); if (t === undefined) { t = String(v); if (NUMS.size < 4000) NUMS.set(v, t); } return t; }
+const HDG_NUM = Array.from({ length: 36 }, (_, i) => String(i).padStart(2, '0'));
+const pad3 = v => String(v).padStart(3, '0'), mkMach = v => `M ${(v / 100).toFixed(2)}`, mkG = v => `${(v / 10).toFixed(1)} g`;
+const mkR = v => `R ${v}`, mkVS = v => `VS ${v >= 0 ? '+' : '−'}${Math.abs(v)}`, mkKm2 = v => (v / 100).toFixed(2), mkRadio = t => `◂ ${t} ▸`;
+const mHdg = memo(), mSpd = memo(), mAlt = memo(), mMach = memo(), mG = memo(), mR = memo(), mVS = memo(), mGun = memo(), mRadio = memo();
+function ink(lw = LW, col = AMB) { hx.lineWidth = lw + 2.4; hx.strokeStyle = HALO; hx.stroke(); hx.lineWidth = lw; hx.strokeStyle = col; hx.stroke(); }
 function txt(s, x, y, col = AMB) { hx.lineWidth = 3; hx.strokeStyle = HALO; hx.strokeText(s, x, y); hx.fillStyle = col; hx.fillText(s, x, y); }
 function box(x0, y0, x1, y1, tipX, tipY) {   // readout box; optional pointer tip
   hx.beginPath();
   if (tipX === undefined) hx.rect(x0, y0, x1 - x0, y1 - y0);
   else if (tipX > x1) { hx.moveTo(x0, y0); hx.lineTo(x1, y0); hx.lineTo(tipX, tipY); hx.lineTo(x1, y1); hx.lineTo(x0, y1); hx.closePath(); }
   else { hx.moveTo(x1, y0); hx.lineTo(x0, y0); hx.lineTo(tipX, tipY); hx.lineTo(x0, y1); hx.lineTo(x1, y1); hx.closePath(); }
-  hx.fillStyle = BOX; hx.fill(); ink(1.3);
+  hx.fillStyle = BOX; hx.fill(); ink(LW);
 }
 const fade = (d, span) => Math.max(0, 1 - Math.pow(Math.abs(d) / span, 4));
 const tmpV = new THREE.Vector3();
@@ -284,7 +344,7 @@ function headingTape(w, hdg, plane) {
   const cx = w / 2, y = HDG_Y, HW = hdgHalfW(w), PPD = HDG_PPD, span = HW / PPD;
   hx.textAlign = 'center'; hx.textBaseline = 'alphabetic';
   // place bearings (drawn first so the readout box sits on top)
-  hx.font = `800 12px ${FONT}`;
+  hx.font = fnt(700, 12);
   const used = USED; used.length = 0;
   if (!beaconPl) beaconPl = BEACONS.map(([name, code]) => ({ pl: ctx.world.place(name), code })).filter(b => b.pl);
   for (let i = 0; i < beaconPl.length; i++) {
@@ -297,52 +357,157 @@ function headingTape(w, hdg, plane) {
     let free = Math.abs(d) > 8; for (let k = 0; free && k < used.length; k++) if (Math.abs(used[k] - x) <= 30) free = false;   // codes stay 30 px apart
     if (free) { used.push(x); txt(code, x, y - 11, RED); }
   }
-  hx.font = `700 13px ${FONT}`;
+  hx.font = fnt(600, 13);
   for (let a = Math.ceil((hdg - span) / 5) * 5; a <= hdg + span; a += 5) {
     const x = cx + (a - hdg) * PPD, n = ((a % 360) + 360) % 360;
     hx.globalAlpha = fade(a - hdg, span);
-    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x, y + (n % 10 ? 5 : 10)); ink(1.2);
+    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x, y + (n % 10 ? 5 : 10)); if (n % 10) ink(LW_THIN, AMB_MINOR); else ink(LW);
     if (n % 10 === 0) {
       const lab = CARDINAL[n];
-      if (lab) { hx.font = `900 16px ${FONT}`; txt(lab, x, y + 27, n === 0 ? RED : AMB); hx.font = `700 13px ${FONT}`; }
-      else txt(String(n / 10).padStart(2, '0'), x, y + 25);
+      if (lab) { hx.font = fnt(800, 16); txt(lab, x, y + 27, n === 0 ? RED : AMB); hx.font = fnt(600, 13); }
+      else txt(HDG_NUM[n / 10], x, y + 25);
     }
   }
   hx.globalAlpha = 1;
   // current heading: caret + box above the tape
-  hx.beginPath(); hx.moveTo(cx - 6, y - 7); hx.lineTo(cx, y - 1); hx.lineTo(cx + 6, y - 7); ink(1.6);
+  hx.beginPath(); hx.moveTo(cx - 6, y - 7); hx.lineTo(cx, y - 1); hx.lineTo(cx + 6, y - 7); ink(LW_SIGHT);
   box(cx - 27, y - 32, cx + 27, y - 9);
-  hx.font = `800 19px ${FONT}`; txt(String(Math.round(hdg) % 360).padStart(3, '0'), cx, y - 13.5);
+  hx.font = fnt(800, 19); txt(num(mHdg, Math.round(hdg) % 360, pad3), cx, y - 13.5);
 }
 
 // vertical tape: side -1 = ticks/labels to the left of the spine (speed), +1 = to the right (altitude)
 function vTape(x, cy, val, minor, major, ppu, side, H) {
   const span = H / ppu;
-  hx.textAlign = side < 0 ? 'right' : 'left'; hx.textBaseline = 'middle'; hx.font = `700 13px ${FONT}`;
-  hx.beginPath(); hx.moveTo(x, cy - H); hx.lineTo(x, cy + H); ink(1, AMB_DIM);
+  hx.textAlign = side < 0 ? 'right' : 'left'; hx.textBaseline = 'middle'; hx.font = fnt(600, 13);
+  hx.beginPath(); hx.moveTo(x, cy - H); hx.lineTo(x, cy + H); ink(LW_THIN, AMB_DIM);
   for (let v = Math.ceil((val - span) / minor) * minor; v <= val + span; v += minor) {
     if (v < 0) continue;
     const y = cy - (v - val) * ppu, mj = v % major === 0;
     hx.globalAlpha = fade(v - val, span);
-    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x + side * (mj ? 11 : 5), y); ink(1.2);
-    if (mj && Math.abs(y - cy) > 16) txt(String(v), x + side * 16, y);
+    hx.beginPath(); hx.moveTo(x, y); hx.lineTo(x + side * (mj ? 11 : 5), y); if (mj) ink(LW); else ink(LW_THIN, AMB_MINOR);
+    if (mj && Math.abs(y - cy) > 16) txt(numS(v), x + side * 16, y);
   }
   hx.globalAlpha = 1;
 }
 function readout(x, cy, side, str) {
   const bw = RD_W, tip = RD_TIP, x0 = side < 0 ? x - tip - bw : x + tip, x1 = x0 + bw;
   box(x0, cy - 13, x1, cy + 13, x, cy);
-  hx.font = `800 20px ${FONT}`; hx.textAlign = 'center'; hx.textBaseline = 'middle'; txt(str, (x0 + x1) / 2, cy + 1);
+  hx.font = fnt(800, 20); hx.textAlign = 'center'; hx.textBaseline = 'middle'; txt(str, (x0 + x1) / 2, cy + 1);
+}
+
+// ---- combat polish overlays (data from weapons.js ctx.salvo / ctx.gunLead, bombs.js ctx.bombs.ccip, effects.js ctx.eject,
+// audio.js ctx.radioCaption)
+const scrC = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };
+const ringV = new THREE.Vector3();
+let gSus = 0, vigNow = 0, polishT = 0;
+// tunnel vision: builds up after ~1 s above 7 g, fades within ~1.5 s once the pull eases. Drawn first, under the HUD lines.
+function drawVignette(w, h, plane, game, dt) {
+  const g = game.mode && plane.alive && !game.paused ? plane.gLoad || 0 : 0;
+  gSus = g > 7 ? Math.min(4, gSus + dt * (1 + (g - 7) * 0.5)) : Math.max(0, gSus - dt * 1.6);
+  const want = THREE.MathUtils.smoothstep(gSus, 0.8, 3.5) * (0.5 + 0.1 * THREE.MathUtils.clamp(g - 7, 0, 2));
+  vigNow += (want - vigNow) * (1 - Math.exp(-dt * 4));
+  if (vigNow < 0.01) return;
+  const R = Math.hypot(w, h) / 2, r0 = R * (0.95 - 0.5 * vigNow);
+  const gr = hx.createRadialGradient(w / 2, h / 2, r0, w / 2, h / 2, R);
+  gr.addColorStop(0, 'rgba(6,4,4,0)'); gr.addColorStop(0.55, `rgba(6,4,4,${(0.55 * vigNow).toFixed(3)})`); gr.addColorStop(1, `rgba(4,2,2,${Math.min(0.92, 1.1 * vigNow).toFixed(3)})`);
+  hx.fillStyle = gr; hx.fillRect(0, 0, w, h);
+}
+// LCOS-style gun pipper: put the gun cross on it and fire. Range arc = distance left inside the 1.2 km gun range.
+function drawGunLead(w, h) {
+  const L = ctx.gunLead; if (!L?.valid) return;
+  const s = project(L.aim, scrC); if (s.behind || s.x < 0 || s.x > w || s.y < 0 || s.y > h) return;
+  const col = L.shoot ? RED : AMB, r = 21;
+  if (sight.g && Math.hypot(s.x - sight.gx, s.y - sight.gy) > r + 8) {   // steering line from the gun cross
+    const dx = s.x - sight.gx, dy = s.y - sight.gy, l = Math.hypot(dx, dy);
+    hx.setLineDash([3, 5]); hx.globalAlpha = 0.7;
+    hx.beginPath(); hx.moveTo(sight.gx + dx / l * 20, sight.gy + dy / l * 20); hx.lineTo(s.x - dx / l * (r + 4), s.y - dy / l * (r + 4)); ink(1, col);
+    hx.setLineDash([]); hx.globalAlpha = 1;
+  }
+  hx.beginPath(); hx.arc(s.x, s.y, r, 0, 7); ink(1.3, col);
+  const fr = THREE.MathUtils.clamp(1 - L.dist / 1200, 0, 1);   // range left: full ring at point blank
+  hx.beginPath(); hx.arc(s.x, s.y, r + 5, -Math.PI / 2, -Math.PI / 2 + fr * Math.PI * 2); ink(2.4, col);
+  hx.beginPath();
+  for (let k = 0; k < 4; k++) { const a = k * Math.PI / 2; hx.moveTo(s.x + Math.cos(a) * (r - 6), s.y + Math.sin(a) * (r - 6)); hx.lineTo(s.x + Math.cos(a) * (r - 1), s.y + Math.sin(a) * (r - 1)); }
+  ink(1.3, col);
+  hx.beginPath(); hx.arc(s.x, s.y, 2, 0, 7); hx.fillStyle = col; hx.fill();
+  hx.font = fnt(700, 12); hx.textAlign = 'left'; hx.textBaseline = 'middle';
+  txt(num(mGun, Math.round(L.dist / 10), mkKm2), s.x + r + 10, s.y - 7, col);
+  if (L.shoot) { hx.font = fnt(900, 13); txt('SHOOT', s.x + r + 10, s.y + 8, RED); }
+  hx.textBaseline = 'alphabetic';
+}
+// salvo: numbered red diamonds on every target locked for the ripple, slot counter above the missile status line
+function drawSalvo(w, h) {
+  const S = ctx.salvo; if (!S || !(S.active || S.queue.length)) return;
+  hx.textAlign = 'center'; hx.textBaseline = 'middle';
+  for (let i = 0; i < S.targets.length; i++) {
+    const e = S.targets[i], s = project(e.tg.pos, scrC); if (s.behind) continue;
+    const r = 16 + 5 * Math.max(0, 1 - e.t * 4), a = Math.min(1, e.t * 6);   // snaps in from a slightly bigger diamond
+    hx.globalAlpha = a;
+    hx.beginPath(); hx.moveTo(s.x, s.y - r); hx.lineTo(s.x + r, s.y); hx.lineTo(s.x, s.y + r); hx.lineTo(s.x - r, s.y); hx.closePath(); ink(2.2, RED);
+    hx.beginPath(); hx.arc(s.x + r + 9, s.y - r + 2, 8, 0, 7); hx.fillStyle = HALO; hx.fill(); ink(1.2, RED);
+    hx.font = fnt(900, 12); txt(numS(i + 1), s.x + r + 9, s.y - r + 2.5, RED);
+    hx.globalAlpha = 1;
+  }
+  if (!S.active) { hx.textBaseline = 'alphabetic'; return; }
+  const n = S.targets.length, y = h - 96, cw = 22, x0 = w / 2 - (S.max * cw) / 2;
+  hx.font = fnt(800, 14); hx.textAlign = 'right'; txt('SALVO', x0 - 8, y, RED);
+  for (let k = 0; k < S.max; k++) {
+    const x = x0 + k * cw + 2;
+    hx.beginPath(); hx.rect(x, y - 6, cw - 4, 12); ink(1, k < n ? RED : AMB_DIM);
+    const f = k < n ? 1 : k === n ? S.lockT : 0;
+    if (f > 0) { hx.fillStyle = k < n ? RED : AMB; hx.fillRect(x + 1.5, y - 4.5, (cw - 7) * f, 9); }
+  }
+  hx.textAlign = 'left'; txt(n ? 'RELEASE TO FIRE' : 'SWEEPING', x0 + S.max * cw + 8, y, n ? RED : AMB);
+  hx.textBaseline = 'alphabetic';
+}
+// CCIP impact circle: the GP full-damage radius / the cluster pattern, draped on the terrain around the predicted impact
+function drawCcipRing(plane, world) {
+  const c = ctx.bombs?.ccip; if (!c?.valid || !c.radius) return;
+  if (Math.hypot(c.p.x - plane.pos.x, c.p.z - plane.pos.z) > 9000) return;
+  const col = c.onTarget ? RED : AMB, N = 40;
+  hx.beginPath();
+  let pen = false;
+  for (let k = 0; k <= N; k++) {
+    const a = k / N * Math.PI * 2, x = c.p.x + Math.cos(a) * c.radius, z = c.p.z + Math.sin(a) * c.radius;
+    const s = project(ringV.set(x, world.heightAt(x, z) + 1, z), scrC);
+    if (s.behind) { pen = false; continue; }
+    if (pen) hx.lineTo(s.x, s.y); else { hx.moveTo(s.x, s.y); pen = true; }
+  }
+  hx.setLineDash(c.mode === 'CLU' ? [7, 6] : []); hx.globalAlpha = 0.85; ink(1.4, col); hx.setLineDash([]); hx.globalAlpha = 1;
+}
+function drawEjectPrompt(w, h, now) {
+  const E = ctx.eject; if (!E || E.phase !== 'doomed') return;
+  const left = Math.max(0, E.window - E.t), on = Math.floor(now / 160) % 2 === 0, cx = w / 2, cy = h * 0.3;
+  hx.fillStyle = 'rgba(40,6,4,0.72)'; hx.fillRect(cx - 150, cy - 46, 300, 92);
+  hx.beginPath(); hx.rect(cx - 150, cy - 46, 300, 92); ink(2, RED);
+  hx.textAlign = 'center'; hx.textBaseline = 'middle';
+  hx.font = fnt(900, 46); txt('EJECT', cx, cy - 12, on ? RED : '#FFB0A0');
+  hx.font = fnt(800, 15); txt(`PRESS  J   ·   ${left.toFixed(1)} S`, cx, cy + 22, CREAM);
+  hx.fillStyle = RED; hx.fillRect(cx - 140, cy + 36, 280 * left / E.window, 4);
+  hx.textBaseline = 'alphabetic';
+}
+function drawRadioCaption(w, now) {
+  const c = ctx.radioCaption; if (!c) return;
+  const age = (now - c.at) / 1000; if (age > 2) return;
+  hx.globalAlpha = Math.min(1, (2 - age) / 0.4);
+  hx.textAlign = 'center'; hx.font = fnt(800, 17);
+  txt(num(mRadio, c.text, mkRadio), w / 2, 88, c.kind === 'missile' ? RED : CREAM);
+  hx.globalAlpha = 1;
 }
 
 export function drawHUD() {
   const w = innerWidth, h = innerHeight, { plane, game, camera, world } = ctx;
+  if (hudRatio() !== hudR) resizeHud();   // quality level / devicePixelRatio changed (e.g. window moved to another screen)
   hx.setTransform(hud.width / w, 0, 0, hud.height / h, 0, 0);
   hx.clearRect(0, 0, w, h);
   hx.lineJoin = hx.lineCap = 'round';
   sight.g = sight.f = false;
+  const tNow = performance.now(), pdt = Math.min(0.1, (tNow - (polishT || tNow)) / 1000); polishT = tNow;
+  drawVignette(w, h, plane, game, pdt);
+  const ejected = ctx.eject?.phase === 'ejected';
+  if (game.mode && !game.paused) drawRadioCaption(w, tNow);
   if (game.mode) {
-    if (plane.alive) {
+    if (plane.alive && !ejected) {
       // boresight (gun cross)
       const g = project(tmpV.copy(plane.pos).addScaledVector(plane.fwd, 700), scr);
       if (!g.behind) {
@@ -350,7 +515,7 @@ export function drawHUD() {
         hx.beginPath();
         hx.moveTo(g.x - 18, g.y); hx.lineTo(g.x - 6, g.y); hx.moveTo(g.x + 6, g.y); hx.lineTo(g.x + 18, g.y);
         hx.moveTo(g.x, g.y - 18); hx.lineTo(g.x, g.y - 6); hx.moveTo(g.x, g.y + 6); hx.lineTo(g.x, g.y + 12);
-        ink(1.4);
+        ink(LW_SIGHT);
         hx.beginPath(); hx.arc(g.x, g.y, 1.6, 0, 7); hx.fillStyle = AMB; hx.fill();
       }
       // flight path marker
@@ -360,7 +525,7 @@ export function drawHUD() {
           sight.f = true; sight.fx = f.x; sight.fy = f.y;
           hx.beginPath(); hx.arc(f.x, f.y, 6, 0, 7);
           hx.moveTo(f.x - 18, f.y); hx.lineTo(f.x - 6, f.y); hx.moveTo(f.x + 6, f.y); hx.lineTo(f.x + 18, f.y);
-          hx.moveTo(f.x, f.y - 6); hx.lineTo(f.x, f.y - 13); ink(1.6);
+          hx.moveTo(f.x, f.y - 6); hx.lineTo(f.x, f.y - 13); ink(LW_SIGHT);
         }
       }
       // pitch ladder (cockpit)
@@ -368,7 +533,7 @@ export function drawHUD() {
         const pitch = Math.asin(THREE.MathUtils.clamp(plane.fwd.y, -1, 1)), roll = Math.atan2(-plane.right.y, plane.up.y);
         const focal = (h / 2) / Math.tan(camera.fov * DEG / 2);
         hx.save(); hx.translate(w / 2, h / 2); hx.rotate(-roll);
-        hx.font = `700 12px ${FONT}`; hx.textBaseline = 'middle';
+        hx.font = fnt(600, 12); hx.textBaseline = 'middle';
         for (let a = -90; a <= 90; a += 10) {
           if (Math.abs(pitch - a * DEG) > 0.6) continue;
           const dy = Math.tan(pitch - a * DEG) * focal, half = a === 0 ? 280 : 74, gap = a === 0 ? 40 : 28, tk = a > 0 ? 7 : -7;
@@ -376,8 +541,8 @@ export function drawHUD() {
           hx.beginPath();
           if (a === 0) { hx.moveTo(-half, dy); hx.lineTo(-gap, dy); hx.moveTo(gap, dy); hx.lineTo(half, dy); }
           else { hx.moveTo(-gap, dy + tk); hx.lineTo(-gap, dy); hx.lineTo(-half, dy); hx.moveTo(gap, dy + tk); hx.lineTo(gap, dy); hx.lineTo(half, dy); }
-          ink(1.3); hx.setLineDash([]);
-          if (a) { hx.textAlign = 'right'; txt(Math.abs(a), -half - 7, dy); hx.textAlign = 'left'; txt(Math.abs(a), half + 7, dy); }
+          ink(LW); hx.setLineDash([]);
+          if (a) { const t = numS(Math.abs(a)); hx.textAlign = 'right'; txt(t, -half - 7, dy); hx.textAlign = 'left'; txt(t, half + 7, dy); }
         }
         hx.restore(); hx.setLineDash([]);
       }
@@ -392,9 +557,9 @@ export function drawHUD() {
       vTape(xs, cy, kmh, 10, 50, 1.25, -1, H);
       if (plane.onGround === true) {   // rotation bug at ~280 km/h during the take-off roll
         const y = cy - (280 - kmh) * 1.25;
-        if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); hx.font = `800 12px ${FONT}`; hx.textAlign = 'left'; hx.textBaseline = 'middle'; txt('R', xs + 13, y, RED); }
+        if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); hx.font = fnt(800, 12); hx.textAlign = 'left'; hx.textBaseline = 'middle'; txt('R', xs + 13, y, RED); }
       }
-      readout(xs, cy, 1, String(Math.round(kmh)));
+      readout(xs, cy, 1, num(mSpd, Math.round(kmh), numS));
       // altitude (right), with the terrain below drawn as a hatched band
       const xa = w / 2 + off, ppa = 0.22;
       vTape(xa, cy, alt, 50, 250, ppa, 1, H);
@@ -406,26 +571,27 @@ export function drawHUD() {
         hx.lineWidth = 1; hx.strokeStyle = 'rgba(255,90,72,0.8)'; hx.stroke(); hx.restore();
         hx.beginPath(); hx.moveTo(xa - 4, top); hx.lineTo(xa + 16, top); ink(1.8, RED);
       }
-      readout(xa, cy, -1, String(Math.round(alt)));
+      readout(xa, cy, -1, num(mAlt, Math.round(alt), numS));
       // captions + secondary values sit above the tapes (the corners below belong to the cluster and the map)
-      hx.font = `700 11px ${FONT}`; hx.textBaseline = 'alphabetic';
+      hx.font = fnt(600, 11); hx.textBaseline = 'alphabetic';
       const yc = cy - H - 10, y1 = yc - 18, y2 = yc - 36;
       hx.textAlign = 'right'; txt('KM/H', xs - 4, yc, AMB_DIM);
       hx.textAlign = 'left'; txt('ALT  M', xa + 4, yc, AMB_DIM);
-      hx.font = `700 15px ${FONT}`;
+      hx.font = fnt(600, 15);
       const mach = typeof plane.mach === 'number' ? plane.mach : air.length() / 340;
       hx.textAlign = 'right';
-      txt(`M ${mach.toFixed(2)}`, xs - 4, y1);
-      if (typeof plane.gLoad === 'number') txt(`${plane.gLoad.toFixed(1)} g`, xs - 4, y2, Math.abs(plane.gLoad) > 7 ? RED : AMB);
+      txt(num(mMach, Math.round(mach * 100), mkMach), xs - 4, y1);
+      if (typeof plane.gLoad === 'number') txt(num(mG, Math.round(plane.gLoad * 10), mkG), xs - 4, y2, Math.abs(plane.gLoad) > 7 ? RED : AMB);
       hx.textAlign = 'left';
-      txt(`R ${Math.round(agl)}`, xa + 4, y1, agl < 150 ? RED : AMB);
+      txt(num(mR, Math.round(agl), mkR), xa + 4, y1, agl < 150 ? RED : AMB);
       const vs = typeof plane.vs === 'number' ? plane.vs : plane.vel.y;
-      txt(`VS ${vs >= 0 ? '+' : '−'}${Math.abs(vs).toFixed(0)}`, xa + 4, y2);
-      if (plane.throttle > 0.9) { hx.textAlign = 'right'; hx.font = `900 13px ${FONT}`; txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
+      txt(num(mVS, Math.round(vs), mkVS), xa + 4, y2);
+      if (plane.throttle > 0.9) { hx.textAlign = 'right'; hx.font = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
+      if (!game.paused) { drawCcipRing(plane, world); drawGunLead(w, h); drawSalvo(w, h); drawEjectPrompt(w, h, tNow); }
     }
     hx.textBaseline = 'alphabetic';
   }
-  for (const f of ctx.hudHooks) { hx.save(); f(hx, w, h); hx.restore(); }
+  for (const f of ctx.hudHooks) { hx.save(); f(hx, w, h); hx.restore(); }   // (combat debrief etc. must keep drawing after an ejection)
   if (due(miniSched, performance.now(), 1000 / 25)) drawMini(plane);   // ~25 Hz; the canvas keeps its last picture in between
 }
 
@@ -438,14 +604,14 @@ function buildBezel() {
   // ring
   g.beginPath(); g.arc(MR, MR, MR - 1, 0, 7); g.arc(MR, MR, MAP_R, 0, 7, true); g.fillStyle = '#101a2e'; g.fill('evenodd');
   g.beginPath(); g.arc(MR, MR, MR - 1.2, 0, 7); g.lineWidth = 1.6; g.strokeStyle = BRASS; g.stroke();
-  g.beginPath(); g.arc(MR, MR, MAP_R, 0, 7); g.lineWidth = 1; g.strokeStyle = 'rgba(230,220,196,0.7)'; g.stroke();
+  g.beginPath(); g.arc(MR, MR, MAP_R, 0, 7); g.lineWidth = 1; g.strokeStyle = 'rgba(230,220,196,0.55)'; g.stroke();
   for (let a = 0; a < 360; a += 10) {
     const r = a * DEG, s = Math.sin(r), co = -Math.cos(r), l = a % 30 ? 3 : 6;
     if (a % 90 === 0) continue;
     g.beginPath(); g.moveTo(MR + s * (MAP_R + 2), MR + co * (MAP_R + 2)); g.lineTo(MR + s * (MAP_R + 2 + l), MR + co * (MAP_R + 2 + l));
-    g.lineWidth = 1; g.strokeStyle = a % 30 ? 'rgba(230,220,196,0.45)' : 'rgba(230,220,196,0.8)'; g.stroke();
+    g.lineWidth = 1; g.strokeStyle = a % 30 ? 'rgba(230,220,196,0.3)' : 'rgba(230,220,196,0.62)'; g.stroke();
   }
-  g.font = `900 12px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = fnt(900, 12); g.textAlign = 'center'; g.textBaseline = 'middle';
   for (const [a, l] of [[0, 'N'], [90, 'E'], [180, 'S'], [270, 'W']]) {
     const r = a * DEG; g.fillStyle = a ? CREAM : '#E2283F';
     g.fillText(l, MR + Math.sin(r) * (MR - 8), MR - Math.cos(r) * (MR - 8) + 0.5);
@@ -467,14 +633,15 @@ function drawMini(plane) {
   mx.beginPath(); mx.arc(MR, MR, MAP_R / 2, 0, 7); mx.setLineDash([2, 4]); mx.lineWidth = 1; mx.strokeStyle = 'rgba(230,220,196,0.35)'; mx.stroke(); mx.setLineDash([]);
   // places
   mx.textAlign = 'center'; mx.textBaseline = 'alphabetic'; mx.lineJoin = 'round';
-  for (const p of world.places) {
-    const [a, b] = toMini(p.p);
-    if ((a - MR) ** 2 + (b - MR) ** 2 > (MAP_R + 30) ** 2) continue;
+  const PL = world.places, kM = MAP_R / RANGE, rr = (MAP_R + 30) * (MAP_R + 30);
+  for (let i = 0; i < PL.length; i++) {
+    const p = PL[i], a = MR + (p.p.x - mcx) * kM, b = MR + (p.p.z - mcz) * kM;
+    if ((a - MR) * (a - MR) + (b - MR) * (b - MR) > rr) continue;
     const big = p.cls === 'big', peak = p.cls === 'peak';
     if (peak) { mx.beginPath(); mx.moveTo(a, b - 4); mx.lineTo(a + 3.5, b + 2); mx.lineTo(a - 3.5, b + 2); mx.closePath(); mx.fillStyle = '#E58C6B'; mx.fill(); }
     else { mx.fillStyle = big ? '#E2283F' : CREAM; mx.fillRect(a - (big ? 2.5 : 1.5), b - (big ? 2.5 : 1.5), big ? 5 : 3, big ? 5 : 3); }
-    mx.font = big ? `800 12px ${FONT}` : `700 10px ${FONT}`;
-    const n = big ? clean(p.n).toUpperCase() : clean(p.n);
+    mx.font = big ? fnt(800, 12) : fnt(700, 10);
+    const n = p.miniName ?? (p.miniName = big ? clean(p.n).toUpperCase() : clean(p.n));
     mx.lineWidth = 3; mx.strokeStyle = 'rgba(12,21,39,0.85)'; mx.strokeText(n, a, b - 6); mx.fillStyle = big ? CREAM : 'rgba(230,220,196,0.85)'; mx.fillText(n, a, b - 6);
   }
   for (const f of ctx.miniHooks) { mx.save(); f(mx, toMini); mx.restore(); }
@@ -486,8 +653,8 @@ function drawMini(plane) {
   }
   mx.restore();
   mx.drawImage(bezel, 0, 0, MSZ, MSZ);
-  mx.font = `700 9px ${FONT}`; mx.textAlign = 'center'; mx.fillStyle = 'rgba(230,220,196,0.75)';
-  mx.fillText(`${RANGE / 2000} KM`, MR, MR + MAP_R / 2 - 3);
+  mx.font = fnt(700, 9); mx.textAlign = 'center'; mx.fillStyle = 'rgba(230,220,196,0.75)';
+  mx.fillText(RANGE_TXT, MR, MR + MAP_R / 2 - 3);
   // heading bug on the ring + own ship
   mx.save(); mx.translate(MR, MR); mx.rotate(hd);
   mx.beginPath(); mx.moveTo(0, -MAP_R + 1); mx.lineTo(-5, -MAP_R - 7); mx.lineTo(5, -MAP_R - 7); mx.closePath(); mx.fillStyle = AMB; mx.fill();

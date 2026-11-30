@@ -90,7 +90,7 @@ const night = () => clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
 const S = {
   simT: 0, sinceSpawn: 0, active: false, tracked: false, trackT: -1e9, lastLaunch: -1e9, prevAlive: true,
   flares: T.flares, flareRegenT: 0, flareCd: 0,
-  toneT: 0, warble: false, flashT: 0, flashK: 0, shake: 0, lowMsg: 0, msg: '',
+  toneT: 0, warble: false, inbound: false, flashT: 0, flashK: 0, shake: 0, lowMsg: 0, msg: '',
   losIdx: 0, thrustBase: 0, damaged: 0,
   chaff: T.chaff, chaffRegenT: 0, qF: 0, qC: 0, qT: 0, cm: 'SEMI', cue: false, cueT: 0, cueOff: 0, autoFlash: 0, towLeft: T.towed,
   stats: { launch: 0, out: {}, flaresUsed: 0, chaffUsed: 0, autoSalvos: 0 },
@@ -737,7 +737,7 @@ const player = {
   health: 100, max: 100,
   damage(amount, source = 'unknown', hitPos) {
     const { plane, game } = ctx;
-    if (!game.mode || !plane.alive || !(amount > 0)) return;
+    if (!game.mode || !plane.alive || plane.doomed || !(amount > 0)) return;   // doomed: already at 0, ejection pending (effects.js)
     const before = player.health;
     player.health = Math.max(0, player.health - amount);
     S.flashT = 1; S.flashK = clamp(0.25 + amount / 55, 0.25, 1);
@@ -745,7 +745,7 @@ const player = {
     ctx.audio.burst(0.35, 1500, 'bandpass', clamp(amount / 60, 0.15, 0.7));
     ctx.audio.tone(210, 80, 0.3, clamp(amount / 400, 0.03, 0.15), 'sawtooth');
     void hitPos; void source;
-    if (player.health <= 0) { ctx.crash('Shot down!'); return; }
+    if (player.health <= 0) { if (!ctx.eject?.doom?.()) ctx.crash('Shot down!'); return; }   // effects.js: 3 s EJECT window, else straight to the crash
     if (amount >= 15 || (before >= 25 && player.health < 25)) {
       const h = Math.round(player.health);
       ctx.showMsg(player.health < 25 ? `Hit! Engine fire – ${h} %<br><span style="font-size:20px">thrust reduced · head for home</span>`
@@ -794,9 +794,12 @@ function anyLock() {
 }
 function updateTones(dt) {
   S.toneT -= dt;
-  if (!S.active && !ext.length) return;
+  if (!S.active && !ext.length) { S.inbound = false; return; }
   const vol = 0.05;
-  if (missileOnPlayer()) {
+  const inbound = missileOnPlayer();
+  if (inbound && !S.inbound && ctx.plane.alive && !ctx.plane.doomed) ctx.audio.radio?.('missile');   // radio callout on a new inbound
+  S.inbound = inbound;
+  if (inbound) {
     if (S.toneT <= 0) { S.warble = !S.warble; ctx.audio.tone(S.warble ? 1550 : 1050, S.warble ? 1300 : 850, 0.085, vol * 1.2, 'square'); S.toneT = 0.09; }
     return;
   }
@@ -814,7 +817,7 @@ function updateTones(dt) {
   }
 }
 function warning() {
-  if (!FIGHT(ctx.game.mode) || !ctx.plane.alive || ctx.plane.danger) return '';   // PULL UP (main.js) wins
+  if (!FIGHT(ctx.game.mode) || !ctx.plane.alive || ctx.plane.danger || ctx.plane.doomed) return '';   // PULL UP (main.js) / EJECT (effects.js) win
   if (missileOnPlayer()) return 'MISSILE';
   if (anyLock()) return 'SAM LOCK';
   return '';

@@ -17,5 +17,8 @@ export const ctx = {
   targets: [],      // {pos:Vector3, vel:Vector3, radius, alive, kind, hit(source)} — anything guns/missiles can hit   // fn(mode)       — called when a new game starts
   showMsg: () => {}, crash: () => {}, toScreen: null,
   audio: { burst() {}, tone() {} },
-  fx: { explode() {} },
+  fx: { explode() {} },   // + impact(pos, 'ground'|'roof'|'water') from effects.js (cannon hits)
+  // combat polish (see ARCHITECTURE.md): salvo (weapons.js missile salvo lock), gunLead (weapons.js gun pipper solution),
+  // eject (effects.js ejection sequence; plane.doomed = integrity 0, stick dead), radioCaption (audio.js callout subtitle)
+  salvo: null, gunLead: null, eject: null, radioCaption: null,
 };

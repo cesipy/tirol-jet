@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tirol Jet – Absam · Gnadenwald · Innsbruck</title>
+<title>Tirol Jet – Innsbruck</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2314213A'/%3E%3Ccircle cx='20' cy='15' r='6' fill='%23FFC86B'/%3E%3Cpath d='M0 26 6 17 8 19 10 12 11 16 15 9 19 16 23 12 32 22V32H0Z' fill='%23C8102E'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -99,107 +99,149 @@
 
   /* while the menu/poster is up, the cockpit instruments are put away */
   body:has(#menu[style*="flex"]) :is(#hud, #stats, #mission, #msg, #warn, #minimap) { display: none !important; }
-  body:has(#menu[style*="flex"]) #labels { opacity: .28; }
+  body:has(#menu[style*="flex"]) #labels { opacity: .14; }
   body:has(#menu[style*="flex"]) #credits { left: 50%; transform: translateX(-50%); bottom: 26px; white-space: nowrap; font-size: 11px; color: rgba(243,233,210,.6); z-index: 6; }
 
-  /* ================================ POSTER MENU ================================ */
+  /* ================================ HOME SCREEN ================================ */
+  /* one column: title + emblem -> three mission tickets in a row -> a quiet secondary row. Controls and settings open as sheets. */
   #menu { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 5;
           background:
-            radial-gradient(120% 90% at 62% 55%, transparent 30%, rgba(7,12,23,.7) 100%),
-            linear-gradient(90deg, rgba(7,12,23,.95) 0%, rgba(9,15,29,.86) 36%, rgba(12,21,39,.42) 62%, rgba(7,12,23,.7) 100%),
-            linear-gradient(180deg, rgba(7,12,23,.55), rgba(12,21,39,.15) 35%, rgba(12,21,39,.2) 65%, rgba(7,12,23,.8)); }
-  #menu .frame { position: absolute; inset: 16px; border: 1px solid rgba(243,233,210,.38); pointer-events: none; }
-  #menu .frame::before, #menu .frame::after { content: ""; position: absolute; inset: 5px; border: 1px solid rgba(243,233,210,.14); }
-  #menu .frame::after { inset: auto 0 -1px 0; height: 0; border: 0; }
-  #menu .edge { position: absolute; top: 25px; left: 0; right: 0; display: flex; justify-content: space-between; padding: 0 44px;
-                font: 700 11px var(--disp); letter-spacing: .38em; text-transform: uppercase; color: rgba(243,233,210,.6); pointer-events: none; }
-  #menu .edge b { color: var(--red-hi); font-weight: 700; }
-  .poster { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: clamp(24px, 4vw, 72px); align-items: center;
-            width: min(1320px, calc(100vw - 96px)); max-height: calc(100vh - 80px); }
-  .left { min-width: 0; }
-  .kicker { font: 700 13px var(--disp); letter-spacing: .42em; text-transform: uppercase; color: var(--brass); display: flex; align-items: center; gap: 14px; }
-  .kicker::after { content: ""; flex: 0 0 90px; height: 1px; background: currentColor; opacity: .7; }
-  .lockup { display: flex; align-items: center; gap: clamp(14px, 2vw, 26px); margin: 6px 0 4px; }
-  .lockup .emblem { width: clamp(110px, 16vh, 150px); height: clamp(110px, 16vh, 150px); flex: none; }
-  #menu h1 { margin: 0; font: 900 clamp(84px, 14.5vh, 148px)/.82 var(--disp); letter-spacing: -.005em; text-transform: uppercase; color: var(--cream); }
-  #menu h1 span { color: var(--red-hi); margin-left: .08em; -webkit-text-stroke: 0; }
-  #menu h1 small { display: block; font: italic 400 clamp(18px, 2.4vh, 23px)/1.1 var(--serif); letter-spacing: .01em; text-transform: none; color: var(--amber); margin: 10px 0 0 4px; }
-  .sub { font: 400 19px/1.35 var(--serif); color: rgba(243,233,210,.88); max-width: 560px; margin: 14px 0 20px; }
-  .sub em { color: var(--cream); font-size: 21px; }
+            radial-gradient(110% 85% at 50% 45%, rgba(12,21,39,.25) 20%, rgba(7,12,23,.82) 100%),
+            linear-gradient(180deg, rgba(7,12,23,.72), rgba(12,21,39,.38) 40%, rgba(12,21,39,.45) 62%, rgba(7,12,23,.9)); }
+  #menu .frame { position: absolute; inset: 16px; border: 1px solid rgba(243,233,210,.28); pointer-events: none; }
+  .home { position: relative; display: flex; flex-direction: column; align-items: center; width: min(1060px, calc(100vw - 72px)); max-height: calc(100vh - 70px); }
+  .lockup { display: flex; align-items: center; gap: clamp(14px, 2vw, 24px); }
+  .lockup .emblem { width: clamp(84px, 14vh, 128px); height: clamp(84px, 14vh, 128px); flex: none; filter: drop-shadow(0 6px 16px rgba(0,0,0,.4)); }
+  #menu h1 { margin: 0; font: 900 clamp(72px, 13vh, 132px)/.82 var(--disp); letter-spacing: -.005em; text-transform: uppercase; color: var(--cream);
+             text-shadow: 0 4px 24px rgba(7,12,23,.5); }
+  #menu h1 span { color: var(--red-hi); margin-left: .08em; }
+  #menu h1 small { display: block; font: italic 400 clamp(17px, 2.3vh, 22px)/1.1 var(--serif); letter-spacing: .01em; text-transform: none; color: var(--amber); margin: 10px 0 0 4px; }
 
-  /* boarding-pass tickets */
-  .tickets { display: flex; flex-direction: column; gap: 12px; max-width: 600px; filter: drop-shadow(0 8px 14px rgba(0,0,0,.35)); }
-  #menu .ticket { all: unset; box-sizing: border-box; display: block; cursor: pointer; position: relative; color: var(--cream);
+  /* resume: a slim brass bar above the tickets */
+  #menu #resume { all: unset; box-sizing: border-box; cursor: pointer; margin: clamp(14px, 3vh, 28px) 0 -6px; padding: 8px 22px 7px; border-radius: 3px;
+                  font: 800 18px/1 var(--disp); letter-spacing: .2em; text-transform: uppercase; color: var(--char); background: var(--brass);
+                  box-shadow: 0 6px 16px rgba(0,0,0,.35); transition: transform .15s ease, background .15s; }
+  #menu #resume:hover, #menu #resume:focus-visible { background: #DDBA70; transform: translateY(-2px); }
+  #menu #resume kbd { margin-left: 10px; background: var(--char); }
+
+  /* boarding-pass tickets: three in one row, notched perforation above the stub */
+  .tickets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(12px, 1.8vw, 22px); width: 100%;
+             margin-top: clamp(18px, 4vh, 40px); filter: drop-shadow(0 10px 18px rgba(0,0,0,.4)); }
+  #menu .ticket { all: unset; box-sizing: border-box; cursor: pointer; display: flex; flex-direction: column; min-width: 0; color: var(--cream); border-radius: 3px;
     background: linear-gradient(180deg, var(--paper), var(--paper2)); box-shadow: inset 0 0 0 1px rgba(201,164,92,.38);
-    -webkit-mask: radial-gradient(circle 10px at calc(100% - 118px) 0, transparent 97%, #000) top / 100% 51% no-repeat,
-                  radial-gradient(circle 10px at calc(100% - 118px) 100%, transparent 97%, #000) bottom / 100% 51% no-repeat;
-            mask: radial-gradient(circle 10px at calc(100% - 118px) 0, transparent 97%, #000) top / 100% 51% no-repeat,
-                  radial-gradient(circle 10px at calc(100% - 118px) 100%, transparent 97%, #000) bottom / 100% 51% no-repeat;
-    transition: transform .18s ease; border-radius: 3px; }
-  #menu .ticket:hover, #menu .ticket:focus-visible { transform: translateX(6px) rotate(-.35deg); box-shadow: inset 0 0 0 1px rgba(201,164,92,.75); background: linear-gradient(180deg, #223152, #16213A); }
-  #menu .ticket:active { transform: translateX(6px) translateY(1px); }
-  .t-wrap { display: flex; align-items: stretch; }
-  .t-main { flex: 1; min-width: 0; padding: 0 18px 10px 0; display: flex; flex-direction: column; }
-  .t-head { display: flex; justify-content: space-between; align-items: center; background: var(--char); color: var(--muted);
-            margin: 0 -18px 0 0; padding: 5px 18px 4px; font: 700 11px/1.2 var(--disp); letter-spacing: .3em; text-transform: uppercase; }
-  .t-head i { font: italic 13px var(--serif); letter-spacing: .02em; text-transform: none; opacity: .8; }
-  .ticket.alt .t-head, .ticket.alt .t-stub .no { background: var(--red); color: var(--cream); }
-  .t-body { padding: 8px 0 0 18px; display: grid; grid-template-columns: auto 1fr; gap: 2px 18px; align-items: end; }
-  .t-title { font: 900 34px/.9 var(--disp); text-transform: uppercase; letter-spacing: .01em; }
-  .t-title em { display: block; font: italic 400 17px/1.15 var(--serif); text-transform: none; color: var(--amber); margin-top: 4px; letter-spacing: 0; }
-  .t-route { display: flex; align-items: flex-end; gap: 8px; justify-self: end; font: 800 22px/1 var(--disp); letter-spacing: .04em; }
-  .t-route small { display: block; font: 700 9px/1.4 var(--disp); letter-spacing: .26em; color: var(--muted); text-transform: uppercase; }
-  .t-route .arr { color: var(--red-hi); font-size: 16px; padding-bottom: 3px; }
-  .t-prof { display: block; width: calc(100% - 18px); height: 28px; margin: 6px 0 0 18px; }
-  .t-desc { padding-left: 18px; font: 400 15px/1.25 var(--serif); color: rgba(230,220,196,.72); }
-  .t-stub { flex: 0 0 118px; border-left: 2px dashed rgba(201,164,92,.35); display: flex; flex-direction: column; text-align: center; }
-  .t-stub .no { background: var(--char); color: var(--muted); font: 700 11px/1.2 var(--disp); letter-spacing: .3em; padding: 5px 0 4px; }
-  .t-stub dl { margin: 6px 0 0; display: grid; grid-template-columns: 1fr; gap: 1px; }
-  .t-stub dt { font: 700 9px/1.3 var(--disp); letter-spacing: .26em; text-transform: uppercase; color: var(--muted); }
-  .t-stub dd { margin: 0 0 3px; font: 800 19px/1 var(--disp); letter-spacing: .04em; }
-  .ticket.resume .t-main { padding-bottom: 8px; }
-  .ticket.resume .t-title { font-size: 28px; }
-  .ticket.resume .t-head, .ticket.resume .t-stub .no { background: var(--brass); color: var(--char); }
+    -webkit-mask: radial-gradient(circle 9px at 0 calc(100% - 42px), transparent 97%, #000) left / 51% 100% no-repeat,
+                  radial-gradient(circle 9px at 100% calc(100% - 42px), transparent 97%, #000) right / 51% 100% no-repeat;
+            mask: radial-gradient(circle 9px at 0 calc(100% - 42px), transparent 97%, #000) left / 51% 100% no-repeat,
+                  radial-gradient(circle 9px at 100% calc(100% - 42px), transparent 97%, #000) right / 51% 100% no-repeat;
+    transition: transform .18s ease, background .18s; }
+  #menu .ticket:hover, #menu .ticket:focus-visible { transform: translateY(-5px) rotate(-.4deg); box-shadow: inset 0 0 0 1px rgba(201,164,92,.8); background: linear-gradient(180deg, #223152, #16213A); }
+  #menu .ticket:active { transform: translateY(-3px); }
+  .t-head { display: flex; justify-content: space-between; background: var(--char); color: var(--muted); padding: 6px 16px 5px;
+            font: 700 11px/1.2 var(--disp); letter-spacing: .3em; text-transform: uppercase; }
+  .ticket.alt .t-head { background: var(--red); color: var(--cream); }
+  .t-title { padding: 14px 16px 0; font: 900 clamp(28px, 4.4vh, 38px)/.9 var(--disp); text-transform: uppercase; letter-spacing: .01em; }
+  .t-title em { display: block; font: italic 400 17px/1.2 var(--serif); text-transform: none; color: var(--amber); margin-top: 6px; letter-spacing: 0; }
+  .t-prof { display: block; width: calc(100% - 32px); height: 26px; margin: 12px 16px 12px; }
+  .t-stub { display: flex; justify-content: space-between; align-items: center; height: 42px; padding: 0 16px; margin-top: auto;
+            border-top: 2px dashed rgba(201,164,92,.35); font: 800 15px/1 var(--disp); letter-spacing: .08em; text-transform: uppercase; }
+  .t-stub small { font: 700 9px/1 var(--disp); letter-spacing: .26em; color: var(--muted); margin-right: 6px; }
+  .t-stub .go { color: var(--red-hi); letter-spacing: .2em; font-size: 13px; transition: letter-spacing .18s; }
+  #menu .ticket:hover .go, #menu .ticket:focus-visible .go { letter-spacing: .32em; }
 
-  #best { margin-top: 14px; font: 700 14px var(--disp); letter-spacing: .2em; text-transform: uppercase; color: var(--amber); display: inline-block;
+  .primer { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 14px; max-width: 900px; margin: 14px auto 4px; font: 12px/1.6 var(--serif, serif); color: rgba(243,233,210,.75); }
+  .primer kbd { font: 600 10.5px/1 ui-monospace, Menlo, monospace; padding: 2px 5px; margin-right: 3px; border: 1px solid rgba(243,233,210,.35); border-radius: 3px; color: #F3E9D2; background: rgba(12,21,39,.55); }
+  .primer em { flex-basis: 100%; text-align: center; font-style: italic; color: rgba(243,233,210,.6); }
+  .primer a { color: #E8C27A; }
+  /* secondary row: quiet text buttons */
+  .sec { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 26px; margin-top: clamp(16px, 3.4vh, 32px); }
+  #menu .sec button { all: unset; cursor: pointer; padding: 5px 2px 3px; font: 700 14px/1 var(--disp); letter-spacing: .32em; text-transform: uppercase;
+                      color: rgba(230,220,196,.78); border-bottom: 1.5px solid transparent; transition: color .15s, border-color .15s; }
+  #menu .sec button:hover, #menu .sec button:focus-visible { color: var(--cream); border-bottom-color: var(--red-hi); }
+  #menu .sec button[hidden] { display: none; }
+  .sec .dot { width: 4px; height: 4px; border-radius: 50%; background: var(--brass); opacity: .6; }
+  .sec .dot:first-child, .sec [hidden] + .dot { display: none; }
+
+  #best { margin-top: 16px; font: 700 13px var(--disp); letter-spacing: .2em; text-transform: uppercase; color: var(--amber); display: inline-block;
           border: 1.5px solid var(--amber); padding: 5px 12px 4px; transform: rotate(-1.2deg); border-radius: 2px; }
   #best:empty { display: none; }
+  .tip { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 6px 8px 6px 14px; border-radius: 3px; background: rgba(10,16,28,.82);
+         border-left: 3px solid var(--amber); font: italic 15px/1.2 var(--serif); color: var(--cream); }
+  .tip[hidden] { display: none; }
+  .tip b { font: 800 12px var(--disp); letter-spacing: .2em; text-transform: uppercase; color: var(--amber); font-style: normal; }
+  #menu .tip button { all: unset; cursor: pointer; padding: 2px 8px; font: 700 16px/1 var(--disp); color: var(--muted); }
+  #menu .tip button:hover { color: var(--cream); }
+  .knee .tip { margin: 12px 0 0; background: rgba(26,34,54,.9); }
+  #menu .tip button:last-child { margin-left: auto; }
 
-  /* kneeboard card */
-  .knee { position: relative; background: #D2C4A3; color: var(--ink); border-radius: 6px; padding: 26px 22px 16px;
-          box-shadow: 0 18px 40px rgba(0,0,0,.45), inset 0 0 0 1px rgba(26,34,54,.12); transform: rotate(.6deg);
+  /* ---------- sheets (Steuerung / Einstellungen): kneeboard cards over a dimmed backdrop ---------- */
+  .sheet { position: absolute; inset: 0; z-index: 2; display: flex; align-items: center; justify-content: center; background: rgba(7,12,23,.62); }
+  .sheet[hidden] { display: none; }
+  .knee { position: relative; background: #D2C4A3; color: var(--ink); border-radius: 6px; padding: 26px 24px 16px; max-height: calc(100vh - 70px); overflow: auto;
+          box-shadow: 0 18px 40px rgba(0,0,0,.45), inset 0 0 0 1px rgba(26,34,54,.12); transform: rotate(.4deg); box-sizing: border-box;
           background-image: repeating-linear-gradient(180deg, transparent 0 25px, rgba(26,34,54,.07) 25px 26px), radial-gradient(130% 80% at 40% 20%, #DDD0B0, #BFAF8B); }
-  .knee .clip { position: absolute; top: -14px; left: 50%; transform: translateX(-50%); width: 120px; height: 26px; border-radius: 6px 6px 3px 3px;
-                background: linear-gradient(180deg, #E2C987, #A9853F 60%, #8E6D2F); box-shadow: 0 3px 6px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.5); }
-  .knee .clip::after { content: ""; position: absolute; left: 50%; top: 7px; width: 20px; height: 8px; transform: translateX(-50%); border-radius: 4px; background: #6B5021; box-shadow: inset 0 1px 2px rgba(0,0,0,.5); }
-  .knee-h { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid var(--ink); padding-bottom: 6px; }
+  .knee.wide { width: min(940px, calc(100vw - 60px)); }
+  .knee.narrow { width: min(460px, calc(100vw - 60px)); }
+  .knee .clip { position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: 120px; height: 14px; border-radius: 0 0 4px 4px;
+                background: linear-gradient(180deg, #E2C987, #A9853F 60%, #8E6D2F); box-shadow: 0 3px 6px rgba(0,0,0,.35); }
+  .knee-h { display: flex; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 2px solid var(--ink); padding-bottom: 6px; }
   .knee-h span { font: 900 24px/1 var(--disp); letter-spacing: .08em; text-transform: uppercase; }
-  .knee-h b { font: 700 11px var(--disp); letter-spacing: .2em; color: var(--red); border: 1.5px solid var(--red); padding: 3px 6px 2px; transform: rotate(-2deg); }
-  .knee h3 { margin: 12px 0 5px; font: 700 10px var(--disp); letter-spacing: .32em; text-transform: uppercase; color: #7d6b48; }
+  .knee-h b { font: 700 11px var(--disp); letter-spacing: .2em; color: var(--red); border: 1.5px solid var(--red); padding: 3px 6px 2px; transform: rotate(-2deg); margin-left: auto; }
+  #menu .knee .x { all: unset; cursor: pointer; font: 800 22px/1 var(--disp); color: var(--ink); padding: 0 4px; }
+  #menu .knee .x:hover { color: var(--red); }
+  .knee h3 { margin: 10px 0 4px; font: 700 10px var(--disp); letter-spacing: .32em; text-transform: uppercase; color: #7d6b48; }
+  .kcols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 28px; }
   .check { margin: 0; padding: 0; list-style: none; counter-reset: c; }
-  .check li { counter-increment: c; display: flex; gap: 10px; align-items: baseline; font: 400 15.5px/1.3 var(--serif); padding: 2px 0; }
+  .check li { counter-increment: c; display: flex; gap: 10px; align-items: baseline; font: 400 15px/1.3 var(--serif); padding: 1px 0; }
   .check li::before { content: counter(c); flex: none; width: 18px; height: 18px; border-radius: 50%; background: var(--night); color: var(--cream);
                       font: 800 11px/18px var(--disp); text-align: center; transform: translateY(-1px); }
   .check b { font: 800 14px var(--disp); letter-spacing: .1em; text-transform: uppercase; }
-  #menu table { width: 100%; border-collapse: collapse; font: 400 15px/1.2 var(--serif); color: var(--ink); }
-  #menu td { padding: 3.5px 0; vertical-align: middle; border-bottom: 1px dotted rgba(26,34,54,.22); }
+  #menu table { width: 100%; border-collapse: collapse; font: 400 14.5px/1.2 var(--serif); color: var(--ink); }
+  #menu td { padding: 3px 0; vertical-align: middle; border-bottom: 1px dotted rgba(26,34,54,.22); }
   #menu tr:last-child td { border-bottom: 0; }
   #menu td:first-child { white-space: nowrap; padding-right: 10px; width: 1%; }
-  #menu td kbd { margin: 0; }
   #menu td em { color: #7d6b48; }
   kbd { display: inline-block; min-width: 13px; padding: 2px 5px 1px; margin: 0 1px; border-radius: 3px; text-align: center;
         font: 700 12px/1.1 var(--disp); letter-spacing: .06em; color: var(--cream); background: var(--ink); box-shadow: 0 2px 0 #000, inset 0 1px 0 rgba(255,255,255,.18); vertical-align: 1px; }
   .check kbd { font-size: 11px; }
   .sep { font: italic 13px var(--serif); color: #8a7a5a; margin: 0 1px; }
-  .knee .foot { margin-top: 10px; font: italic 13.5px/1.3 var(--serif); color: #6a5a3c; text-align: right; }
+  .knee .foot { margin-top: 8px; font: italic 13.5px/1.3 var(--serif); color: #6a5a3c; text-align: right; }
 
-  .setting { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding-top: 8px; border-top: 2px solid var(--ink); }
-  .setting label { font: 800 13px var(--disp); letter-spacing: .24em; text-transform: uppercase; }
-  .setting .hint { font: italic 13px var(--serif); color: #7d6b48; margin-left: auto; }
+  /* settings rows */
+  .setting { display: flex; align-items: center; gap: 12px; padding: 10px 0 9px; border-bottom: 1px dotted rgba(26,34,54,.3); }
+  .setting:last-of-type { border-bottom: 0; }
+  .setting label, .setting .lb { font: 800 13px var(--disp); letter-spacing: .22em; text-transform: uppercase; }
+  .setting .hint { display: block; font: italic 13px/1.2 var(--serif); color: #7d6b48; letter-spacing: 0; text-transform: none; font-weight: 400; margin-top: 2px; }
+  #menu .setting > :last-child { margin-left: auto; flex: none; }
   #quality { appearance: none; -webkit-appearance: none; cursor: pointer; font: 800 13px var(--disp); letter-spacing: .14em; text-transform: uppercase;
              color: var(--cream); background: var(--ink) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0h10L5 6z' fill='%23C9A45C'/%3E%3C/svg%3E") no-repeat right 8px center;
              border: 0; border-radius: 3px; padding: 5px 26px 4px 10px; box-shadow: 0 2px 0 #000; }
-  #quality:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  #menu .knee :is(button, select):focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  .seg { display: inline-flex; border-radius: 3px; overflow: hidden; box-shadow: 0 2px 0 #000; }
+  #menu .seg button { all: unset; cursor: pointer; padding: 5px 10px 4px; font: 800 12px var(--disp); letter-spacing: .14em; text-transform: uppercase;
+                      color: rgba(230,220,196,.6); background: var(--ink); }
+  #menu .seg button + button { border-left: 1px solid rgba(230,220,196,.15); }
+  #menu .seg button.on { color: var(--char); background: var(--brass); }
+  #menu .sw { all: unset; cursor: pointer; position: relative; width: 44px; height: 22px; border-radius: 11px; background: #8d7f62; box-shadow: inset 0 1px 3px rgba(0,0,0,.4); transition: background .15s; }
+  #menu .sw::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--cream); box-shadow: 0 1px 2px rgba(0,0,0,.4); transition: left .15s; }
+  #menu .sw[aria-pressed="true"] { background: var(--red); }
+  #menu .sw[aria-pressed="true"]::after { left: 25px; }
+
+  /* ---------- HUD toggle (H) + photo mode (O) ---------- */
+  body.hud-off :is(#hud, #labels, #stats, #mission, #minimap) { display: none !important; }
+  body.photo :is(#hud, #labels, #stats, #mission, #msg, #warn, #minimap) { display: none !important; }
+  body.photo canvas#gl { cursor: grab; }
+  body.photo.dragging canvas#gl { cursor: grabbing; }
+  #photoBar { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 14px;
+              padding: 7px 8px 7px 16px; border-radius: 4px; background: rgba(10,16,28,.82); border-top: 3px solid var(--red); color: var(--cream);
+              font: italic 14px/1.25 var(--serif); white-space: nowrap; box-shadow: 0 8px 22px rgba(0,0,0,.35); }
+  #photoBar[hidden] { display: none; }
+  #photoBar b { font: 800 14px var(--disp); letter-spacing: .24em; text-transform: uppercase; font-style: normal; }
+  #photoBar kbd { font-size: 11px; }
+  #photoBar button { all: unset; cursor: pointer; padding: 6px 12px 5px; border-radius: 3px; font: 800 13px/1 var(--disp); letter-spacing: .16em; text-transform: uppercase; background: var(--ink); color: var(--cream); }
+  #photoBar button.pri { background: var(--red); }
+  #photoBar button:hover { filter: brightness(1.2); }
+  #photoBar .st { color: var(--amber); min-width: 0; }
+  #photoFlash { position: fixed; inset: 0; z-index: 3; background: #fff; opacity: 0; pointer-events: none; transition: opacity .5s ease-out; }
 
   /* ================================ LOADING ================================ */
   #loading { position: fixed; inset: 0; z-index: 10; display: flex; align-items: center; justify-content: center; flex-direction: column;
@@ -215,8 +257,8 @@
                             animation: ld 2.2s ease-in-out infinite; }
   #loading .ld-steps { position: relative; height: 18px; width: 420px; margin-top: 12px; font: 700 11px/18px var(--disp); letter-spacing: .3em; text-transform: uppercase; color: rgba(230,220,196,.6); text-align: center; }
   #loading .ld-steps::after { content: "Orthofotos werden entwickelt"; display: block; animation: ldtext 20s step-end infinite, ldfade 4s ease-in-out infinite; }
-  @keyframes ldtext { 0% { content: "Orthofotos werden entwickelt"; } 20% { content: "Die Nordkette wird vermessen"; } 40% { content: "Wald in Gnadenwald wird gepflanzt"; }
-                      60% { content: "Absam & Hall werden gebaut"; } 80% { content: "Der Jet wird in Kranebitten betankt"; } }
+  @keyframes ldtext { 0% { content: "Orthofotos werden entwickelt"; } 20% { content: "Die Nordkette wird vermessen"; } 40% { content: "Der Wald wird gepflanzt"; }
+                      60% { content: "Innsbruck wird gebaut"; } 80% { content: "Der Jet wird in Kranebitten betankt"; } }
   @keyframes ldfade { 0% { opacity: 0; } 12%, 88% { opacity: 1; } 100% { opacity: 0; } }
   #loading .ld-emblem { animation: ldglow 4s ease-in-out infinite; border-radius: 50%; }
   @keyframes ldfill { 0% { width: 2%; } 100% { width: 94%; } }
@@ -225,42 +267,24 @@
   #loading { isolation: isolate; }
   @keyframes ld { 0% { left: -60px; } 100% { left: 100%; } }
 
-  @media (max-width: 1100px), (max-height: 720px) {
-    .poster { grid-template-columns: minmax(0, 1fr) 330px; }
-    .sub { font-size: 17px; margin: 8px 0 12px; }
-    #menu td { padding: 2px 0; font-size: 14px; }
-    .t-prof { display: none; }
-  }
   @media (max-height: 700px) {
     #minimap { width: 172px !important; height: 172px !important; }
     #stats .r { font-size: 16px; padding: 1px 8px 2px; min-width: 44px; }
     #stats .k { font-size: 9px; }
     #mission { top: 70px; }
     #msg { font-size: 30px; }
-    #menu .edge { display: none; }
-    .lockup .emblem { width: 84px; height: 84px; }
-    #menu h1 { font-size: 78px; }
-    #menu h1 small { font-size: 17px; margin-top: 6px; }
-    .sub { font-size: 15.5px; margin: 6px 0 10px; }
-    .tickets { gap: 8px; }
-    .t-desc, .t-prof { display: none; }
-    .t-main { padding-bottom: 6px; }
-    .t-title { font-size: 28px; }
-    .t-title em { font-size: 15px; }
-    .t-route { font-size: 18px; }
-    .t-stub dd { font-size: 16px; }
-    .t-stub dl { margin-top: 3px; }
-    .knee { padding: 20px 16px 10px; }
+    .t-prof { display: none; }
+    .t-title { padding-bottom: 14px; }
+    .knee { padding: 20px 18px 10px; }
     .knee-h span { font-size: 20px; }
-    .knee h3 { margin: 7px 0 3px; }
+    .knee h3 { margin: 6px 0 2px; }
     .check li { font-size: 13.5px; padding: 0; }
     #menu td { padding: 1px 0; font-size: 13px; }
     #menu td kbd { font-size: 11px; padding: 1px 4px 0; }
     .knee .foot { display: none; }
-    .setting { margin-top: 6px; padding-top: 6px; }
-    #best { margin-top: 8px; }
+    .setting { padding: 7px 0 6px; }
   }
-  @media (max-width: 860px) { .knee { display: none; } .poster { grid-template-columns: 1fr; } }
+  @media (max-width: 760px) { .tickets { grid-template-columns: 1fr; } .t-prof { display: none; } .kcols { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -298,7 +322,7 @@
   <div class="ld-t">Lade Tirol…</div>
   <div class="ld-bar"><i></i></div>
   <div class="ld-steps"></div>
-  <div class="ld-s">Absam · Gnadenwald · Hall in Tirol · Innsbruck</div>
+  <div class="ld-s">Innsbruck · Inntal · Nordkette</div>
   <svg class="ridge" viewBox="0 0 1000 200" preserveAspectRatio="none" aria-hidden="true">
     <path d="M0 120 L70 80 L110 96 L170 50 L188 58 L200 20 L210 56 L260 40 L300 64 L360 18 L400 46 L450 30 L500 60 L560 34 L600 52 L660 26 L720 60 L790 44 L860 76 L930 58 L1000 84 V200 H0Z" fill="#111B31"/>
     <path d="M0 160 Q500 140 1000 160 V200 H0Z" fill="#0C1527"/>
@@ -314,114 +338,135 @@
 <div id="credits">Orthophoto © basemap.at (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
-  <div class="edge"><span>Inntal · Tirol</span><span><b>●</b> 47°17′ N &nbsp; 11°30′ E</span><span>Absam · Gnadenwald · Innsbruck</span></div>
-  <div class="poster">
-    <section class="left">
-      <div class="kicker">Abendeinsatz · Evening Sortie Briefing</div>
-      <div class="lockup">
-        <svg class="emblem" aria-hidden="true"><use href="#emblem"/></svg>
-        <h1>Tirol<span>Jet</span><small>über Absam, Gnadenwald &amp; Innsbruck</small></h1>
-      </div>
-      <p class="sub"><em>Servus, Pilot.</em> A fighter jet over the Inn valley — real mountains from Hafelekar to Bettelwurf, real aerial photographs, the town lights of Hall in Tirol at dusk.</p>
-      <div class="tickets">
-        <button id="resume" class="ticket resume" style="display:none"><span class="t-wrap">
-          <span class="t-main"><span class="t-head"><span>Paused · Pause</span><i>Weiterfliegen</i><span>Esc</span></span>
-            <span class="t-body"><span class="t-title">▶ Resume flight</span><span class="t-route"><span><small>Status</small>In flight</span></span></span></span>
-          <span class="t-stub"><span class="no">TJ 00</span><dl><dt>Gate</dt><dd>Airborne</dd></dl></span>
-        </span></button>
-        <button id="btnFree" class="ticket"><span class="t-wrap">
-          <span class="t-main">
-            <span class="t-head"><span>Boarding Pass</span><i>Bordkarte · Freiflug</i><span>Flight TJ 01</span></span>
-            <span class="t-body">
-              <span class="t-title">Free Flight<em>+ Ballonjagd over the towns</em></span>
-              <span class="t-route"><span><small>From</small>LOWI</span><span class="arr">✈</span><span><small>Via</small>HALL</span><span class="arr">✈</span><span><small>To</small>GNADENWALD</span></span>
-            </span>
-            <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 28 L0 22 L40 23 L70 12 L84 16 L98 4 L112 14 L140 9 L170 18 L210 20 L250 14 L280 6 L300 12 L330 3 L360 13 L400 10 L400 28Z" fill="rgba(230,220,196,.08)"/>
-              <path d="M0 24 H400" stroke="rgba(201,164,92,.35)" stroke-width="1"/>
-              <path d="M8 23 C 60 23 70 8 140 7 S 250 2 392 6" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
-              <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="6" r="3" fill="#C8102E"/>
-            </svg>
-            <span class="t-desc">Pop 30 balloons over Innsbruck, Hall &amp; Absam — and hunt the drones with homing missiles.</span>
-          </span>
-          <span class="t-stub"><span class="no">TJ 01</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>30 Ballons</dd></dl></span>
-        </span></button>
-        <button id="btnRace" class="ticket alt"><span class="t-wrap">
-          <span class="t-main">
-            <span class="t-head"><span>Boarding Pass</span><i>Bordkarte · Ringrennen</i><span>Flight TJ 02</span></span>
-            <span class="t-body">
-              <span class="t-title">Ring Race<em>Tirol Tour, against the clock</em></span>
-              <span class="t-route"><span><small>From</small>LOWI</span><span class="arr">✈</span><span><small>Via</small>9 RINGS</span><span class="arr">✈</span><span><small>To</small>INNSBRUCK</span></span>
-            </span>
-            <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 28 L0 20 L30 22 L60 14 L80 18 L120 10 L150 19 L190 21 L230 12 L260 2 L280 10 L310 4 L340 16 L370 8 L400 18 L400 28Z" fill="rgba(230,220,196,.08)"/>
-              <path d="M0 24 H400" stroke="rgba(201,164,92,.35)" stroke-width="1"/>
-              <path d="M8 23 C 40 20 50 12 80 13 S 130 22 170 18 S 230 4 262 5 S 320 16 350 10 S 380 18 392 20" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
-              <g fill="#131D33" stroke="#FFC86B" stroke-width="1.4"><circle cx="80" cy="13" r="3"/><circle cx="170" cy="18" r="3"/><circle cx="262" cy="5" r="3"/><circle cx="350" cy="10" r="3"/></g>
-              <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="20" r="3" fill="#C8102E"/>
-            </svg>
-            <span class="t-desc">Airport → Innsbruck → Bergisel → Rum → Hall → Absam → Gnadenwald → Bettelwurf → Nordkette → Innsbruck</span>
-          </span>
-          <span class="t-stub"><span class="no">TJ 02</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>Bestzeit</dd></dl></span>
-        </span></button>
-        <button id="btnCombat" class="ticket alt"><span class="t-wrap">
-          <span class="t-main">
-            <span class="t-head"><span>Boarding Pass</span><i>Bordkarte · Luftkampf</i><span>Flight TJ 03</span></span>
-            <span class="t-body">
-              <span class="t-title">Luftkampf<em>Alarmrotte · Wellenkampf</em></span>
-              <span class="t-route"><span><small>From</small>LOWI</span><span class="arr">✈</span><span><small>Via</small>NORDKETTE</span><span class="arr">✈</span><span><small>To</small>KARWENDEL</span></span>
-            </span>
-            <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
-              <path d="M0 28 L0 21 L36 22 L64 10 L82 15 L104 3 L122 12 L150 6 L182 17 L214 19 L246 9 L270 2 L296 11 L330 5 L362 15 L400 8 L400 28Z" fill="rgba(230,220,196,.08)"/>
-              <path d="M0 24 H400" stroke="rgba(201,164,92,.35)" stroke-width="1"/>
-              <path d="M8 23 C 50 22 70 6 120 6 S 190 16 230 12 S 300 2 392 5" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
-              <g stroke="#FFC86B" stroke-width="1.4" fill="none"><path d="M117 3 l6 6 M123 3 l-6 6"/><path d="M227 9 l6 6 M233 9 l-6 6"/><path d="M327 2 l6 6 M333 2 l-6 6"/></g>
-              <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="5" r="3" fill="#C8102E"/>
-            </svg>
-            <span class="t-desc">Waves of fictional enemy forces: Bandits, attack helicopters, convoys in the side valleys, a SAM site every 4th wave. 3 jets · land at LOWI to rearm.</span>
-          </span>
-          <span class="t-stub"><span class="no">TJ 03</span><dl><dt>Gate</dt><dd>RWY 08</dd><dt>Seat</dt><dd>1A</dd><dt>Ziel</dt><dd>Highscore</dd></dl></span>
-        </span></button>
-      </div>
-      <div id="best"></div>
-    </section>
+  <div class="home">
+    <div class="lockup">
+      <svg class="emblem" aria-hidden="true"><use href="#emblem"/></svg>
+      <h1>Tirol<span>Jet</span><small>über Innsbruck</small></h1>
+    </div>
+    <button id="resume" style="display:none">▶ Weiterfliegen<kbd>Esc</kbd></button>
+    <div class="tickets">
+      <button id="btnFree" class="ticket">
+        <span class="t-head"><span>Freiflug</span><span>TJ 01</span></span>
+        <span class="t-title">Freiflug<em>Ballonjagd über den Städten</em></span>
+        <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 28 L0 22 L40 23 L70 12 L84 16 L98 4 L112 14 L140 9 L170 18 L210 20 L250 14 L280 6 L300 12 L330 3 L360 13 L400 10 L400 28Z" fill="rgba(230,220,196,.08)"/>
+          <path d="M8 23 C 60 23 70 8 140 7 S 250 2 392 6" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
+          <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="6" r="3" fill="#C8102E"/>
+        </svg>
+        <span class="t-stub"><span><small>Ziel</small>30 Ballons</span><span class="go">Start ▸</span></span>
+      </button>
+      <button id="btnRace" class="ticket alt">
+        <span class="t-head"><span>Ring-Rennen</span><span>TJ 02</span></span>
+        <span class="t-title">Ring-Rennen<em>Tirol-Tour gegen die Uhr</em></span>
+        <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 28 L0 20 L30 22 L60 14 L80 18 L120 10 L150 19 L190 21 L230 12 L260 2 L280 10 L310 4 L340 16 L370 8 L400 18 L400 28Z" fill="rgba(230,220,196,.08)"/>
+          <path d="M8 23 C 40 20 50 12 80 13 S 130 22 170 18 S 230 4 262 5 S 320 16 350 10 S 380 18 392 20" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
+          <g fill="#131D33" stroke="#FFC86B" stroke-width="1.4"><circle cx="80" cy="13" r="3"/><circle cx="170" cy="18" r="3"/><circle cx="262" cy="5" r="3"/><circle cx="350" cy="10" r="3"/></g>
+          <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="20" r="3" fill="#C8102E"/>
+        </svg>
+        <span class="t-stub"><span><small>Ziel</small>Bestzeit</span><span class="go">Start ▸</span></span>
+      </button>
+      <button id="btnCombat" class="ticket alt">
+        <span class="t-head"><span>Luftkampf</span><span>TJ 03</span></span>
+        <span class="t-title">Luftkampf<em>Wellen feindlicher Kräfte</em></span>
+        <svg class="t-prof" viewBox="0 0 400 28" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 28 L0 21 L36 22 L64 10 L82 15 L104 3 L122 12 L150 6 L182 17 L214 19 L246 9 L270 2 L296 11 L330 5 L362 15 L400 8 L400 28Z" fill="rgba(230,220,196,.08)"/>
+          <path d="M8 23 C 50 22 70 6 120 6 S 190 16 230 12 S 300 2 392 5" fill="none" stroke="#E2283F" stroke-width="1.6" stroke-dasharray="5 4"/>
+          <g stroke="#FFC86B" stroke-width="1.4" fill="none"><path d="M117 3 l6 6 M123 3 l-6 6"/><path d="M227 9 l6 6 M233 9 l-6 6"/><path d="M327 2 l6 6 M333 2 l-6 6"/></g>
+          <circle cx="8" cy="23" r="3" fill="#E6DCC4"/><circle cx="392" cy="5" r="3" fill="#C8102E"/>
+        </svg>
+        <span class="t-stub"><span><small>Ziel</small>Highscore</span><span class="go">Start ▸</span></span>
+      </button>
+    </div>
+    <div class="primer">
+      <span><kbd>W</kbd><kbd>S</kbd> Nase runter/hoch</span><span><kbd>A</kbd><kbd>D</kbd> Rollen</span>
+      <span><kbd>⇧</kbd>/<kbd>F</kbd> Schub</span><span><kbd>G</kbd> Fahrwerk</span>
+      <span><kbd>Leer</kbd> Kanone</span><span><kbd>X</kbd> Rakete</span><span><kbd>V</kbd> Bombe</span><span><kbd>Z</kbd> Täuschkörper</span>
+      <em>Start auf der Piste: Vollgas, bei ~280 km/h ziehen. Alle Tasten unter <a href="#" id="primerControls">Steuerung</a>.</em>
+    </div>
+    <nav class="sec">
+      <button id="btnHangar" hidden>Hangar</button><span class="dot"></span>
+      <button id="btnControls">Steuerung</button><span class="dot"></span>
+      <button id="btnSettings">Einstellungen</button>
+    </nav>
+    <div id="best"></div>
+    <div class="tip gpuTip" hidden><b>Tipp</b> Grafik auf Niedrig stellen – läuft dann flüssiger.<button data-tip="settings" title="Einstellungen">Einstellungen ▸</button><button data-tip="close" title="Nicht mehr anzeigen">×</button></div>
+  </div>
 
-    <aside class="knee">
+  <div class="sheet" id="sheetControls" hidden>
+    <aside class="knee wide" role="dialog" aria-label="Steuerung">
       <div class="clip"></div>
-      <div class="knee-h"><span>Kneeboard</span><b>LOWI · RWY 08/26</b></div>
-      <h3>Before take-off</h3>
-      <ol class="check">
-        <li><span>Lined up on the runway at <b>Innsbruck Airport</b></span></li>
-        <li><span><b>Throttle</b> up with <kbd>Shift</kbd> — full is afterburner</span></li>
-        <li><span><b>Rotate</b> at ~280 km/h — pull back with <kbd>S</kbd></span></li>
-        <li><span><b>Gear up</b> with <kbd>G</kbd> — <em>los geht's!</em></span></li>
-      </ol>
-      <h3>Controls</h3>
-      <table>
-        <tr><td><kbd>W</kbd><kbd>S</kbd> <span class="sep">or</span> <kbd>↑</kbd><kbd>↓</kbd></td><td>Pitch nose down / up <em>(<kbd>I</kbd> inverts)</em></td></tr>
-        <tr><td><kbd>A</kbd><kbd>D</kbd> <span class="sep">or</span> <kbd>←</kbd><kbd>→</kbd></td><td>Roll left / right</td></tr>
-        <tr><td><kbd>Q</kbd><kbd>E</kbd></td><td>Rudder &amp; nose-wheel steering</td></tr>
-        <tr><td><kbd>Shift</kbd><kbd>R</kbd> <span class="sep">·</span> <kbd>F</kbd></td><td>Throttle up (full = afterburner) · down</td></tr>
-        <tr><td><kbd>B</kbd></td><td>Air brake / wheel brakes</td></tr>
-        <tr><td><kbd>G</kbd></td><td>Landing gear</td></tr>
-        <tr><td><kbd>Space</kbd></td><td>Cannon</td></tr>
-        <tr><td><kbd>Z</kbd></td><td>Flares (3 per salvo, 24 on board) – decoy SAM missiles; turn hard across them or hide behind terrain</td></tr>
-        <tr><td><kbd>L</kbd></td><td>Countermeasure mode MAN · SEMI · AUTO <em>(Z also drops chaff – 30 on board, beats radar SAMs; AUTO dispenses by itself + towed decoy)</em></td></tr>
-        <tr><td><kbd>V</kbd></td><td>Drop bomb (6 on board) – follow the CCIP pipper onto the red target sites</td></tr>
-        <tr><td><kbd>X</kbd> <span class="sep">or</span> <kbd>Enter</kbd></td><td>Missile <em>(homes when locked)</em></td></tr>
-        <tr><td><kbd>Tab</kbd> <span class="sep">·</span> <kbd>⇧</kbd><kbd>Tab</kbd></td><td>Next / previous target</td></tr>
-        <tr><td><kbd>Y</kbd></td><td>Target nearest the gun cross</td></tr>
-        <tr><td><kbd>T</kbd></td><td>Time of day</td></tr>
-        <tr><td><kbd>C</kbd></td><td>Chase / cockpit view</td></tr>
-        <tr><td><kbd>M</kbd> <span class="sep">·</span> <kbd>Esc</kbd></td><td>Sound on / off · pause</td></tr>
-      </table>
-      <div class="setting"><label for="quality">Grafik</label>
-        <select id="quality"><option value="low">Niedrig</option><option value="medium" selected>Mittel</option><option value="high">Hoch</option></select>
-        <span class="hint">graphics quality</span></div>
-      <div class="foot">Guten Flug — und Hals- und Beinbruch.</div>
+      <div class="knee-h"><span>Steuerung</span><b>LOWI · RWY 08/26</b><button class="x" data-close title="Schließen (Esc)">×</button></div>
+      <div class="kcols">
+        <div>
+          <h3>Before take-off</h3>
+          <ol class="check">
+            <li><span>Lined up on the runway at <b>Innsbruck Airport</b></span></li>
+            <li><span><b>Throttle</b> up with <kbd>Shift</kbd> — full is afterburner</span></li>
+            <li><span><b>Rotate</b> at ~280 km/h — pull back with <kbd>S</kbd></span></li>
+            <li><span><b>Gear up</b> with <kbd>G</kbd> — <em>los geht's!</em></span></li>
+          </ol>
+          <h3>Flight</h3>
+          <table>
+            <tr><td><kbd>W</kbd><kbd>S</kbd> <span class="sep">or</span> <kbd>↑</kbd><kbd>↓</kbd></td><td>Pitch nose down / up <em>(<kbd>I</kbd> inverts)</em></td></tr>
+            <tr><td><kbd>A</kbd><kbd>D</kbd> <span class="sep">or</span> <kbd>←</kbd><kbd>→</kbd></td><td>Roll left / right</td></tr>
+            <tr><td><kbd>Q</kbd><kbd>E</kbd></td><td>Rudder &amp; nose-wheel steering</td></tr>
+            <tr><td><kbd>Shift</kbd><kbd>R</kbd> <span class="sep">·</span> <kbd>F</kbd></td><td>Throttle up (full = afterburner) · down</td></tr>
+            <tr><td><kbd>B</kbd></td><td>Air brake / wheel brakes</td></tr>
+            <tr><td><kbd>G</kbd></td><td>Landing gear</td></tr>
+          </table>
+          <h3>View &amp; system</h3>
+          <table>
+            <tr><td><kbd>C</kbd> <span class="sep">·</span> <kbd>H</kbd></td><td>Chase / cockpit view · HUD on / off</td></tr>
+            <tr><td><kbd>O</kbd></td><td>Photo mode <em>(orbit camera, Enter saves a PNG)</em></td></tr>
+            <tr><td><kbd>T</kbd></td><td>Time of day</td></tr>
+            <tr><td><kbd>.</kbd> / <kbd>F4</kbd></td><td>Weather: Klar · Inversion · Föhn · Schneefall · Gewitter</td></tr>
+            <tr><td><kbd>P</kbd> <span class="sep">·</span> <kbd>F2</kbd></td><td>Graphics quality · profiler</td></tr>
+            <tr><td><kbd>M</kbd> <span class="sep">·</span> <kbd>Esc</kbd></td><td>Sound on / off · pause</td></tr>
+          </table>
+        </div>
+        <div>
+          <h3>Weapons</h3>
+          <table>
+            <tr><td><kbd>Space</kbd></td><td>Cannon <em>(lead pipper inside 1.2 km: put the gun cross on it)</em></td></tr>
+            <tr><td><kbd>X</kbd> <span class="sep">or</span> <kbd>Enter</kbd></td><td>Missile <em>(homes when locked)</em> · hold to lock up to 3 more targets, release = salvo</td></tr>
+            <tr><td><kbd>V</kbd> <span class="sep">·</span> <kbd>N</kbd></td><td>Drop bomb (6 on board) on the red target sites · bomb type GP / cluster</td></tr>
+            <tr><td><kbd>Tab</kbd> <span class="sep">·</span> <kbd>⇧</kbd><kbd>Tab</kbd></td><td>Next / previous target</td></tr>
+            <tr><td><kbd>Y</kbd></td><td>Target nearest the gun cross</td></tr>
+          </table>
+          <h3>Defence</h3>
+          <table>
+            <tr><td><kbd>Z</kbd></td><td>Flares (3 per salvo, 24 on board) – decoy SAM missiles; turn hard across them or hide behind terrain</td></tr>
+            <tr><td><kbd>L</kbd></td><td>Countermeasure mode MAN · SEMI · AUTO <em>(Z also drops chaff against radar SAMs; AUTO dispenses by itself)</em></td></tr>
+            <tr><td><kbd>J</kbd></td><td>Eject – only in the 3 s after integrity hits 0</td></tr>
+            <tr><td><kbd>U</kbd></td><td>Kill cam on / off <em>(Luftkampf)</em></td></tr>
+          </table>
+          <div class="foot">Guten Flug — und Hals- und Beinbruch.</div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="sheet" id="sheetSettings" hidden>
+    <aside class="knee narrow" role="dialog" aria-label="Einstellungen">
+      <div class="clip"></div>
+      <div class="knee-h"><span>Einstellungen</span><button class="x" data-close title="Schließen (Esc)">×</button></div>
+      <div class="setting"><label for="quality">Grafik<span class="hint">Niedrig für ältere Rechner</span></label>
+        <select id="quality"><option value="low">Niedrig</option><option value="medium" selected>Mittel</option><option value="high">Hoch</option></select></div>
+      <div class="setting"><span class="lb">Schwierigkeit<span class="hint">SAMs, Gegner, Treffer</span></span>
+        <span class="seg" id="setDifficulty"><button data-v="easy">Leicht</button><button data-v="normal">Normal</button><button data-v="hard">Schwer</button></span></div>
+      <div class="setting"><span class="lb">Kill-Cam<span class="hint">Zeitlupe bei Abschüssen (Luftkampf) · <kbd>U</kbd></span></span>
+        <button class="sw" id="setKillcam" aria-pressed="true" aria-label="Kill-Cam"></button></div>
+      <div class="setting"><span class="lb">Pitch invertiert<span class="hint">W / ↑ = Nase hoch · <kbd>I</kbd></span></span>
+        <button class="sw" id="setInvert" aria-pressed="false" aria-label="Pitch invertiert"></button></div>
+      <div class="setting"><span class="lb">Ton<span class="hint"><kbd>M</kbd></span></span>
+        <button class="sw" id="setSound" aria-pressed="true" aria-label="Ton"></button></div>
+      <div class="tip gpuTip" hidden><b>Tipp</b> Grafik auf Niedrig stellen<button data-tip="close" title="Nicht mehr anzeigen">×</button></div>
     </aside>
   </div>
 </div>
+<div id="photoBar" hidden><b>Fotomodus</b><span class="st">Ziehen = drehen · Rad = Zoom · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> <kbd>Q</kbd><kbd>E</kbd> = bewegen · <kbd>1</kbd>–<kbd>4</kbd> Ansicht · <kbd>T</kbd> Tageszeit</span><button class="pri" data-photo="save">Foto ⏎</button><button data-photo="exit">Zurück · O</button></div>
+<div id="photoFlash"></div>
 
 <script src="data/terrain.js"></script>
 <!-- aerial photos are plain JPEG files (fast, parallel, no base64 parsing); built by tools/build_map.py + build_extras.py -->
@@ -438,5 +483,6 @@
   "three/addons/": "./vendor/three/examples/jsm/"
 } }</script>
 <script type="module" src="src/main.js"></script>
+<script>document.getElementById("primerControls").addEventListener("click", e => { e.preventDefault(); document.getElementById("btnControls").click(); });</script>
 </body>
 </html>

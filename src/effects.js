@@ -1,10 +1,21 @@
-// Visual flight effects: wing-tip vapour trails (high G / high AoA), over-wing condensation,
+// Visual flight effects: wing-tip + canard-tip vapour trails (high G / high AoA), over-wing condensation,
 // transonic vapour cone, afterburner glow light. Camera shake & speed FOV live in flight.js updateCamera.
+// Also: cannon impact effects (ctx.fx.impact) and the ejection sequence (ctx.eject).
 // All geometry is pooled; update() does no allocations.
+//
+// ctx.fx.impact(pos, surface)  surface 'ground' (dust + sparks), 'roof' (sparks + grey dust), 'water' (spray column + mist).
+//   Particles go through bombs.js' GPU ring buffer (ctx.bombs.emit); without bombs.js the legacy ctx.fx.explode is used.
+// ctx.eject = { phase: 'idle' | 'doomed' | 'ejected', t (s in this phase), window: EJECT_WINDOW, doom() → bool, eject() }
+//   threats.js calls doom() when integrity reaches 0: plane.doomed = true (flight.js: dead stick, the jet rolls into a
+//   descending spiral, weapons safe), a 3 s EJECT prompt (hud.js). J fires the seat (E stays rudder): canopy jettison, rocket seat, drogue
+//   delay, parachute (≈ 6 m/s sink, drifts with ctx.wind); the camera follows the pilot while the empty jet spirals in.
+//   No J within the window → ctx.crash('Shot down!') as before. The sequence ends at the respawn.
 import { ctx, THREE } from './ctx.js';
+import { setView } from './flight.js';
 
 const N = 90, LIFE = 1.3;
-const TIPS = [new THREE.Vector3(-5.5, -0.22, 4.7), new THREE.Vector3(5.5, -0.22, 4.7)];
+// wing tips, then canard tips (jet-local: right, up, back)
+const TIPS = [new THREE.Vector3(-5.5, -0.22, 4.7), new THREE.Vector3(5.5, -0.22, 4.7), new THREE.Vector3(-2.12, -0.2, -4.25), new THREE.Vector3(2.12, -0.2, -4.25)];
 const NOZZLE = new THREE.Vector3(0, -0.3, 9);   // afterburner light position, jet-local (right, up, back)
 const AB_GLOW = 2.5;                            // HDR gain of the afterburner halo at full afterburner (x1 at dry thrust): bloom only sees luminance > ~1.4
 const trails = [];
@@ -40,8 +51,21 @@ function radialTex(stops) {   // stops: [[offset 0..1, css colour], ...]
   return new THREE.CanvasTexture(cv);
 }
 
+// weapons.js explode() creates + disposes one PointsMaterial per burst: its program is compiled on the first explosion
+// (a ~30-50 ms hitch) and released again when the last burst has faded, so the next one compiles it again. A hidden
+// permanent Points with the same program parameters keeps it alive and lets main.js pre-compile it behind the menu.
+function warmExplodeProgram() {
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([0, -1e5, 0], 3));
+  const m = new THREE.PointsMaterial({ size: 8, map: softTex(), color: 0xffffff, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+  const p = new THREE.Points(g, m); p.visible = false; p.frustumCulled = false; p.name = 'fx-warm-points';
+  ctx.scene.add(p);
+}
+
 export async function init() {
-  for (let i = 0; i < 2; i++) trails.push(makeTrail());
+  for (let i = 0; i < TIPS.length; i++) trails.push(makeTrail());
+  ctx.fx.impact = impact;
+  warmExplodeProgram();
+  initEject();
   const jet = ctx.jet; if (!jet) return;
   // over-wing condensation sheets (leading edge opaque → trailing edge clear)
   const tex = softTex();
@@ -87,18 +111,25 @@ function updateTrail(tr, tipLocal, inten, dt, emit, plane, cam) {
   const w = ctx.wind;
   for (let i = 0; i < N; i++) {
     const k = i * 3, j = i * 6, c = i * 8;
-    if (i >= tr.n) { tr.col[c + 3] = tr.col[c + 7] = 0; tr.pos.fill(0, j, j + 6); continue; }
+    if (i >= tr.n) {   // unused tail: collapse onto the last live pair (zeros would stretch a triangle to the world origin)
+      tr.col[c + 3] = tr.col[c + 7] = 0;
+      if (tr.n > 0) tr.pos.copyWithin(j, (tr.n - 1) * 6, tr.n * 6); else tr.pos.fill(0, j, j + 6);
+      continue;
+    }
     if (i > 0 && w) { tr.pts[k] += w.x * dt; tr.pts[k + 1] += w.y * dt; tr.pts[k + 2] += w.z * dt; }
     // ribbon direction & camera-facing side vector
     const a = Math.max(0, i - 1), b = Math.min(tr.n - 1, i + 1);
     _d.set(tr.pts[b * 3] - tr.pts[a * 3], tr.pts[b * 3 + 1] - tr.pts[a * 3 + 1], tr.pts[b * 3 + 2] - tr.pts[a * 3 + 2]);
     _c.set(cam.x - tr.pts[k], cam.y - tr.pts[k + 1], cam.z - tr.pts[k + 2]);
+    const camD = _c.length();
     _s.crossVectors(_d, _c); const l = _s.length();
     const t = tr.age[i] / LIFE, half = 0.25 + t * 1.4;
     if (l > 1e-6) _s.multiplyScalar(half / l); else _s.set(0, half, 0);
     tr.pos[j] = tr.pts[k] + _s.x; tr.pos[j + 1] = tr.pts[k + 1] + _s.y; tr.pos[j + 2] = tr.pts[k + 2] + _s.z;
     tr.pos[j + 3] = tr.pts[k] - _s.x; tr.pos[j + 4] = tr.pts[k + 1] - _s.y; tr.pos[j + 5] = tr.pts[k + 2] - _s.z;
-    const al = Math.max(0, 1 - t) * tr.inten[i] * 0.75 * Math.min(1, i / 2 + 0.3);
+    // fade out right next to the camera: in a hard pull the lagging chase camera sits in the jet's own wake, and a ribbon
+    // passing within a few metres would fill the screen with a white wedge
+    const al = Math.max(0, 1 - t) * tr.inten[i] * 0.75 * Math.min(1, i / 2 + 0.3) * THREE.MathUtils.smoothstep(camD, 10, 35);
     if (al > 0.002) alive = true;
     tr.col[c] = tr.col[c + 1] = tr.col[c + 2] = tr.col[c + 4] = tr.col[c + 5] = tr.col[c + 6] = 1;   // vapour stays <= 1: never reaches the bloom threshold (~1.4)
     tr.col[c + 3] = tr.col[c + 7] = al;
@@ -112,6 +143,7 @@ export function update(dt, now) {
   const p = ctx.plane, g = ctx.game, live = !!(g.mode && p.alive);
   if (!trails.length) return;
   if (g.paused && g.mode) return;
+  updateEject(dt);
   const agl = live ? p.pos.y - ctx.world.heightAt(p.pos.x, p.pos.z) : 1e9;
   // vapour intensity: G and AoA driven; thinner air → less condensation; nothing on the ground
   const humid = 1 - 0.6 * THREE.MathUtils.smoothstep(p.pos.y, 3000, 10000);
@@ -119,7 +151,12 @@ export function update(dt, now) {
     ? Math.min(1, Math.max(THREE.MathUtils.smoothstep(p.gLoad, 3.8, 7), THREE.MathUtils.smoothstep(p.aoa, 13, 21)) * humid) : 0;
   emitAcc += dt;
   const emit = emitAcc > 1 / 75; if (emit) emitAcc = 0;
-  for (let i = 0; i < 2; i++) updateTrail(trails[i], TIPS[i], vap, dt, emit && (vap > 0 || trails[i].n > 0), p, ctx.camera.position);
+  // canard tips: thinner vortices that need a harder pull (≈ 5 g on) than the wing tips
+  const vapC = live && !p.onGround && p.speed > 90 ? 0.8 * THREE.MathUtils.smoothstep(p.gLoad, 5, 8) * humid : 0;
+  for (let i = 0; i < trails.length; i++) {
+    const v = i < 2 ? vap : vapC;
+    updateTrail(trails[i], TIPS[i], v, dt, emit && (v > 0 || trails[i].n > 0), p, ctx.camera.position);
+  }
   if (!sheets.length) return;
   // over-wing condensation flickers with G
   const sv = live && !p.onGround ? THREE.MathUtils.smoothstep(p.gLoad, 5, 8.5) * humid : 0;
@@ -141,4 +178,235 @@ export function update(dt, now) {
   const useLight = lvl !== 'low' && ctx.jet?.visible !== false;
   light.position.copy(NOZZLE).applyQuaternion(p.q).add(p.pos);
   light.intensity = useLight ? ab * 260 * flick * (agl < 120 ? 1.5 : 1) : 0;
+}
+
+// =====================================================================================================================
+// Cannon impacts
+// =====================================================================================================================
+const rr = (a, b) => a + Math.random() * (b - a);
+function impact(pos, surface) {
+  const E = ctx.bombs?.emit;
+  if (!E) { ctx.fx.explode(pos, 8, 8, surface === 'water' ? 0xffffff : 0xc8b89a, 15); return; }
+  const d = ctx.camera.position.distanceTo(pos);
+  if (d > 4000) return;   // a few pixels at most
+  const x = pos.x, y = pos.y, z = pos.z;
+  if (surface === 'water') {
+    for (let i = 0; i < 7; i++)   // spray column
+      E(x + rr(-0.6, 0.6), y + 0.2, z + rr(-0.6, 0.6), rr(-1.8, 1.8), rr(9, 22), rr(-1.8, 1.8), rr(0.8, 1.5), rr(1, 1.6), rr(4, 7), 0.86, 0.89, 0.92, 0.85, 0, 0, 0.7, -9.8);
+    for (let i = 0; i < 4; i++) {   // mist spreading over the surface
+      const a = rr(0, 6.283), v = rr(3, 7);
+      E(x, y + 0.4, z, Math.cos(a) * v, rr(0.5, 1.5), Math.sin(a) * v, rr(1.6, 2.6), 1.5, rr(5, 8), 0.82, 0.85, 0.88, 0.4, 0, 0, 1.2, 0);
+    }
+    return;
+  }
+  const roof = surface === 'roof';
+  for (let i = 0; i < (roof ? 5 : 3); i++) {   // sparks (white-hot → orange)
+    const v = rr(14, 34);
+    E(x, y + 0.3, z, rr(-0.8, 0.8) * v, rr(0.3, 1) * v, rr(-0.8, 0.8) * v, rr(0.25, 0.55), 1.4, 0.6, 0.3, 0.12, 0.05, 1, 1, 3, 0.4, -9.8);
+  }
+  const l = roof ? 0.42 : 0.36;   // dust: soil brown on the ground, grey plaster / tiles on roofs; a dirt spurt + a slower cloud
+  E(x, y + 0.5, z, rr(-1, 1), rr(12, 20), rr(-1, 1), rr(0.9, 1.4), 1.5, rr(6, 9), roof ? l : l * 1.15, l, roof ? l : l * 0.78, 0.75, 0, 0, 1.2, -9);
+  for (let i = 0; i < 3; i++)
+    E(x + rr(-0.8, 0.8), y + 0.5, z + rr(-0.8, 0.8), rr(-3, 3), rr(3, 8), rr(-3, 3), rr(1.4, 2.6), 2, rr(8, 13), roof ? l : l * 1.15, l, roof ? l : l * 0.78, 0.6, 0, 0, 1.5, -2);
+}
+
+// =====================================================================================================================
+// Ejection: doomed jet → seat → parachute
+// =====================================================================================================================
+const EJECT_WINDOW = 3, JET_LOST_T = 10, DEPLOY_T = 1.4, DEPLOY_DUR = 1.2, ROCKET_T = 0.35, ROCKET_ACC = 120;
+const K_SEAT = 0.0037, K_CHUTE = 9.81 / 36, K_CANOPY = 0.004;   // drag 0.5·ρ·Cd·A/m per metre: seat + pilot, open chute (6 m/s sink), canopy
+const V3 = THREE.Vector3;
+const EJ = { phase: 'idle', t: 0, deploy: 0, landed: false, deadSeen: false, glass: [], camPos: new V3(), camQ: new THREE.Quaternion(), camInit: false,
+  seat: { pos: new V3(), vel: new V3(), w: new V3(), free: false }, canopy: { pos: new V3(), vel: new V3(), w: new V3() },
+  pilot: { pos: new V3(), vel: new V3(), up: new V3(0, 1, 0), yaw: 0 } };
+let ejGroup, canopyMesh, seatMesh, pilotMesh, chuteMesh, linesMesh, rocketSprite;
+const _ea = new V3(), _eb = new V3(), _em = new THREE.Matrix4(), _eq = new THREE.Quaternion(), _eu = new V3(0, 1, 0);
+
+function initEject() {
+  ejGroup = new THREE.Group(); ejGroup.visible = false; ctx.scene.add(ejGroup);
+  const dark = new THREE.MeshStandardMaterial({ color: 0x2b2d30, roughness: 0.7, metalness: 0.3 });
+  const suit = new THREE.MeshStandardMaterial({ color: 0x4d5a3c, roughness: 0.85 });
+  const helmet = new THREE.MeshStandardMaterial({ color: 0xe8e6de, roughness: 0.4 });
+  const glass = new THREE.MeshStandardMaterial({ color: 0x9fb0be, roughness: 0.08, metalness: 0.5, transparent: true, opacity: 0.45, side: THREE.DoubleSide });
+  // canopy: half shell along z with a dark frame rim
+  canopyMesh = new THREE.Group();
+  canopyMesh.add(new THREE.Mesh(new THREE.CylinderGeometry(0.48, 0.48, 3.1, 14, 1, true, -Math.PI / 2, Math.PI).rotateX(Math.PI / 2), glass));
+  canopyMesh.add(new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.06, 3.1), dark));
+  // seat (separates when the chute opens)
+  seatMesh = new THREE.Group();
+  seatMesh.add(new THREE.Mesh(new THREE.BoxGeometry(0.52, 0.95, 0.16).translate(0, 0.45, 0.22), dark));
+  seatMesh.add(new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.24, 0.24).translate(0, 1.0, 0.2), dark));
+  seatMesh.add(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.1, 0.5).translate(0, 0, 0), dark));
+  // pilot (sitting while in the seat, hanging under the chute later: same mesh)
+  pilotMesh = new THREE.Group();
+  pilotMesh.add(new THREE.Mesh(new THREE.CapsuleGeometry(0.17, 0.42, 4, 8).translate(0, 0.45, 0), suit));
+  pilotMesh.add(new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 8).translate(0, 0.95, 0), helmet));
+  for (const sx of [-1, 1]) pilotMesh.add(new THREE.Mesh(new THREE.CapsuleGeometry(0.07, 0.5, 3, 6).translate(sx * 0.1, -0.1, 0), suit));
+  // parachute: orange / white gores, open at the bottom; rigging lines to the harness
+  const cg = new THREE.SphereGeometry(4.2, 16, 6, 0, Math.PI * 2, 0, Math.PI / 2.3).scale(1, 0.62, 1);
+  const col = new Float32Array(cg.attributes.position.count * 3), pa = cg.attributes.position;
+  for (let i = 0; i < pa.count; i++) {
+    const gore = Math.floor(((Math.atan2(pa.getZ(i), pa.getX(i)) + Math.PI) / (Math.PI * 2)) * 16 + 0.5) % 2;
+    const c = gore ? [0.95, 0.42, 0.08] : [0.93, 0.92, 0.88]; col.set(c, i * 3);
+  }
+  cg.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  chuteMesh = new THREE.Mesh(cg, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, side: THREE.DoubleSide }));
+  const lp = [];
+  for (let k = 0; k < 12; k++) { const a = k / 12 * Math.PI * 2; lp.push(0, 1.0, 0, Math.cos(a) * 4.0, 7.2, Math.sin(a) * 4.0); }
+  const lg = new THREE.BufferGeometry(); lg.setAttribute('position', new THREE.Float32BufferAttribute(lp, 3));
+  linesMesh = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: 0x3a3a3a, transparent: true, opacity: 0.7 }));
+  const rTex = radialTex([[0, 'rgba(255,240,210,1)'], [0.3, 'rgba(255,170,80,0.6)'], [1, 'rgba(255,110,30,0)']]);
+  rocketSprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: rTex, color: new THREE.Color(4, 2.6, 1.4), blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
+  rocketSprite.scale.set(2.4, 2.4, 1);
+  ejGroup.add(canopyMesh, seatMesh, pilotMesh, chuteMesh, linesMesh, rocketSprite);
+  for (const o of ejGroup.children) o.visible = false;
+  ctx.eject = { get phase() { return EJ.phase; }, get t() { return EJ.t; }, window: EJECT_WINDOW, doom, eject, state: EJ };
+  ctx.input.onPress(code => { if (code === 'KeyJ' && EJ.phase === 'doomed' && !ctx.game.paused) eject(); });   // own key: E is rudder
+  ctx.resetHooks.push(endEject);
+  // master caution (main.js flashes + beeps it): EJECT during the window; threats.js stays quiet while doomed
+  const prevWarn = ctx.warning;
+  ctx.warning = () => (EJ.phase === 'doomed' && ctx.plane.alive ? 'EJECT · J' : '') || prevWarn?.() || '';
+}
+function jetGlass(show) {
+  const jet = ctx.jet; if (!jet) return;
+  if (!EJ.glass.length) jet.traverse(o => { if (o.isMesh && o.material?.isMeshPhysicalMaterial && o.material.transparent && o.material.clearcoat > 0) EJ.glass.push(o); });
+  for (const m of EJ.glass) m.visible = show;
+}
+function doom() {
+  const p = ctx.plane, g = ctx.game;
+  if (!g.mode || !p.alive || p.onGround || p.doomed || EJ.phase !== 'idle') return false;
+  p.doomed = true; p.doomRoll = Math.random() < 0.5 ? -1 : 1;
+  EJ.phase = 'doomed'; EJ.t = 0;
+  ctx.showMsg('', 0.01);   // the EJECT box (hud.js) + master caution carry the prompt
+  ctx.audio.tone(700, 700, 0.5, 0.1, 'square');
+  return true;
+}
+function eject() {
+  const p = ctx.plane;
+  if (EJ.phase !== 'doomed' || !p.alive) return;
+  EJ.phase = 'ejected'; EJ.t = 0; EJ.deploy = 0; EJ.landed = false; EJ.deadSeen = false; EJ.camInit = false;
+  if (ctx.game.view === 'cockpit') setView('chase');
+  jetGlass(false);
+  // canopy jettison: thrown up and back, tumbling
+  const c = EJ.canopy;
+  c.pos.set(0, 0.85, -3.4).applyQuaternion(p.q).add(p.pos);
+  c.vel.copy(p.vel).addScaledVector(p.up, 16).addScaledVector(p.right, rr(-3, 3));
+  c.w.set(rr(2, 4), rr(-1, 1), rr(-2, 2));
+  canopyMesh.position.copy(c.pos); canopyMesh.quaternion.copy(p.q); canopyMesh.visible = true;
+  // seat + pilot leave the cockpit along the jet's up axis
+  const s = EJ.seat;
+  s.pos.set(0, 0.35, -3.25).applyQuaternion(p.q).add(p.pos);
+  s.vel.copy(p.vel).addScaledVector(p.up, 18); s.free = false; s.w.set(rr(-1, 1), rr(-1, 1), rr(-1, 1));
+  EJ.pilot.up.copy(p.up); EJ.pilot.yaw = Math.atan2(-p.fwd.x, -p.fwd.z);
+  seatMesh.quaternion.copy(p.q); seatMesh.visible = pilotMesh.visible = rocketSprite.visible = true;
+  chuteMesh.visible = linesMesh.visible = false; chuteMesh.scale.setScalar(0.01);
+  ejGroup.visible = true;
+  ctx.audio.burst(0.12, 2400, 'highpass', 0.6);                    // canopy charge
+  ctx.audio.burst(0.6, 900, 'bandpass', 0.5); ctx.audio.tone(180, 90, 0.5, 0.12, 'sawtooth');   // seat rocket
+  ctx.showMsg('🪂 EJECT EJECT', 2);
+}
+function endEject() {
+  if (EJ.phase === 'idle' && !ejGroup?.visible) return;
+  EJ.phase = 'idle'; EJ.t = 0;
+  if (ctx.plane) ctx.plane.doomed = false;
+  if (ejGroup) { ejGroup.visible = false; for (const o of ejGroup.children) o.visible = false; }
+  jetGlass(true);
+}
+// drag towards the air mass, clamped so a big k·v·dt can never reverse the motion
+function drag(v, k, dt) {
+  const w = ctx.wind;
+  _ea.set(v.x - (w?.x || 0), v.y - (w?.y || 0), v.z - (w?.z || 0));
+  const s = _ea.length(); if (s < 1e-4) return;
+  const dv = Math.min(k * s * s * dt, s);
+  v.addScaledVector(_ea, -dv / s);
+}
+function updateEject(dt) {
+  const p = ctx.plane, g = ctx.game;
+  if (EJ.phase === 'idle') return;
+  if (!g.mode) { endEject(); return; }
+  EJ.t += dt;
+  if (EJ.phase === 'doomed') {
+    if (!p.alive) { EJ.phase = 'idle'; p.doomed = false; return; }   // hit the ground before ejecting
+    if (EJ.t >= EJECT_WINDOW) { EJ.phase = 'idle'; p.doomed = false; ctx.crash('Shot down!'); }
+    return;
+  }
+  // ---- ejected
+  p.danger = false; p.stall = false;   // nobody on board: no PULL UP / STALL for the empty jet
+  if (p.alive && !p.doomed) { endEject(); return; }   // respawned
+  if (p.alive && EJ.t > JET_LOST_T) { p.doomed = false; ctx.crash('Jet lost'); }   // still spiralling high up: it breaks up
+  if (!p.alive && !EJ.deadSeen) {   // the empty jet is down: keep watching the pilot a little longer before the respawn
+    EJ.deadSeen = true; p.deadT = Math.max(p.deadT, 6);
+    ctx.showMsg('🪂 Pilot ejected safely<br><span style="font-size:20px">jet lost – replacement on the way…</span>', 5);
+  }
+  const h = ctx.world.heightAt;
+  const c = EJ.canopy;
+  if (canopyMesh.visible) {
+    c.vel.y -= 9.81 * dt; drag(c.vel, K_CANOPY, dt); c.pos.addScaledVector(c.vel, dt);
+    canopyMesh.position.copy(c.pos); canopyMesh.rotation.x += c.w.x * dt; canopyMesh.rotation.y += c.w.y * dt; canopyMesh.rotation.z += c.w.z * dt;
+    if (c.pos.y < h(c.pos.x, c.pos.z)) canopyMesh.visible = false;
+  }
+  const s = EJ.seat, pl = EJ.pilot, E = ctx.bombs?.emit;
+  if (!s.free) {
+    // seat + pilot: rocket, then drag; the chute opens after DEPLOY_T once the speed has bled off (or at the latest 3 s)
+    if (EJ.t < ROCKET_T) {
+      s.vel.addScaledVector(pl.up, ROCKET_ACC * dt);
+      rocketSprite.position.copy(s.pos).addScaledVector(pl.up, -0.6);
+      if (E) for (let i = 0; i < 3; i++) E(s.pos.x, s.pos.y - 0.5, s.pos.z, rr(-2, 2), rr(-2, 2), rr(-2, 2), rr(1.5, 2.5), 0.8, rr(3, 5), 0.85, 0.85, 0.86, 0.55, 0.4, 0.15, 1.5, 0);
+    } else rocketSprite.visible = false;
+    s.vel.y -= 9.81 * dt; drag(s.vel, K_SEAT, dt); s.pos.addScaledVector(s.vel, dt);
+    seatMesh.position.copy(s.pos); pilotMesh.position.copy(s.pos).addScaledVector(pl.up, 0.25); pilotMesh.quaternion.copy(seatMesh.quaternion);
+    seatMesh.rotation.x += s.w.x * dt * 0.3; seatMesh.rotation.z += s.w.z * dt * 0.3;
+    pl.pos.copy(s.pos); pl.vel.copy(s.vel);
+    const spd = s.vel.length();
+    if (EJ.t > DEPLOY_T && (spd < 110 || EJ.t > 3)) {
+      s.free = true; chuteMesh.visible = linesMesh.visible = true;
+      s.vel.addScaledVector(pl.up, -4); s.w.set(rr(-3, 3), rr(-3, 3), rr(-3, 3));
+      ctx.audio.burst(0.5, 500, 'lowpass', 0.4);   // canopy snatch
+    }
+  } else {
+    // seat tumbles away
+    if (seatMesh.visible) {
+      s.vel.y -= 9.81 * dt; drag(s.vel, K_SEAT * 0.6, dt); s.pos.addScaledVector(s.vel, dt);
+      seatMesh.position.copy(s.pos); seatMesh.rotation.x += s.w.x * dt; seatMesh.rotation.y += s.w.y * dt; seatMesh.rotation.z += s.w.z * dt;
+      if (s.pos.y < h(s.pos.x, s.pos.z)) seatMesh.visible = false;
+    }
+    // pilot under the chute
+    EJ.deploy = Math.min(1, EJ.deploy + dt / DEPLOY_DUR);
+    const k = K_SEAT + (K_CHUTE - K_SEAT) * EJ.deploy * EJ.deploy;
+    const gy = h(pl.pos.x, pl.pos.z);
+    if (!EJ.landed) {
+      pl.vel.y -= 9.81 * dt; drag(pl.vel, k, dt); pl.pos.addScaledVector(pl.vel, dt);
+      if (pl.pos.y <= gy + 0.9) { pl.pos.y = gy + 0.9; pl.vel.set(0, 0, 0); EJ.landed = true; EJ.landT = EJ.t; }
+    }
+    pl.yaw += dt * 0.15;
+    const sway = Math.sin(EJ.t * 1.3) * 0.08 * EJ.deploy;
+    _eq.setFromAxisAngle(_eu, pl.yaw); pilotMesh.quaternion.copy(_eq); pilotMesh.rotateZ(sway);
+    pilotMesh.position.copy(pl.pos);
+    // the chute inflates (wide first, then tall), collapses beside the pilot after landing
+    const inf = EJ.deploy, col = EJ.landed ? Math.min(1, (EJ.t - EJ.landT) / 2) : 0;
+    chuteMesh.scale.set(0.15 + 0.85 * inf, (0.05 + 0.95 * inf * inf) * (1 - 0.9 * col), 0.15 + 0.85 * inf);
+    chuteMesh.position.copy(pl.pos); chuteMesh.position.y += 7.2 * (1 - 0.85 * col); chuteMesh.position.x += 3 * col;
+    chuteMesh.quaternion.copy(pilotMesh.quaternion);
+    linesMesh.position.copy(pl.pos); linesMesh.quaternion.copy(pilotMesh.quaternion);
+    linesMesh.scale.set(inf, (0.1 + 0.9 * inf) * (1 - 0.85 * col), inf);
+  }
+  ejectCamera(dt);
+}
+// chase camera on the pilot: starts where the jet camera was, swings out to the side, keeps the chute in frame
+function ejectCamera(dt) {
+  const cam = ctx.camera, pl = EJ.pilot, w = ctx.wind;
+  // own position + attitude state: flight.js rewrites the camera every frame (chase on the empty jet / crash camera)
+  if (!EJ.camInit) { EJ.camPos.copy(cam.position); EJ.camQ.copy(cam.quaternion); EJ.camInit = true; }
+  const R = 16 + 10 * EJ.deploy, a = pl.yaw + 2.2 + EJ.t * 0.08;
+  _eb.set(pl.pos.x + Math.sin(a) * R - (w?.x || 0) * 0.5, pl.pos.y + 2 + 3 * EJ.deploy, pl.pos.z + Math.cos(a) * R - (w?.z || 0) * 0.5);
+  _eb.y = Math.max(_eb.y, ctx.world.heightAt(_eb.x, _eb.z) + 3);
+  // follow tightly while the seat is fast, softly under the chute
+  EJ.camPos.lerp(_eb, 1 - Math.exp(-dt * (EJ.seat.free ? 2.5 : 6)));
+  if (!EJ.seat.free) EJ.camPos.addScaledVector(EJ.seat.vel, dt);
+  cam.position.copy(EJ.camPos);
+  _ea.copy(pl.pos); _ea.y += 2.5 * EJ.deploy;
+  _em.lookAt(cam.position, _ea, _eu);
+  EJ.camQ.slerp(_eq.setFromRotationMatrix(_em), 1 - Math.exp(-dt * 6));
+  cam.quaternion.copy(EJ.camQ);
+  cam.updateMatrixWorld();
 }

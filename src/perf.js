@@ -14,26 +14,30 @@ const STORE = 'tiroljet_quality';
 // pixelRatio is a cap (min with devicePixelRatio). particles = budget fraction (missiles.js / bombs.js read it).
 export const PRESETS = {
   low: {
-    pixelRatio: 1.0, antialias: false, fpsCap: 30, bloom: false, bloomRes: 0.25, shadows: false,
+    pixelRatio: 1.0, antialias: false, fpsCap: 30, bloom: false, bloomRes: 0.25, shadows: false, shadowCascades: 0, shadowMapSize: 0,
+    ao: false, aa: 'fxaa', msaa: 0,
     clouds: 'low', cloudSteps: 12, trees: true, treeRadius: 1500, treeMax: 15000,
     buildingDetail: 0, buildingLodDist: 4500, particles: 0.4, particlesMax: 6000,
     hiresPhotos: false, anisotropy: 2, terrainLod: 0.6, hudPixelRatio: 1,
   },
   medium: {
-    pixelRatio: 1.25, antialias: false, fpsCap: 60, bloom: true, bloomRes: 0.5, shadows: false,
+    pixelRatio: 1.25, antialias: false, fpsCap: 60, bloom: true, bloomRes: 0.5, shadows: true, shadowCascades: 2, shadowMapSize: 2048,
+    ao: true, aa: 'smaa', msaa: 0,
     clouds: 'medium', cloudSteps: 18, trees: true, treeRadius: 3500, treeMax: 60000,
     buildingDetail: 1, buildingLodDist: 9000, particles: 0.7, particlesMax: 12000,
     hiresPhotos: true, anisotropy: 8, terrainLod: 1.0, hudPixelRatio: 1.5,
   },
   high: {
-    pixelRatio: 2.0, antialias: true, fpsCap: 0, bloom: true, bloomRes: 1.0, shadows: true,
+    pixelRatio: 2.0, antialias: false, fpsCap: 0, bloom: true, bloomRes: 1.0, shadows: true, shadowCascades: 3, shadowMapSize: 3072,
+    ao: true, aa: 'smaa', msaa: 4,
     clouds: 'high', cloudSteps: 26, trees: true, treeRadius: 6000, treeMax: 150000,
     buildingDetail: 2, buildingLodDist: 16000, particles: 1, particlesMax: 22000,
     hiresPhotos: true, anisotropy: 16, terrainLod: 1.6, hudPixelRatio: 2,
   },
 };
 // settings that only take effect after a reload (unless a module handles them in an onQualityChange hook)
-const RELOAD_KEYS = ['antialias', 'trees', 'treeRadius', 'treeMax', 'buildingDetail', 'hiresPhotos', 'shadows'];
+// (shadows, AO, bloom and anti-aliasing are applied live by graphics.js / postfx.js / shadows.js)
+const RELOAD_KEYS = ['antialias', 'trees', 'treeRadius', 'treeMax', 'buildingDetail', 'hiresPhotos'];
 const MIN_PR = 0.75;
 
 // ------------------------------------------------------------------ detection

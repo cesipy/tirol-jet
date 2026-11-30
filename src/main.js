@@ -60,7 +60,7 @@ perf.mark('core modules');
 // optional modules (added by feature work); each exports init() and update(dt, now). All are fetched in parallel, then
 // initialised in this order. DEFERRED ones (heavy geometry builds) are initialised after the menu is on screen, so the
 // loading screen does not wait for them; they join the update loop (in list order) once ready.
-const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'combat'];
+const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'combat', 'ui', 'hangar', 'traffic', 'weather'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
 const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));
@@ -118,6 +118,7 @@ function startGame(mode) {
   ctx.spawnPlane(mode);
   ctx.timeScale = 1;
   ctx.showMsg(mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!', 3);
+  ctx.ui?.openSheet?.(null);
   game.paused = false; $('menu').style.display = 'none';
 }
 function respawn() {
@@ -135,6 +136,7 @@ function respawn() {
   } else ctx.spawnPlane(game.mode);
 }
 function openMenu() {
+  ctx.ui?.menuOpened?.();   // ui.js: leaves photo mode, shows the Hangar button if a module registered ctx.openHangar
   game.paused = true;
   $('menu').style.display = 'flex';
   $('resume').style.display = game.mode && !game.done ? 'block' : 'none';
@@ -142,15 +144,17 @@ function openMenu() {
   const cbest = +localStorage.getItem('tiroljet_combat_best') || 0;
   $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}` : ''].filter(Boolean).join(' · ');
 }
-const resume = () => { initAudio(); game.paused = false; $('menu').style.display = 'none'; };
+const resume = () => { initAudio(); ctx.ui?.openSheet?.(null); game.paused = false; $('menu').style.display = 'none'; };
 $('btnFree').onclick = () => { initAudio(); startGame('free'); };
 $('btnRace').onclick = () => { initAudio(); startGame('race'); };
 if ($('btnCombat')) $('btnCombat').onclick = () => { initAudio(); startGame('combat'); };
 $('resume').onclick = resume;
-ctx.input.onPress(code => {
+ctx.input.onPress((code, e) => {
+  if (e?.tjHandled) return;   // ui.js consumed it (Escape closing photo mode or a menu sheet)
+  if (ctx.photo?.active && (code === 'KeyC' || code === 'KeyI')) return;
   if (code === 'Escape') { game.paused ? (game.mode && !game.done && resume()) : openMenu(); }
   if (code === 'KeyC') setView(game.view === 'chase' ? 'cockpit' : 'chase');
-  if (code === 'KeyI') { game.invert = !game.invert; ctx.showMsg(game.invert ? 'Pitch inverted: W / ↑ = nose up' : 'Pitch normal: W / ↑ = nose down', 2); }
+  if (code === 'KeyI') { game.invert = !game.invert; try { localStorage.setItem('tiroljet_invert', game.invert ? '1' : '0'); } catch (err) { /* private mode */ } ctx.showMsg(game.invert ? 'Pitch inverted: W / ↑ = nose up' : 'Pitch normal: W / ↑ = nose down', 2); }
   if (code === 'KeyM') ctx.showMsg(toggleAudio() ? 'Sound on' : 'Sound off', 1.2);
 });
 
@@ -180,7 +184,8 @@ function frame(tRaf) {
   updateWeapons(dt, now);
   updateRace(now);
   updateJetModel(dt);
-  if (game.mode && plane.alive) updateCamera(dt);
+  if (ctx.photo?.active) ctx.photo.updateCamera(rdt);   // photo mode (ui.js): free orbit camera, simulation paused
+  else if (game.mode && plane.alive) updateCamera(dt);
   else if (!game.mode) { // menu fly-by
     const a = now * 0.03, c = menuCentre;
     camera.position.set(c.x + Math.sin(a) * 9000, 2600, c.z + Math.cos(a) * 9000);

@@ -11,13 +11,17 @@
 //        'flare', 'launch' (missile motor whoosh), 'bell'. Returns the delay (or -1 if dropped / audio off).
 //   duck(amount 0..1, when?)  dip the engine layers briefly (big explosions do this themselves)
 //   sonicBoom()               play the boom now (normally automatic when Mach rises through 1.0)
+//   radio(kind) → bool       tactical callout 'fox2' | 'splash' | 'missile' | 'winchester' (table RADIO in audio/mix.js):
+//        squelch click + static bed + a procedural tone pattern through a band-passed, soft-clipped "handset" chain, then
+//        the line via SpeechSynthesis (English voice; ?novoice = tones only). Per-callout cooldown, priority pre-emption.
+//        Sets ctx.radioCaption = { text, kind, at: performance.now() } for the HUD subtitle (also without audio).
 //   master (GainNode | null), ac (AudioContext | null), on (bool), debug() → current layer targets (for tests)
 // Pure mapping functions live in src/audio/mix.js (unit-testable in node).
 //
 // Graph: layers → exhaust / whine / air / pos / fx buses → duck (engine only) → gate (closed while paused / menu)
 //        → mix → compressor → limiter → master (toggleAudio) → destination.   Menu ambient wind bypasses the gate.
 import { ctx } from './ctx.js';
-import { engineMix, dopplerRatio, absorptionHz, makeBoomDetector, BELL_PARTIALS, SOUND_SPEED, clamp, smooth } from './audio/mix.js';
+import { engineMix, dopplerRatio, absorptionHz, makeBoomDetector, BELL_PARTIALS, SOUND_SPEED, clamp, smooth, RADIO, makeRadioGate, radioCurve } from './audio/mix.js';
 
 const VOL = 0.6, MAX_VOICES = 6, DRONE_RANGE = 6500;
 const A = { on: true, ac: null, master: null, t: 0, lastT: 0, voices: [], shots: [], spool: 0.75, gearPrev: 0, prevGround: false,
@@ -472,8 +476,87 @@ function updateBell(dt) {
   }
 }
 
+// ------------------------------------------------------------------ radio callouts
+const R = { gate: makeRadioGate(), queue: [], cur: null, endT: 0, bus: null, voice: undefined, timer: 0,
+  speech: typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined' && !/[?&]novoice\b/.test(globalThis.location?.search || '') };
+function radioBus() {
+  if (R.bus || !A.ac) return R.bus;
+  const ac = A.ac, hp = F('highpass', 420, 0.7), bp = F('peaking', 1900, 1.2), lp = F('lowpass', 3200, 0.8), sh = ac.createWaveShaper();
+  bp.gain.value = 6; sh.curve = radioCurve(256, 3.5); sh.oversample = '2x';
+  R.bus = G(0.55); hp.connect(bp).connect(sh).connect(lp).connect(R.bus).connect(A.fx);
+  R.in = hp; return R.bus;
+}
+function pickVoice() {
+  if (R.voice !== undefined || !R.speech) return R.voice;
+  const vs = speechSynthesis.getVoices(); if (!vs.length) return null;   // not loaded yet: try again next callout
+  R.voice = vs.find(v => /^en[-_](US|GB)/i.test(v.lang) && /male|daniel|alex|fred|google uk english male/i.test(v.name)) || vs.find(v => /^en/i.test(v.lang)) || null;
+  return R.voice;
+}
+function radioPlay(kind) {
+  const r = RADIO[kind]; R.cur = kind;
+  ctx.radioCaption = { text: r.caption, kind, at: performance.now() };
+  let dur = 0.12;
+  if (A.ac && A.on) {
+    const t0 = A.ac.currentTime + 0.01; radioBus();
+    // squelch open, static bed, tone pattern
+    noiseShot(A.white, 'highpass', 2600, 0.7, 0.5, 0.05, t0, R.in, 0.002);
+    let t = t0 + 0.07;
+    for (const [f, d] of r.beeps) { oscShot('square', f, f, 0.16, d, t, R.in, 0.004); t += d + 0.035; }
+    dur = t - t0 + 0.05;
+  }
+  const close = extra => {
+    if (A.ac && A.on) {
+      const t = A.ac.currentTime + 0.02;
+      noiseShot(A.white, 'bandpass', 1800, 0.6, 0.35, 0.12, t, R.in, 0.002);   // squelch tail ("kshh")
+    }
+    R.endT = performance.now() + (extra || 0) * 1000;
+  };
+  // static hiss under the transmission (stopped at the squelch close)
+  let hiss = null;
+  if (A.ac && A.on) {
+    const ac = A.ac, src = ac.createBufferSource(), gn = ac.createGain(), f = ac.createBiquadFilter();
+    src.buffer = A.white; src.loop = true; f.type = 'bandpass'; f.frequency.value = 2200; f.Q.value = 0.5; gn.gain.value = 0.035;
+    src.connect(f).connect(gn).connect(R.in); src.start(); hiss = { src, gn };
+  }
+  const stopHiss = () => { if (hiss && A.ac) { const t = A.ac.currentTime; hiss.gn.gain.setTargetAtTime(0, t, 0.03); hiss.src.stop(t + 0.2); hiss = null; } };
+  const voice = R.speech && A.on && A.ac ? pickVoice() : null;
+  clearTimeout(R.timer);
+  if (R.speech && A.on && A.ac) {
+    R.timer = setTimeout(() => {
+      try {
+        const u = new SpeechSynthesisUtterance(r.say);
+        if (voice) u.voice = voice;
+        u.lang = voice?.lang || 'en-US'; u.rate = 1.2; u.pitch = 0.8; u.volume = 0.85;
+        let done = false; const end = () => { if (done) return; done = true; stopHiss(); close(0.15); R.cur = null; radioNext(); };
+        u.onend = end; u.onerror = end;
+        R.timer = setTimeout(end, 2600);   // some engines never fire onend
+        speechSynthesis.speak(u);
+      } catch (e) { stopHiss(); close(0.15); R.cur = null; radioNext(); }
+    }, dur * 1000);
+  } else {
+    R.timer = setTimeout(() => { stopHiss(); close(0.1); R.cur = null; radioNext(); }, dur * 1000);
+  }
+}
+function radioNext() {
+  if (R.cur || !R.queue.length) return;
+  const g = ctx.game;
+  if (g?.paused) { R.queue.length = 0; return; }   // no stale callouts after the pause menu
+  radioPlay(R.queue.shift());
+}
+export function radio(kind) {
+  const r = RADIO[kind];
+  if (!r || !R.gate(kind, performance.now() / 1000)) return false;
+  if (R.cur && RADIO[R.cur].pri < r.pri) {   // pre-empt (missile warning cuts off a "Fox Two")
+    clearTimeout(R.timer); if (R.speech) try { speechSynthesis.cancel(); } catch (e) { /* ignore */ }
+    R.cur = null; R.queue = R.queue.filter(k => RADIO[k].pri >= r.pri);
+    R.queue.unshift(kind);
+  } else if (R.queue.length < 3) R.queue.push(kind);
+  radioNext();
+  return true;
+}
+
 ctx.audio = {
-  burst, tone, at, duck: (a, w) => duck(a, w), sonicBoom,
+  burst, tone, at, radio, duck: (a, w) => duck(a, w), sonicBoom,
   get master() { return A.master; }, get ac() { return A.ac; }, get on() { return A.on; },
   debug: () => ({ state: A.ac?.state, spool: A.spool, mix: A.m, voices: A.voices.map(v => !!v.target), shots: A.shots.length, boomArmed: A.boom.armed, bell: !!A.bell }),
 };

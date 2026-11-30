@@ -27,9 +27,20 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
 - `main.js` – renderer, boot, menu, modes, main loop. **Integration file – only the lead edits it.**
 - `world.js` – terrain data, `heightAt(x,z)`, `ll2world(lat,lon)`, places, `RUNWAY {a,b,width,elev,hdg,length}`.
 - `sky.js` – fog, lights, sky dome, clouds. `SUN_DIR` = direction towards the sun.
+- `postfx.js` (used by graphics.js) – post pipeline: shadows → scene (HDR + depth) → [cloud pass] → AO (half res, log depth,
+  depth-aware blur) → dual-filter bloom → log-luma + 1×1 adapted exposure → ONE final pass (AO + bloom + sun flare + grade +
+  vignette + exposure × gentle auto exposure + ACES + sRGB + dither) → SMAA / FXAA. `ctx.post` (`configure(q)`, `setSize()`,
+  `uniforms` = final-pass uniforms, `readLum()`). Debug: `?ao=0 ?aa=fxaa|smaa|none ?autoexp=0`.
+- `shadows.js` (used by graphics.js) – cascaded sun shadows: 2–3 texel-snapped bounding-sphere cascades in one depth atlas
+  (hardware PCF), casters = meshes with `castShadow` (scan 2×/s, own render layers; `userData.shadowLayer = 'trees'` → near
+  cascades only; buildings.js far-LOD boxes in the last cascade, refreshed every 2nd frame), drawn with depth-only twins of their
+  materials (same vertex hooks). Receivers: every lit material with the atmosphere uniforms (patched three.js light loop: sun =
+  directional light 0, direct light only), plus `tjSunShadow(worldPos, worldNormal)` in the terrain / water shaders
+  (`SHADOW_GLSL`). `ctx.shadows` (`state`, `configure(q)`, `render()`). `?shadows=0` disables.
 - `flight.js`, `jet.js` – plane state (`ctx.plane`), flight model, camera, jet model.
 - `weapons.js` – cannon, balloons, `ctx.fx.explode`. `race.js` – ring race. `hud.js` – HUD/minimap/labels/stats.
 - `input.js` (`ctx.input.key(...codes)`, `ctx.input.onPress(fn)`), `audio.js` (`ctx.audio.burst/tone`).
+- `ui.js` (optional, last) – menu sheets Steuerung/Einstellungen (`ctx.ui.openSheet`), persisted settings (difficulty, invert, sound, kill cam), weak-GPU tip, HUD toggle **H** (`ctx.hudHidden`, `body.hud-off`), photo mode **O** (`ctx.photo`: pauses the game, main.js calls `ctx.photo.updateCamera` instead of the chase camera; orbit by drag/wheel, WASD/QE, 1–4 presets, Enter = PNG). A handled Escape sets `e.tjHandled` so main.js skips it. The menu shows a **Hangar** button only when a module defines `ctx.openHangar()`.
 
 ### Optional feature modules
 main.js dynamically imports, if present, `graphics.js, buildings.js, trees.js, missiles.js, effects.js, environment.js, bombs.js`
@@ -47,10 +58,12 @@ overridable with `?q=low|medium|high`, saved in localStorage `tiroljet_quality` 
 |---|---|---|---|---|
 | pixelRatio | 1.0 | 1.25 | 2.0 | cap, min(devicePixelRatio, x); dynamic resolution lowers it (≥ 0.75) |
 | fpsCap | 30 | 60 | 0 (display) | frame limiter; the menu always runs at 30 |
-| antialias | – | – | MSAA | canvas MSAA (reload); post-processing uses FXAA |
-| bloom / bloomRes | off / .25 | on / .5 | on / 1 | graphics.js |
+| antialias | – | – | – | canvas MSAA (reload); unused with post-processing (the pipeline does AA) |
+| aa / msaa | fxaa / 0 | smaa / 0 | smaa / 4 | postfx.js: final AA pass; MSAA samples of the HDR scene target (live) |
+| ao | – | on | on | postfx.js: half-res AO from the log depth (live) |
+| bloom / bloomRes | off / .25 | on / .5 | on / 1 | postfx.js dual-filter bloom; level 0 = screen × bloomRes / 2 (live) |
 | clouds / cloudSteps | low / 12 | medium / 18 | high / 26 | graphics.js cloud pass |
-| shadows | – | – | on | shadow maps (if a module adds them) |
+| shadows / shadowCascades / shadowMapSize | – | on / 2 / 2048 | on / 3 / 3072 | shadows.js cascaded sun shadows (live) |
 | trees / treeRadius / treeMax | on / 1.5 km / 15 k | on / 3.5 km / 60 k | on / 6 km / 150 k | trees.js |
 | buildingDetail / buildingLodDist | 0 / 4.5 km | 1 / 9 km | 2 / 16 km | buildings.js |
 | particles / particlesMax | 0.4 / 6 k | 0.7 / 12 k | 1 / 22 k | budget fraction / count (missiles.js, bombs.js) |
@@ -68,6 +81,18 @@ Profiler overlay: **F2** or **`** (also `?perf=1`): FPS, frame/CPU ms, renderer.
 `info.autoReset` is off and reset once per frame), pixel ratio, terrain LOD counts, per-module update ms, boot timings.
 `ctx.perf`: `mark(name)` boot timing, `addTime(name, ms)`, `shouldYield(ms)` / `await yield()` for long init loops,
 `setQuality(level)`, `toggleOverlay()`, `holdDynRes(secs)` (call before a known hitch). Tab hidden → no rendering.
+
+### Combat polish (salvo lock, CCIP circle + cluster bombs, gun lead, impacts, high-G, ejection, radio)
+| feature | logic | drawing / sound |
+|---|---|---|
+| Missile salvo: X/Enter press = 1 missile at once (slot 1 = its target); held > 0.3 s sweeps the 30° cone, one lock per 0.35 s, up to 4 slots (≤ missiles), release ripples one missile per unfired slot 0.15 s apart | `weapons.js` → `ctx.salvo {holding, active, targets[{tg,t}], lockT, queue, max}`; needs `ctx.missiles.{fire(tg, force), inView, inCone, inKeep, canUse, stock}` (missiles.js). `ctx.input.onRelease(fn)` (input.js) | hud.js: numbered red diamonds 1–4 + SALVO slot bar |
+| Missile retargeting: a guided missile that loses its target (killed, decoy gone, overshoot, out of the seeker) picks a new one in its own 35° cone ≤ 4.5 km with line of sight, preferring targets no other missile chases; max 2× per missile | `missiles.js` retarget() | |
+| CCIP impact circle; **N** toggles bombs GP / CLU (cluster: opens 2.4 s before impact, 12–16 bomblets on a 105 m disc, small blasts + craters, one damage.js area blast) | `bombs.js` → `ctx.bombs.ccip {valid, p, t, onTarget, radius, mode}`, `ctx.bombs.mode/setMode/subs` | hud.js: circle draped on the terrain (dashed = CLU); bombs.js: pipper |
+| Gun lead pipper (target ≤ 1.2 km: missile lock, else nearest ≤ 25° off the nose); exact for the straight-flying rounds | `weapons.js` → `ctx.gunLead {valid, tg, aim, dist, tof, err, hitR, shoot}` | hud.js: pipper + range arc, SHOOT |
+| Cannon impacts: terrain dust + sparks, roof sparks, water splashes (`ctx.water.isWater/levelAt`) | `weapons.js` surface test | effects.js `ctx.fx.impact(pos, surface)` (bombs.js particles) |
+| High G: wing-tip + canard-tip vapour trails; tunnel-vision vignette after ~1 s above 7 g | effects.js trails; vignette state in hud.js | |
+| Ejection: integrity 0 → `ctx.eject.doom()` (threats.js), `plane.doomed` (flight.js: dead stick, spiral; weapons safe), 3 s EJECT window, **J** = canopy + rocket seat + chute; no E → `crash('Shot down!')` | effects.js `ctx.eject {phase, t, window, doom(), eject()}`; also owns the camera while ejected | hud.js EJECT prompt; main.js master caution "EJECT · J" via `ctx.warning` |
+| Radio callouts Fox Two / Splash / Missile Warning / Winchester | `ctx.audio.radio(kind)`; table + cooldown gate `RADIO`, `makeRadioGate` in audio/mix.js; triggers in missiles.js (launch, kill, last missile) and threats.js (new inbound) | audio.js: squelch, static, tones through a band-pass + soft-clip chain, SpeechSynthesis (`?novoice` = tones only); `ctx.radioCaption` subtitle (hud.js) |
 
 ### Hooks on ctx
 `hudHooks` fn(hx,w,h) · `miniHooks` fn(mx,toMini) · `resetHooks` fn(mode) · `statHooks` fn()→html ·

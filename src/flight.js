@@ -305,7 +305,7 @@ export const headingOf = v => (Math.atan2(v.x, -v.z) / DEG + 360) % 360;
 function clearState(s) {
   s.rates.set(0, 0, 0); s.turb.set(0, 0, 0); s._pr = 0; s.bankHold = NaN; s._agl = 1e9;
   s.ctl.pitch = s.ctl.roll = s.ctl.yaw = 0;
-  s.airT = 0; s.landRoll = false; s.stall = false; s.danger = false; s.out = false; s.alive = true;
+  s.airT = 0; s.landRoll = false; s.stall = false; s.danger = false; s.out = false; s.alive = true; s.doomed = false;
 }
 // spawn in the air at pos with heading (deg)
 export function resetPlane(pos, hdg, speed = 200) {
@@ -538,6 +538,12 @@ export function stepPlane(dt) {
     const bank = Math.atan2(-plane.right.y, plane.up.y), tgt = clamp(diff, -1, 1) * Math.min(Math.abs(diff) * 2, 55) * DEG;
     controls.roll = clamp((tgt - bank) * 2.5, -1, 1);
     controls.pitch = Math.max(controls.pitch, Math.abs(diff) > 5 ? 0.25 : 0);
+  }
+
+  // integrity 0 (effects.js ejection sequence): the stick is dead, the burning jet rolls off into a descending spiral
+  if (plane.doomed) {
+    controls.roll = plane.doomRoll || 1; controls.pitch = -0.35; controls.yaw = 0.5 * (plane.doomRoll || 1);
+    controls.throttleDelta = -1; controls.brake = controls.airbrake = 0; controls.gearToggle = false;
   }
 
   env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = ctx.turbulence || 0; env.runway = world.RUNWAY;

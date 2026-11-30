@@ -1,6 +1,10 @@
 // Free-fall bombs, enemy target sites, explosions, terrain craters, CCIP bomb sight.
 // Optional module (auto-loaded by main.js): export init() + update(dt, now).
 // Key: V = drop a bomb (alternating left/right pylon). 6 bombs, refilled on respawn and slowly over time.
+//      N = bomb type GP (one Mk-82-ish blast) / CLU (cluster dispenser: opens CLU_BURST_T s before impact and scatters
+//          12-16 bomblets over a CLU_R disc around the CCIP point; each bomblet is a small blast + crater).
+//      The CCIP solution is the same for both: the bomblets get symmetric horizontal kicks sized so they land on the disc,
+//      so the predicted dispenser impact is the pattern centre. ccip.radius = the ground circle hud.js draws.
 //
 // Target sites: 10 fictional enemy installations (radar, fuel depot, drone pad, SAM site, supply bunker) placed in
 // open fields, gravel beds and mountain slopes away from the towns. Registered in ctx.targets (kind 'ground'),
@@ -25,8 +29,10 @@ const EJECT_V = 1.3, EJECT_T = 0.2, SIM_H = 0.02;
 const FULL_R = 70, MAX_R = 160;                        // blast: full damage radius, zero-damage radius (m)
 const BLAST_VIS = 1.7;                                 // fireball / shock ring / dust scale (follows the radii)
 const GRAV = 9.81, DRAG_K = 4.5e-5;                    // Mk-82-ish: 0.5·ρ·Cd·A/m  (per metre)
-const MAX_CRATERS = 60, CRATER_HALF = 29;              // decal half-size (m) at reference impact energy (rim ≈ 0.75·half)
+const MAX_CRATERS = 96, CRATER_HALF = 29;              // decal half-size (m) at reference impact energy (rim ≈ 0.75·half)
 const SHAKE_RANGE = 2200;
+const CLU_BURST_T = 2.4, CLU_R = 105, CLU_MIN_T = 0.6;  // cluster: opens this long before impact (never before CLU_MIN_T after release), pattern radius (m)
+const SUB_R = 60, SUB_DMG = 50, SUB_HIT_R = 30;         // bomblet: site damage radius / max damage, radius for air / vehicle targets
 // HDR glow gains (linear, before tone mapping): graphics.js only blooms luminance above ~1.4. FLASH_HDR scales the additive flash sprites,
 // HOT_HDR the white-hot phase of glow particles (fireball, embers, cook-off streaks, wreckage fires). Both get an extra boost from night().
 // Much higher values wash the orange fire out to white (ACES desaturates), so keep them moderate.
@@ -63,7 +69,9 @@ const night = () => clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
 let stock = MAX_BOMBS, reloadT = 0, dropCd = 0, side = 0, simT = 0, prevAlive = true, killed = 0, autoT = -1, autoDone = false;
 const sites = [], bombs = [], craters = [], debris = [], sprites = [], shakes = [];
 let craterIdx = 0, spriteIdx = 0, debrisIdx = 0;
-const ccip = { valid: false, p: new V3(), t: 0, onTarget: null };
+const ccip = { valid: false, p: new V3(), t: 0, onTarget: null, radius: FULL_R, mode: 'GP' };
+let mode = 'GP';   // 'GP' | 'CLU' (key N)
+const subs = [], clusters = [];   // bomblets in flight; open dispensers waiting for their first bomblet impact (one damage.js blast each)
 const railBombs = [];
 let siteGroup, fxGroup;
 
@@ -422,14 +430,19 @@ function stepBomb(p, v, t, ej) {
 // integrate from the release state until the bomb hits the ground (roofs included, like the real bomb).
 // Writes the impact into out, returns the time of flight (or -1)
 const _sp = new V3(), _sv = new V3(), _sq = new V3();
+// Fast path: more than ctx.buildingMaxH() (tallest roof + margin) above the terrain no roof can be hit, so the
+// building lookup is skipped there; h is then only compared with 0 (always > 0), and the step before an impact is always
+// in the exact zone (a step drops < 10 m) - the result is identical to testing every step.
 function predictImpact(p, v, out, ej = null, tmax = 30) {
   _sp.copy(p); _sv.copy(v);
+  const roofMax = ctx.buildingTopAt ? (ctx.buildingMaxH ? ctx.buildingMaxH() : Infinity) : 0;
   let hPrev = _sp.y - groundAt(_sp.x, _sp.z), t = 0;
   if (hPrev < 0) return -1;
   for (let i = 0, n = Math.ceil(tmax / SIM_H); i < n; i++) {
     _sq.copy(_sp);
     stepBomb(_sp, _sv, t, ej); t += SIM_H;
-    const h = _sp.y - groundAt(_sp.x, _sp.z);
+    const g = triHeight(_sp.x, _sp.z);
+    const h = _sp.y - g > roofMax ? _sp.y - g : _sp.y - groundAt(_sp.x, _sp.z);
     if (h <= 0) {
       const f = hPrev > 0 ? hPrev / (hPrev - h) : 0;
       out.lerpVectors(_sq, _sp, f); out.y = groundAt(out.x, out.z);
@@ -461,9 +474,9 @@ function buildBombGeos() {
 }
 function bombMesh() { const g = new THREE.Group(); g.add(new THREE.Mesh(bombGeo, bombMat), new THREE.Mesh(bandGeo, bandMat)); return g; }
 
-function spawnBomb(p, v, q, ej = null) {
+function spawnBomb(p, v, q, ej = null, cluster = false) {
   const b = bombs.find(b => !b.alive); if (!b) return null;
-  b.alive = true; b.pos.copy(p); b.vel.copy(v); b.t = 0; b.acc = 0; b.spin = 0; b.whistled = false;
+  b.alive = true; b.pos.copy(p); b.vel.copy(v); b.t = 0; b.acc = 0; b.spin = 0; b.whistled = false; b.cluster = cluster;
   b.hasEj = !!ej; if (ej) b.ej.copy(ej);
   b.q.copy(q); b.g.quaternion.copy(q); b.g.position.copy(p); b.g.visible = true;
   b.tti = predictImpact(p, v, b.impact, ej);
@@ -472,12 +485,12 @@ function spawnBomb(p, v, q, ej = null) {
 const _rp = new V3(), _rv = new V3(), _re = new V3();
 function drop() {
   const { plane, game } = ctx;
-  if (!game.mode || game.paused || !plane.alive || plane.onGround) return;
+  if (!game.mode || game.paused || !plane.alive || plane.onGround || plane.doomed) return;
   if (stock <= 0) { ctx.audio.tone(300, 300, 0.06, 0.05, 'square'); return; }
   if (dropCd > 0) return;
   dropCd = DROP_CD;
   releaseState(plane, _rp, _rv, _re);
-  if (!spawnBomb(_rp, _rv, plane.q, _re)) return;
+  if (!spawnBomb(_rp, _rv, plane.q, _re, mode === 'CLU')) return;
   stock--; side = 1 - side;
   ctx.audio.burst(0.09, 260, 'lowpass', 0.55); ctx.audio.tone(150, 70, 0.09, 0.18, 'square');
 }
@@ -492,9 +505,10 @@ function updateBomb(b, dt) {
       const h0 = _c.y - groundAt(_c.x, _c.z), h1 = b.pos.y - g, f = h0 > 0 ? h0 / (h0 - h1) : 0;
       b.pos.lerpVectors(_c, b.pos, f); b.pos.y = groundAt(b.pos.x, b.pos.z);
       b.alive = false; b.g.visible = false;
-      detonate(b.pos, 1, b.vel.length());
+      detonate(b.pos, b.cluster ? 0.5 : 1, b.vel.length());   // a dispenser that hit the ground before opening: small blast
       return;
     }
+    if (b.cluster && b.t >= Math.max(CLU_MIN_T, b.tti - CLU_BURST_T)) { burstCluster(b); return; }
   }
   // nose follows the velocity (weathervane), canted fins spin it slowly
   b.spin += dt * Math.min(6, b.t * 2);
@@ -508,6 +522,91 @@ function updateBomb(b, dt) {
     if (ctx.camera.position.distanceTo(b.impact) < 2500) ctx.audio.tone(1700, 650, 1.5, 0.045, 'sine');
   }
   if (b.t > 60) { b.alive = false; b.g.visible = false; }
+}
+
+// =====================================================================
+// Cluster dispenser + bomblets
+// =====================================================================
+const _sa = new V3();
+function burstCluster(b) {
+  b.alive = false; b.g.visible = false;
+  const remain = Math.max(0.5, b.tti - b.t), n = 12 + Math.floor(Math.random() * 5), nf = night();
+  // the dispenser opens: small flash, grey puff, a crack
+  fxSprite(b.pos, 'flash', 16 * (1 + 0.5 * nf), 0.18);
+  for (let i = 0; i < 16; i++) {
+    _d.set(rnd(-1, 1), rnd(-1, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(4, 14));
+    emit(b.pos.x, b.pos.y, b.pos.z, b.vel.x * 0.15 + _d.x, b.vel.y * 0.15 + _d.y, b.vel.z * 0.15 + _d.z, rnd(2.5, 4), 3, rnd(10, 16), 0.55, 0.54, 0.52, 0.5, 0, 0, 1.2, 0);
+  }
+  ctx.audio.at?.(b.pos, 'secondary', 0.3);
+  // bomblets: one per sector (even coverage), sqrt-distributed radius; the horizontal kick lands it at that offset
+  for (let i = 0; i < n; i++) {
+    const s = subs.find(s => !s.alive); if (!s) break;
+    const a = (i + rnd(-0.35, 0.35)) / n * 6.2832, r = CLU_R * Math.sqrt(rnd(0.06, 1));
+    s.pos.copy(b.pos); s.vel.copy(b.vel);
+    s.vel.x += Math.cos(a) * r / remain; s.vel.z += Math.sin(a) * r / remain; s.vel.y += rnd(-2, 2);
+    s.alive = true; s.t = 0; s.snd = i % 2 === 0; s.m.visible = true; s.m.position.copy(s.pos);
+    s.w.set(rnd(-9, 9), rnd(-9, 9), rnd(-9, 9));
+  }
+  clusters.push({ p: b.impact.clone(), done: false });
+}
+function updateSubs(dt) {
+  for (const s of subs) {
+    if (!s.alive) continue;
+    s.t += dt;
+    const a = bombAccel(s.vel.x, s.vel.y, s.vel.z, s.pos.y);
+    s.vel.addScaledVector(a, dt); _sa.copy(s.pos); s.pos.addScaledVector(s.vel, dt);
+    s.m.position.copy(s.pos); s.m.rotation.x += s.w.x * dt; s.m.rotation.y += s.w.y * dt; s.m.rotation.z += s.w.z * dt;
+    const g = groundAt(s.pos.x, s.pos.z);
+    if (s.pos.y > g && s.t < 30) continue;
+    const h0 = _sa.y - groundAt(_sa.x, _sa.z), h1 = s.pos.y - g, f = h0 > 0 ? h0 / (h0 - h1) : 0;
+    s.pos.lerpVectors(_sa, s.pos, f); s.pos.y = groundAt(s.pos.x, s.pos.z);
+    s.alive = false; s.m.visible = false;
+    subDetonate(s.pos, s.snd);
+  }
+}
+// one bomblet: small fireball, dirt spurt, sparks, a 10 m crater, graded damage close by
+function subDetonate(p, sound) {
+  const nf = night();
+  // the first bomblet of a pattern triggers one area blast in damage.js (scorch, fires, trees) instead of 16 small ones
+  for (let i = clusters.length - 1; i >= 0; i--) {
+    const c = clusters[i];
+    if (Math.hypot(c.p.x - p.x, c.p.z - p.z) < CLU_R * 1.6) { ctx.damage?.blast?.(c.p, CLU_R * 1.15, 0.45); clusters.splice(i, 1); break; }
+  }
+  _e.copy(p); _e.y += 5;
+  fxSprite(_e, 'flash', 26 * (1 + 0.5 * nf), 0.2);
+  for (let i = 0; i < 12; i++) {
+    _d.set(rnd(-1, 1), rnd(0.1, 1.2), rnd(-1, 1)).normalize().multiplyScalar(rnd(8, 26));
+    emit(p.x, p.y + 2, p.z, _d.x, _d.y, _d.z, rnd(1.2, 2.4), 3, rnd(9, 15), 0.08, 0.07, 0.065, 0.9, 1, rnd(0.25, 0.6), 2.2, 1);
+  }
+  for (let i = 0; i < 10; i++) {
+    _d.set(rnd(-0.4, 0.4), 1, rnd(-0.4, 0.4)).normalize().multiplyScalar(rnd(20, 55));
+    const l = rnd(0.22, 0.34);
+    emit(p.x, p.y + 1, p.z, _d.x, _d.y, _d.z, rnd(1.6, 3), 2.5, rnd(6, 11), l * 1.15, l, l * 0.78, 0.8, 0, 0, 1.1, -9);
+  }
+  for (let i = 0; i < 6; i++) {
+    _d.set(rnd(-1, 1), rnd(0.3, 1.3), rnd(-1, 1)).normalize().multiplyScalar(rnd(30, 80));
+    emit(p.x, p.y + 1, p.z, _d.x, _d.y, _d.z, rnd(0.6, 1.4), 1.6, 0.9, 0.3, 0.12, 0.05, 1, 1, 4, 0.6, -9.8);
+  }
+  emit(p.x, p.y + 4, p.z, rnd(-1, 1), rnd(2, 5), rnd(-1, 1), rnd(7, 11), 8, rnd(24, 34), 0.2, 0.19, 0.18, 0.45, 0, 0, 0.3, 0.25);
+  addCrater(p.x, p.z, rnd(6, 7.5));
+  if (sound) ctx.audio.at?.(p, 'secondary', 0.5);
+  const dist = ctx.camera.position.distanceTo(p);
+  if (dist < 900) shakes.push({ t: -dist / 340 * 0.6, amp: 0.8 * (1 - dist / 900) ** 2 });
+  for (const s of sites) {
+    if (!s.alive || !s.active) continue;
+    const d = p.distanceTo(s.center);
+    if (d < SUB_R) damageSite(s, 'bomb', SUB_DMG * (1 - 0.6 * d / SUB_R));
+  }
+  for (let i = ctx.targets.length - 1; i >= 0; i--) {
+    const tg = ctx.targets[i];
+    if (!tg || !tg.alive || tg.kind === 'ground' || tg.kind === 'flare') continue;
+    if (tg.pos.distanceTo(p) < SUB_HIT_R + (tg.radius || 0)) tg.hit('bomb');
+  }
+}
+function setMode(m) {
+  mode = m === 'CLU' ? 'CLU' : 'GP';
+  ctx.audio.tone(mode === 'CLU' ? 900 : 650, mode === 'CLU' ? 1200 : 650, 0.06, 0.05, 'square');
+  ctx.showMsg(mode === 'CLU' ? 'Bombs: <b>CLUSTER</b> – bursts above the CCIP circle, 12–16 bomblets' : 'Bombs: <b>GP</b> – single heavy blast', 1.6);
 }
 
 // =====================================================================
@@ -888,13 +987,14 @@ function proj(p, w, h, o) {
 }
 function updateCCIP() {
   const { plane } = ctx;
-  ccip.valid = false; ccip.onTarget = null;
-  if (!plane.alive || plane.onGround || stock <= 0) return;
+  ccip.valid = false; ccip.onTarget = null; ccip.mode = mode; ccip.radius = mode === 'CLU' ? CLU_R : FULL_R;
+  if (!plane.alive || plane.onGround || plane.doomed || stock <= 0) return;
   releaseState(plane, _rp, _rv, _re);
   const t = predictImpact(_rp, _rv, ccip.p, _re, 30);
   if (t < 0) return;
   ccip.valid = true; ccip.t = t;
-  for (const s of sites) if (s.alive && s.active && Math.hypot(s.center.x - ccip.p.x, s.center.z - ccip.p.z) < FULL_R) ccip.onTarget = s;
+  const onR = mode === 'CLU' ? CLU_R * 0.85 : FULL_R;
+  for (const s of sites) if (s.alive && s.active && Math.hypot(s.center.x - ccip.p.x, s.center.z - ccip.p.z) < onR) ccip.onTarget = s;
 }
 // HUD look from hud.js (ctx.hudStyle): amber lines/text with a dark halo drawn underneath, red = impact / danger.
 // Keep clear of the missile target list (left edge, 0.42h..+102), the instrument cluster and the moving map.
@@ -987,12 +1087,12 @@ function drawHud(hx, w, h) {
     const fr = clamp(ccip.t / 10, 0, 1);   // time-to-impact arc (full = 10 s or more)
     hx.beginPath(); hx.arc(px, py, 17, -Math.PI / 2, -Math.PI / 2 + fr * 6.283); stroke2(hx, col, 2.6);
     hx.textAlign = 'left';
-    hx.font = `800 15px ${FONT}`; text2(hx, `${ccip.t.toFixed(1)} S`, px + 24, py - 1, col);
+    hx.font = `800 15px ${FONT}`; text2(hx, `${ccip.t.toFixed(1)} S${mode === 'CLU' ? ' CLU' : ''}`, px + 24, py - 1, col);
     hx.font = `700 12px ${FONT}`; text2(hx, `${(rng / 1000).toFixed(1)} KM`, px + 24, py + 13, col);
     if (ccip.onTarget) { hx.textAlign = 'center'; hx.font = `800 13px ${FONT}`; text2(hx, `ON TARGET · ${ccip.onTarget.tag}`, px, py + 38, HS.red); }
   } else {
     hx.beginPath(); hx.moveTo(px - 8, py - 4); hx.lineTo(px, py + 4); hx.lineTo(px + 8, py - 4); stroke2(hx, col, 1.8);
-    hx.textAlign = 'center'; hx.font = `700 12px ${FONT}`; text2(hx, `CCIP ${ccip.t.toFixed(1)} S`, px, py + 20, col);
+    hx.textAlign = 'center'; hx.font = `700 12px ${FONT}`; text2(hx, `CCIP${mode === 'CLU' ? '·CLU' : ''} ${ccip.t.toFixed(1)} S`, px, py + 20, col);
   }
 }
 function drawIcon(mx, kind, x, y) {
@@ -1039,6 +1139,7 @@ function attachRails() {
 function resetAll(mode) {
   stock = MAX_BOMBS; reloadT = 0; dropCd = 0; side = 0; autoT = -1; autoDone = false;
   for (const b of bombs) { b.alive = false; b.g.visible = false; }
+  for (const s of subs) { s.alive = false; s.m.visible = false; } clusters.length = 0;
   for (const c of craters) { c.used = false; c.mesh.visible = false; }
   for (const d of debris) d.m.visible = false;
   for (const s of sprites) s.sp.visible = false;
@@ -1079,6 +1180,11 @@ export async function init() {
     bombs.push({ g, alive: false, pos: new V3(), vel: new V3(), ej: new V3(), hasEj: false, acc: 0, q: new THREE.Quaternion(), t: 0, spin: 0, impact: new V3(), tti: -1, whistled: false });
   }
   for (let i = 0; i < 2; i++) { const r = bombMesh(); r.position.copy(PYLON[i]); railBombs.push(r); }
+  const subGeo = new THREE.CylinderGeometry(0.07, 0.07, 0.42, 6).rotateX(Math.PI / 2);   // bomblet
+  for (let i = 0; i < 64; i++) {
+    const m = new THREE.Mesh(subGeo, bandMat); m.visible = false; fxGroup.add(m);
+    subs.push({ m, pos: new V3(), vel: new V3(), w: new V3(), t: 0, alive: false, snd: false });
+  }
   attachRails();
   SITE_DEFS.forEach((d, i) => sites.push(buildSite(d, i)));
   resetSites(null);
@@ -1089,16 +1195,17 @@ export async function init() {
   }
 
   ctx.input.onPress((code, e) => {
-    if (code !== 'KeyV') return;
+    if (code !== 'KeyV' && code !== 'KeyN') return;
     const g = ctx.game; if (!g.mode || g.paused) return;
-    e?.preventDefault?.(); drop();
+    e?.preventDefault?.();
+    if (code === 'KeyN') setMode(mode === 'GP' ? 'CLU' : 'GP'); else drop();
   });
   ctx.resetHooks.push(resetAll);
   ctx.hudHooks.push(drawHud);
   ctx.miniHooks.push(drawMini);
-  ctx.statHooks.push(() => ctx.game.mode ? `<span class="k">BMB</span>${stock}/${MAX_BOMBS}${ctx.plane.onGround ? ' SAFE' : ''}` : '');
+  ctx.statHooks.push(() => ctx.game.mode ? `<span class="k">BMB</span>${stock}/${MAX_BOMBS} ${mode}${ctx.plane.onGround ? ' SAFE' : ''}` : '');
   ctx.statHooks.push(() => ctx.game.mode === 'free' ? `<span class="k">TGT</span>${killed}/${sites.length} sites` : '');
-  ctx.bombs = { drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
+  ctx.bombs = { drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, subs, setMode, get mode() { return mode; }, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
 }
 
 function autoBomb(dt) {
@@ -1149,6 +1256,7 @@ export function update(dt, now) {
   if (AUTO) autoBomb(sdt);
 
   for (const b of bombs) if (b.alive) updateBomb(b, sdt);
+  updateSubs(sdt);
   for (const s of sites) updateSite(s, sdt, now);
   updateCraters(sdt);
   updateDebris(sdt);

@@ -10,6 +10,10 @@ const MAX_STOCK = 8, RELOAD_T = 6, FIRE_CD = 0.3;
 const SEEK_COS = Math.cos(30 * DEG), KEEP_COS = Math.cos(35 * DEG), SEEK_RANGE = 8000, LOCK_TIME = 1.0;
 const PN_N = 4, MAX_ACC = 30 * 9.81, DROP_T = 0.2, BOOST_T = 2.4, BOOST_ACC = 260, VMAX = 850, LIFE = 12, FUSE = 15;
 const GIMBAL_COS = Math.cos(65 * DEG), DECOY_P = 0.11, DECOY_COS = Math.cos(30 * DEG);
+// retargeting: a guided missile that lost its target (killed by another missile, decoy burnt out, overshoot, left the seeker)
+// searches its own seeker cone for a new one: ≤ RETGT_RANGE, terrain line of sight, not already chased by another of our
+// missiles (unless nothing else is left), not a flare; at most RETGT_MAX times per missile, and only with enough life + speed
+const RETGT_COS = Math.cos(35 * DEG), RETGT_RANGE = 4500, RETGT_MAX = 2, RETGT_SCAN = 0.1, RETGT_MIN_LIFE = 2, RETGT_MIN_V = 250;
 const FLARE_MAX = 6, FLARE_REGEN = 30, REJOIN_T = 8;   // drone flare supply, seconds per recharged flare
 const PYLON = [new V3(-4.6, -0.5, 2.6), new V3(4.6, -0.5, 2.6)];
 // debug/test only: ?msltest#free parks a drone in front of the plane and auto-fires two missiles;
@@ -22,7 +26,7 @@ const _a = new V3(), _b = new V3(), _c = new V3(), _d = new V3(), _e = new V3(),
 const _q = new THREE.Quaternion(), _m4 = new THREE.Matrix4(), NEGZ = new V3(0, 0, -1);
 const rnd = (a, b) => a + Math.random() * (b - a);
 const night = () => THREE.MathUtils.clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
-const canUse = () => ctx.plane.alive && !ctx.plane.onGround;   // no lock / launch while taxiing on the runway
+const canUse = () => ctx.plane.alive && !ctx.plane.onGround && !ctx.plane.doomed;   // no lock / launch while taxiing on the runway / after integrity 0
 // allocation-free version of ctx.toScreen (CSS px), writes into o
 const _sv = new V3(), SCR = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };
 function proj(p, w, h, o = SCR) {
@@ -337,26 +341,36 @@ const msGroup = new THREE.Group();
 const rails = [];
 function freeMissile() { for (const m of missiles) if (!m.alive) return m; return null; }
 
-function fire() {
+// tg: fire at this target (salvo, weapons.js) instead of the current lock; force: ignore the rail cooldown (salvo ripple).
+// Returns true when a missile left the rail.
+function fire(tg = null, force = false) {
   const { plane, game } = ctx;
-  if (!game.mode || game.paused || !plane.alive || fireCd > 0) return;
-  if (plane.onGround) { ctx.audio.tone(180, 160, 0.08, 0.06, 'square'); return; }   // weight-on-wheels interlock
-  if (stock <= 0) { ctx.audio.tone(180, 160, 0.12, 0.08, 'square'); ctx.showMsg('<span style="font-size:22px">No missiles – reloading…</span>', 1); return; }
-  const m = freeMissile(); if (!m) return;
+  if (!game.mode || game.paused || !plane.alive || plane.doomed || (fireCd > 0 && !force)) return false;
+  if (plane.onGround) { ctx.audio.tone(180, 160, 0.08, 0.06, 'square'); return false; }   // weight-on-wheels interlock
+  if (stock <= 0) { ctx.audio.tone(180, 160, 0.12, 0.08, 'square'); ctx.showMsg('<span style="font-size:22px">No missiles – reloading…</span>', 1); return false; }
+  const m = freeMissile(); if (!m) return false;
   stock--; fireCd = FIRE_CD; railCd[side] = 0.9;
   m.pos.copy(PYLON[side]).applyQuaternion(plane.q).add(plane.pos);
   side ^= 1;
   m.vel.copy(plane.vel).addScaledVector(plane.up, -7);
   m.dir.copy(plane.fwd);
   m.alive = true; m.t = 0; m.lit = false; m.noticed = false; m.trailT = 0;
-  m.target = lock.locked && lock.tgt && lock.tgt.alive ? lock.tgt : null;
-  m.guided = !!m.target;
+  m.target = tg && tg.alive ? tg : lock.locked && lock.tgt && lock.tgt.alive ? lock.tgt : null;
+  m.guided = !!m.target; m.retgt = 0; m.scanT = 0;
   m.lastEmit.copy(m.pos); m.prev.copy(m.pos);
   m.g.position.copy(m.pos); m.g.quaternion.copy(plane.q); m.g.visible = true; m.g.userData.glow.visible = false; m.flare.visible = false;
   ctx.audio.burst(0.12, 600, 'lowpass', 0.5);
   ctx.audio.tone(140, 70, 0.25, 0.12, 'triangle');
   ctx.audio.at?.(m.pos, 'launch');
-  if (stock === 0) ctx.showMsg('<span style="font-size:22px">Last missile away – reloading</span>', 1.4);
+  ctx.audio.radio?.('fox2');   // audio.js de-duplicates: one "Fox Two" per salvo
+  if (stock === 0) { ctx.showMsg('<span style="font-size:22px">Last missile away – reloading</span>', 1.4); ctx.audio.radio?.('winchester'); }
+  return true;
+}
+// a hit by one of our missiles; "Splash" on the radio when it killed the target
+function hitTarget(tg) {
+  const was = tg.alive;
+  tg.hit('missile');
+  if (was && !tg.alive && tg.kind !== 'flare') ctx.audio.radio?.('splash');
 }
 
 function detonate(m, scale, ground) {
@@ -364,7 +378,7 @@ function detonate(m, scale, ground) {
   m.alive = false; m.g.visible = false; m.flare.visible = false;
   boom(m.pos, scale, ground);
   // splash damage
-  for (const tg of ctx.targets) if (tg.alive && tg.pos.distanceToSquared(m.pos) < (40 + tg.radius) ** 2) tg.hit('missile');
+  for (const tg of ctx.targets) if (tg.alive && tg.pos.distanceToSquared(m.pos) < (40 + tg.radius) ** 2) hitTarget(tg);
 }
 
 // closest distance from point c to segment a->b (dir d normalised, length len); writes closest point into out
@@ -380,6 +394,24 @@ function hitsBuilding(m) {
   return false;
 }
 
+// pick the best new target in the missile's seeker cone (closest to its nose; targets nobody else is chasing first)
+function retarget(m, dir, speed) {
+  if (m.retgt >= RETGT_MAX || LIFE - m.t < RETGT_MIN_LIFE || speed < RETGT_MIN_V) return;
+  let best = null, bs = -1e9;
+  for (const tg of ctx.targets) {
+    if (!tg.alive || tg.kind === 'flare' || tg.kind === 'player') continue;
+    const r = _r.copy(tg.pos).sub(m.pos), d = r.length();
+    if (d > RETGT_RANGE || d < 30) continue;
+    const c = r.dot(dir) / d; if (c < RETGT_COS) continue;
+    let chased = false;
+    for (const o of missiles) if (o !== m && o.alive && o.target === tg) { chased = true; break; }
+    const score = c - d / RETGT_RANGE * 0.3 - (chased ? 1 : 0) + (tg.kind === 'balloon' ? -0.5 : 0);
+    if (score > bs && losClear(m.pos, tg.pos, d)) { bs = score; best = tg; }
+  }
+  if (!best) return;
+  m.target = best; m.retgt++;
+  tlog('retarget', best.kind, best.pos.distanceTo(m.pos).toFixed(0));
+}
 function updateMissile(m, dt) {
   const world = ctx.world;
   m.t += dt; m.prev.copy(m.pos);
@@ -416,6 +448,7 @@ function updateMissile(m, dt) {
         }
       }
     }
+    if (!m.target && m.guided && (m.scanT -= dt) <= 0) { m.scanT = RETGT_SCAN; retarget(m, dir, speed); }
     m.vel.copy(dir).multiplyScalar(speed).addScaledVector(_a, dt);
     m.vel.y -= 9.81 * dt * (m.target ? 0.8 : 0.35);
     m.vel.setLength(speed);
@@ -431,11 +464,11 @@ function updateMissile(m, dt) {
     seg.divideScalar(len);
     const tg = m.target;
     if (tg && tg.alive && segDist(m.prev, seg, len, tg.pos, _u) < FUSE + (tg.radius || 0) * 0.5) {
-      m.pos.copy(_u); tg.hit('missile'); detonate(m, tg.kind === 'flare' ? 0.7 : 1.15); return;
+      m.pos.copy(_u); hitTarget(tg); detonate(m, tg.kind === 'flare' ? 0.7 : 1.15); return;
     }
     for (const t2 of ctx.targets) {
       if (!t2.alive || t2.pos.distanceToSquared(m.pos) > (len + 80) ** 2) continue;
-      if (segDist(m.prev, seg, len, t2.pos, _u) < t2.radius + 4) { m.pos.copy(_u); t2.hit('missile'); detonate(m, 1.15); return; }
+      if (segDist(m.prev, seg, len, t2.pos, _u) < t2.radius + 4) { m.pos.copy(_u); hitTarget(t2); detonate(m, 1.15); return; }
     }
   }
   const gh = world.heightAt(m.pos.x, m.pos.z);
@@ -1146,7 +1179,7 @@ function brackets(hx, x, y, r, L) {   // corner brackets as a path (the caller s
 }
 function drawHud(hx, w, h) {
   const { plane, game, camera } = ctx;
-  if (!game.mode || !plane.alive || game.paused) return;
+  if (!game.mode || !plane.alive || game.paused || plane.doomed) return;
   style();
   const focal = (h / 2) / Math.tan(camera.fov * DEG / 2);
   const tg = lock.tgt, nList = Math.min(LIST_N, tlist.length);
@@ -1321,7 +1354,8 @@ export async function init() {
   }
   ctx.input.onPress((code, e) => {
     const g = ctx.game; if (!g.mode || g.paused) return;
-    if (code === 'KeyX' || code === 'Enter' || code === 'NumpadEnter') { e?.preventDefault?.(); fire(); }
+    // X / Enter: weapons.js owns the button when present (press = one missile at once, keep holding = salvo lock up to 4 targets)
+    if (!ctx.salvo && (code === 'KeyX' || code === 'Enter' || code === 'NumpadEnter')) { e?.preventDefault?.(); fire(); }
     if (code === 'Tab') { e?.preventDefault?.(); cycleTarget(e?.shiftKey ? -1 : 1); }
     if (code === 'KeyY') selectBore();
   });
@@ -1334,7 +1368,10 @@ export async function init() {
     return `<span class="k">MSL</span>${stock}/${MAX_STOCK} ${lock.locked ? `<b style="color:${HS.red}">LOCK</b>` : lock.tgt ? `<b style="color:${HS.amber}">${lock.vis ? '…' : 'SEL'}</b>` : ''}`;
   });
   ctx.statHooks.push(() => ctx.game.mode === 'free' || ctx.game.mode === 'combat' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
-  ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock, ai: { log: aiLog, stats: aiStats, names: AI_NAME, tracers, attackers: () => nAtk } };   // debug handle
+  ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock,
+    // salvo lock (weapons.js): targets in view, seeker cone tests, rails
+    inView: () => tlist, inCone: tg => seekerCos(tg) >= SEEK_COS, inKeep: tg => seekerCos(tg) >= KEEP_COS, canUse,
+    get stock() { return stock; }, max: MAX_STOCK, ai: { log: aiLog, stats: aiStats, names: AI_NAME, tracers, attackers: () => nAtk } };   // debug handle
 }
 
 export function update(dt, now) {

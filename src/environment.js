@@ -30,6 +30,9 @@ const ENV = {
   gust: { base: 0.45, rough: 2.0, lee: 1.6, foehn: 1.0, scale: 320, fine: 70, low: 700 },
   runway: { radius: 1600, fade: 1500, agl: 70, aglFade: 230, max: 2.8 },
   groundFactor: 0.4,                                 // horizontal wind at ground relative to 350 m AGL
+  // weather multipliers (weather.js blends them per preset; 1 = the normal day above). Föhn storm: foehn ×3.2 → ~19 m/s
+  // aloft, ~11 m/s gap jet down the Wipptal, plus the Föhn gust term; inversion: calm, stable air
+  wx: { valley: 1, synoptic: 1, foehn: 1, gust: 1 },
 };
 
 const clamp = THREE.MathUtils.clamp;
@@ -101,12 +104,14 @@ function windAt(p, out = new THREE.Vector3(), t = simT) {
   const V = ENV.valley, S = ENV.synoptic, F = ENV.foehn;
 
   // --- horizontal layers
-  const wv = V.speed * (1 - smooth(V.top0, V.top1, y));
-  const ws = (S.speed0 + S.perKm * Math.max(0, y - 600) / 1000) * smooth(S.bot0, S.bot1, y);
+  const X = ENV.wx;
+  const wv = V.speed * (1 - smooth(V.top0, V.top1, y)) * X.valley;
+  const ws = (S.speed0 + S.perKm * Math.max(0, y - 600) / 1000) * smooth(S.bot0, S.bot1, y) * X.synoptic;
   const ridge = smooth(1400, 2300, ground);                                       // high terrain under us
   let wf = (F.speed0 + (F.max - F.speed0) * smooth(F.alt0, F.alt1, y)) * (1 + F.ridgeBoost * ridge);
   const [gd, gt] = segDist(x, z, gapA, gapB);                                    // Wipptal gap jet
   wf += F.gap * Math.exp(-((gd / F.gapWidth) ** 2)) * (1 - smooth(1700, 2500, y)) * (0.4 + 0.6 * (1 - gt));
+  wf *= X.foehn;
   const gf = ENV.groundFactor + (1 - ENV.groundFactor) * smooth(0, 350, agl);   // surface friction
   let hx = (vDir[0] * wv + sDir[0] * ws + fDir[0] * wf) * gf;
   let hz = (vDir[1] * wv + sDir[1] * ws + fDir[1] * wf) * gf;
@@ -142,7 +147,7 @@ function windAt(p, out = new THREE.Vector3(), t = simT) {
   const G = ENV.gust, low = Math.exp(-agl / G.low);
   const rough = clamp(Math.hypot(gx, gz) / 0.6, 0, 1);
   const lee = clamp(-oro / 3, 0, 1);
-  const sigma = G.base + G.rough * rough * low + G.lee * lee + G.foehn * smooth(4, 10, wf) * (0.4 + 0.6 * low);
+  const sigma = (G.base + G.rough * rough * low + G.lee * lee + G.foehn * smooth(4, 10, wf) * (0.4 + 0.6 * low)) * X.gust;
   const ax = (x - hx * t) / G.scale, ay = y / G.scale, az = (z - hz * t) / G.scale;
   const bx = (x - hx * t) / G.fine, by = y / G.fine, bz = (z - hz * t) / G.fine;
   const n = (o) => vnoise(ax + o, ay + o * 0.37, az - o * 0.71) + 0.45 * vnoise(bx - o, by + o * 0.53, bz + o * 0.29);
@@ -198,6 +203,13 @@ function decodeBuildings(src) {
   return { recs, pts: new Float32Array(pts), ver: src.v ?? 1 };
 }
 
+// The grid is built lazily (first collider query, or right after init in a background task) so the ~30 ms decode does not
+// delay the loading screen. Behaviour is unchanged: every query goes through ensureB().
+let bTried = false, bMs = 0;
+function ensureB() {
+  if (!bTried) { bTried = true; const t0 = performance.now(); buildBuildingGrid(); bMs = Math.round(performance.now() - t0); }
+  return B;
+}
 function buildBuildingGrid() {
   const dec = decodeBuildings(window.BUILDINGS);
   if (!dec) return;
@@ -231,7 +243,8 @@ function buildBuildingGrid() {
     const [a0, a1, c0, c1] = cellRange(i);
     for (let cj = c0; cj <= c1; cj++) for (let ci = a0; ci <= a1; ci++) cellIdx[fill[cj * gw + ci]++] = i;
   }
-  B = { n, px, start, cnt, top, base, minx, maxx, minz, maxz, cellStart, cellIdx, gw, gh, ox, oz, ver: dec.ver };
+  let maxH = 0; for (let i = 0; i < n; i++) if (cnt[i] >= 3) maxH = Math.max(maxH, top[i] - base[i]);
+  B = { n, px, start, cnt, top, base, minx, maxx, minz, maxz, cellStart, cellIdx, gw, gh, ox, oz, ver: dec.ver, maxH };
 }
 
 function insidePoly(i, x, z) {
@@ -255,7 +268,7 @@ function distToPolyEdge(i, x, z) {
 }
 // index of the building containing (x, y, z) (with `pad` metres slack), or -1
 function buildingIndexAt(x, y, z, pad = 0) {
-  if (!B) return -1;
+  if (!B && !ensureB()) return -1;
   const ci = Math.floor((x - B.ox) / BCELL), cj = Math.floor((z - B.oz) / BCELL);
   if (ci < 0 || cj < 0 || ci >= B.gw || cj >= B.gh) return -1;
   const c = cj * B.gw + ci;
@@ -269,7 +282,7 @@ function buildingIndexAt(x, y, z, pad = 0) {
 }
 const buildingHit = (p, pad = 0) => buildingIndexAt(p.x, p.y, p.z, pad) >= 0;
 function buildingTopAt(x, z) {
-  if (!B) return -Infinity;
+  if (!B && !ensureB()) return -Infinity;
   const ci = Math.floor((x - B.ox) / BCELL), cj = Math.floor((z - B.oz) / BCELL);
   if (ci < 0 || cj < 0 || ci >= B.gw || cj >= B.gh) return -Infinity;
   const c = cj * B.gw + ci; let top = -Infinity;
@@ -333,13 +346,14 @@ export async function init() {
   gapA = ll(47.165, 11.425); gapB = ll(47.258, 11.398);
   rwA = world.RUNWAY.a; rwB = world.RUNWAY.b;
   sunH.copy(SUN_DIR);
-  const t0 = performance.now();
-  buildBuildingGrid();
-  ctx.env = { ENV, dbg, buildings: B ? B.n : 0, buildMs: Math.round(performance.now() - t0) };
+  ctx.env = { ENV, dbg, get buildings() { return ensureB() ? B.n : 0; }, get buildMs() { ensureB(); return bMs; } };
+  setTimeout(ensureB, 0);   // usually runs while main.js waits for the shader compile
 
   ctx.windAt = windAt;
   ctx.buildingHit = buildingHit;
   ctx.buildingTopAt = buildingTopAt;
+  // tallest roof above its footprint's base (m) + margin: above (terrain + this) no roof can be hit (bombs.js CCIP fast path)
+  ctx.buildingMaxH = () => (ensureB() ? B.maxH + 60 : 0);
 
   ctx.statHooks?.push(() => {
     if (!ctx.plane?.alive) return '';

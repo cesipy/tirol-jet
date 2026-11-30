@@ -20,6 +20,7 @@
 //   mask: R8 DataTexture over the whole map (row 0 = north, same layout as graphics.js waterMap), 255 = OSM water.
 import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
+import { SHADOW_GLSL } from './shadows.js';   // cascaded sun shadows of buildings / trees / bridges on the water
 
 const D = window.WATER;
 const CELL_RIVER = 14, CELL_LAKE = 24;        // mesh grid cell size (m)
@@ -247,6 +248,7 @@ varying vec3 vW; varying vec4 vA; varying vec2 vPier;
 #include <common>
 #include <logdepthbuf_pars_fragment>
 ${ATMOS_GLSL}
+${SHADOW_GLSL}
 vec2 slp(sampler2D t, vec2 uv) { return texture2D(t, uv).rg * 2.0 - 1.0; }
 void main() {
   #include <logdepthbuf_fragment>
@@ -294,7 +296,7 @@ void main() {
   // body: glacial milky turquoise-grey, darker towards the middle (deeper)
   float deep = smoothstep(0.0, mix(22.0, 45.0, still), edge);
   vec3 body = mix(uShallow, uDeep, deep);
-  float sv = atmSunVis(vW + vec3(0.0, 4.0, 0.0));
+  float sv = atmSunVis(vW + vec3(0.0, 4.0, 0.0)) * mix(1.0, tjSunShadow(vW, vec3(0.0, 1.0, 0.0)), 0.85);   // object shadows: a bit lighter (scattering in the water body)
   float sunUp = smoothstep(-0.02, 0.03, atmSun.y);
   vec3 E = atmAmbSky * 0.85 + atmAmbGround * 0.3 + atmSunCol * max(atmSun.y, 0.0) * sv * 0.9;
   vec3 col = body * E;
@@ -592,7 +594,7 @@ async function build() {
   }
   if (br.geo) {
     bridgeMesh = new THREE.Mesh(br.geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0, side: THREE.DoubleSide }));
-    bridgeMesh.name = 'bridges';
+    bridgeMesh.name = 'bridges'; bridgeMesh.castShadow = bridgeMesh.receiveShadow = true;
   }
   Object.assign(water, { mesh, bridgeMesh });
   water.stats = { polys: polys.length, tiles: mesh.children.length, chains: st.chains.length, vertices: P.length / 3, triangles: nTri, bridges: br.bridges.length,

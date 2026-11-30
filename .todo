@@ -14,6 +14,15 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 ## 🔄 In progress (agents running)
 
 ## ✅ Done
+- [x] Graphics polish: cascaded sun shadows (buildings, trees, jet, bridges, traffic), half-res AO, SMAA (MSAA on high), unified grade + GPU auto-exposure, cheaper merged post chain, cumulus sort without garbage (shadows.js, postfx.js, graphics.js)
+- [x] Clouds: separate puffy cumulus clusters (sprites, lit, haze-faded) for clear weather; overcast only in snow/storm (graphics.js, sky.js, weather.js)
+- [x] HUD tidy: label priority/declutter, engagement fade, cheaper HUD rendering (hud.js); start-screen controls primer (index.html)
+- [x] Perf pass: −50–90 % garbage, tree gen 2.5× faster, no first-explosion hitch, lazy building grid (trees, eurofighter, effects, bombs, environment, traffic)
+- [x] L4 Weather on . / F4: Klar, Inversion (fog sea ~1,080 m), Föhn (lenticulars, Föhn wall, strong gusty wind), Schneefall (snow line, low deck, snowflakes), Gewitter (Cb over Karwendel, rain, lightning, thunder) (weather.js, sky.js, graphics.js, environment.js)
+- [x] L9/L7/L2 Living valley: 14k cars (A12/A13 busiest, head/tail lights at night), Railjet/Cityjet trains, IVB trams, Hungerburgbahn, Nordkette + Patscherkofel cable cars on ropes (traffic.js, encode_roads.py)
+- [x] J1/J2 Hangar at LOWI with turntable + 11 liveries (Bundesheer, Tiroler Adler, Nachtschicht, Schneetarn, Alpenglühen, Retro 60s, Föhn, Gletscher, Alpen-Poster, Goldenes Dachl [locked], Eigenbau) (hangar.js, eurofighter.js)
+- [x] F10 Clean menu (3 tickets, Steuerung/Einstellungen sheets, difficulty, kill cam, invert, sound), Q2 photo mode (O) + HUD toggle (H), weak-GPU tip, README play-online link (index.html, ui.js)
+- [x] Arcade combat polish: hold X = salvo lock up to 4 targets (numbered), CCIP impact circle + cluster bombs (N), gun lead pipper ≤ 1.2 km, cannon dust/sparks/water splashes, canard vapour + 7 g tunnel vision, EJECT (J) with seat + parachute, radio callouts Fox Two / Splash / Missile Warning / Winchester (weapons.js, hud.js, effects.js, audio.js + hooks in missiles/bombs/threats/flight)
 - [x] Dogfights: drones engage/defend/extend, cannon bursts, 3-hit kills; Tab cycles only visible targets; lock 30°/8 km (missiles.js)
 - [x] Combat mode Luftkampf · Alarmrotte: waves, Bandits, helicopters, convoys + flak, boss SAM sites, kill feed, combos, kill cam (U), rearm at LOWI (combat.js)
 - [x] Countermeasures: L = MAN/SEMI/AUTO, chaff + flares on Z, towed decoy (threats.js)
@@ -49,7 +58,6 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## ⚡ Quick wins (≤1 h)
 - [ ] Q1  Event bus ctx.on/emit in ctx.js (kill, lock, launch, siteDestroyed, bombDrop, liftoff, touchdown, landed, crash, ring) so radio, debrief, medals and replay subscribe instead of importing each other [QW1] — S
-- [ ] Q2  Photo key O + HUD toggle H: PNG named by nearest place + time of day, HUD canvas composited on request (new photo.js; first slice of G7) [QW3] — S
 - [ ] Q3  Jet strobes + bloom lights: 1 Hz white flash on fin and belly, wing-tip lights at HDR 3x so bloom catches them at dusk (jet animation code; after P12) [QW4] — S
 - [ ] Q4  LOWI furniture on top of P15's airport.js: PAPI (4 lamps at LOWI's real, steeper-than-3° path angle) and windsock from ctx.windAt; runway lights fade in with nightFactor (part of L6) [QW5] — S
 - [ ] Q5  G-LOC vignette from plane.gLoad: tunnel vision above 5 g, grey-out after ~3 s above 7 g, red-out below −1.5 g, 2 s recovery, breathing noise (new gloc.js) [QW6] — S
@@ -62,13 +70,14 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## 🐞 Fixes / polish
 - [ ] F1  Shift+Tab also nudges throttle (Shift = throttle key) — S
+- [ ] F23 Merge water tiles (113 draw calls on the runway view → a few); near shadow cascade only 240 m on medium; TAA not done — S/M
+- [ ] F22 Perf leftovers: weapons.js explode() allocates geometry+material per burst (pool it / use bombs.emit); hud.js text could be cached offscreen; shader compile ~0.7 s + terrain mesh ~0.45 s at boot — S/M
 - [x] F2  Physics-bench tuning applied (drift 1.3°/10 s, roll 250°/s, lift-off ~298 km/h)
 - [x] F6  False 'Hit a building!' at rotation fixed (collision points below ground skipped)
 - [ ] F3  Merge all CRITIQUE.md P0/P1 items after agents finish — M
 - [ ] F4  Vendor three.js locally → game runs fully offline (copy build + composer/bloom/FXAA/BufferGeometryUtils addons from tests/node_modules/three 0.170.0 to vendor/, fix the import map, self-host the two Google fonts ≈ 100 KB) [TQ1] — S
 - [ ] F7  Vapor ribbons visible in cockpit view; AB take-off roll a bit short (267 m vs 300–700) — S
 - [ ] F9  (running, Sonnet) 3D place labels overlap the HUD speed/altitude tapes (e.g. INNSBRUCK over the ALT tape) — hide or fade labels inside the tape zones (hud.js) — S
-- [ ] F10 Cleaner home screen/menu: it's cluttered — fewer elements, clear hierarchy (title → 2 mission choices → Start), controls kneeboard + quality behind a "Steuerung / Einstellungen" toggle, less decorative text on the edges — M (index.html)
 - [ ] F13 Graphics limits: flat cloud sheet (no volume), no cloud shadows, Inn water mask misses a stretch east of Innsbruck, lens flare not hidden by the jet — M
 - [ ] F14 Graphics perf pass (after P9): sky drawn after opaque geometry, shadow recompute only at end of time-of-day blend, bloom follows quality, water mask in idle time, cloud white-out at ~2300 m (sky.js, graphics.js) — M
 - [ ] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
@@ -77,11 +86,8 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 - [ ] F18 Tune audio levels on real speakers (first-pass gains) — S
 - [ ] F20 Damage limits: far scorch decals sink into coarse terrain, decals darken river water + wall bases, knocked trees ignore slope — S
 - [ ] F21 Full-afterburner plume can bloom to near-white (effects.js glow sprite + gains); wheel wells are flat panels — S
-- [ ] F5  Remove debug pages/flags before sharing (_uitest.html, ?msltest, ?autobomb) — S
 
 ## ✈️ Jet, skins & hangar
-- [ ] J1  Jet skins: Austrian Air Force grey, red-white-red Tyrol, night camo, alpine snow camo, retro 60s, custom colour picker; saved in localStorage; also Latschen-Tarn splinter, Alpen-Poster navy/cream, Alpenglühen gradient, Absam Geige; data-driven src/skins.js with a procedural camo shader patch, instant switching; after P12 (new model) [BF3] — M (needs: P1 jet model, T4)
-- [ ] J2  Hangar screen: rotating jet on a turntable at the airport at dusk, choose skin + loadout; quiet "Hangar" button on the menu (not a third ticket), jet on the LOWI apron via a ctx.menuCamera hook, drag to orbit, lock icons + unlock hints on skins, callsign ("Edelweiss 1") for the radio [BF3] — M (needs: J1, F10)
 - [ ] J3  Loadout: missiles vs. bombs vs. drop tank, pylons visible on the model (missiles 2/4/6/8, bombs 0/2/4/6, live weight + range via FM.mass) [BF3] — M (needs: J2, P6)
 - [ ] J4  Skin unlocks via medals (e.g. gold in the ring race unlocks "Goldenes Dachl" gold skin); XP gives Austrian ranks (Rekrut … Major, ~1,000 XP each), per-skin unlock rules in IDEAS.md [BF3] — S (needs: J1, G1)
 - [ ] J5  Cockpit interior: instrument panel, MFD with moving map, canopy frame, HUD glass — L
@@ -109,18 +115,14 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## 🏔️ Local Tyrol flavour
 - [ ] L1  Landmarks as proper 3D models: Bergisel ski jump, Goldenes Dachl, Hall Münzerturm, Absam basilica, airport tower, Patscherkofel transmitter, Hafelekar station; Bergisel + Absam spire floodlit at night, Goldenes Dachl glints in the low sun, plus Europabrücke and the Frau Hitt needle (hand-placed spike); shapes from the laser DOM (P14 photomesh = prototype) [BF11] — L
-- [ ] L2  Nordkettenbahn cable car (Hungerburg → Seegrube → Hafelekar) with moving cabins on real cables (OSM aerialway=* + pylon nodes, Hungerburgbahn funicular too; cabins are scenery, never targets, ropes are a wire hazard for the player only) [BF7] — M
 - [ ] L3  Airliner traffic: A320s flying the famous valley approach into Innsbruck (RWY 26 from the east), avoid them (scripted, one every ~8 min incl. departures; flagged kind:'civil' in ctx.targets so missiles/bombs skip it, hitting one fails the sortie) [BF6] — M
-- [ ] L4  Real weather presets: Föhn storm, inversion fog in the Inn valley, snow line on the Nordkette, clear winter night (inversion = fog sea topped at ~1,000–1,200 m with the Nordkette glowing above at dusk; Föhn day with lenticular clouds; slice 1 = inversion + snow line, M) [BF5] — L (needs: P2)
 - [ ] L5  Seasons: winter snow cover (white above X m, snowy roofs), autumn larch colours (snow line ~800 m in January to ~3,000 m in July as a uniform replacing the fixed snow ramp in the terrain shader; after P9) [BF5] — M (needs: P2, P3)
 - [ ] L6  Night: city lights from building data, street lights along roads (OSM), runway & approach lights; also a night preset (sun −20°) with ~1,500 real stars, moon phase, road/Autobahn light lines, landing light (L), NVG + FLIR modes on N; runway lights come with P15; after P9 [BF4] — M (needs: P2, P3)
-- [ ] L7  Inn river water shader with reflections + bridges + motorway (A12/A13) traffic (traffic itself via L9) [BF7] — L
 - [ ] L8  Radio chatter in German/English with Innsbruck Tower (take-off clearance, landing); also talks you down the approach with L3/G5, text slice first [BF6] — M (needs: Q7)
-- [ ] L9  Alive valley: ~20k light dots on OSM roads in one Points draw call (white/red, A12/A13 busiest, vertex-shader animation), ÖBB trains as lit strips, cabins on ropes (Nordkettenbahn, Patscherkofel; see L2); roads from tools/encode_roads.py (shared with X3) [BF7] — M
 - [ ] L10 Christophorus 1: yellow ÖAMTC rescue helicopter (Innsbruck-based) as scripted neutral traffic, never a target, keep clear 1 km — S
 - [ ] L11 Live sun preset from date and clock (50-line SunCalc-style code, no data): today's real sunset (azimuth 235° Dec to 307° Jun, the Dusk preset at 251° is the valley-axis case) vanishing behind the real ridge (sky.js) — M
 - [ ] L12 Real weather, online and optional: GeoSphere Austria open API (station 11121 = Innsbruck airport, confirm in /metadata) drives ENV.synoptic, today's model stays the offline fallback; CORS unknown, maybe a one-route proxy in the local server — M
-- [ ] L13 Seasonal events from the system clock: Herz-Jesu-Feuer in June (30–40 flickering fires + smoke on the Nordkette at dusk), New Year fireworks over Innsbruck, Four Hills night at Bergisel (early January), Advent lights — M
+- [ ] L13 Seasonal events from the system clock: Herz-Jesu-Feuer in June (30–40 flickering fires + smoke on the^     Nordkette at dusk), New Year fireworks over Innsbruck, Four Hills night at Bergisel (early January), Advent lights — M
 - [ ] L14 Live air-traffic ghosts via OpenSky (online only, optional): anonymous = 400 credits a day at 10 s resolution, so poll rarely and dead-reckon — M (needs: L3)
 
 ## 🗺️ World

@@ -15,7 +15,7 @@ const REFRESH = 220, MARGIN = 260;
 const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // total instance budget
 const Q = { high: { R: 4000, D0: 420 }, medium: { R: 3000, D0: 330 }, low: { R: 2000, D0: 240 } };
 const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uNight: { value: 0 } };
-let FM, FW, FH, PX, PZ, world, TH, photo = null, photoW = 0, photoH = 0;
+let FM, FW, FH, PX, PZ, world, photo = null, photoW = 0, photoH = 0;
 const kinds = [];   // [conifer, broadleaf] {mesh, geo, attrs}
 let job = null, center = null, enabled = true, seenB = null, logged = false;
 
@@ -171,17 +171,7 @@ function makeMaterial() {
 function slopeAt(x, z) {
   const e = world.cell;
   const dx = world.heightAt(x + e, z) - world.heightAt(x - e, z), dz = world.heightAt(x, z + e) - world.heightAt(x, z - e);
-  return Math.hypot(dx, dz) / (2 * e);   // tan(slope)
-}
-function makeTerrainFn() {
-  const { hts, W, H, cell, WM, DM } = world;
-  return (x, z) => {
-    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
-    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-    if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
-    return hts[k + W + 1] + (hts[k + W] - hts[k + W + 1]) * (1 - a) + (hts[k + 1] - hts[k + W + 1]) * (1 - b);
-  };
+  return Math.sqrt(dx * dx + dz * dz) / (2 * e);   // tan(slope)
 }
 let rw = null;
 function inRunway(x, z) {
@@ -192,27 +182,61 @@ function inRunway(x, z) {
 }
 const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 
-// generator: fills the new arrays row by row, yields between row batches
+// generator: fills the output buffers row by row, yields between row batches.
+// Output: two preallocated buffer sets (double-buffered: the last swapped-in set stays pristine for damage resets), per
+// kind a Float32Array (x, y, z, hash, h, w, rot, slot) and a Uint8Array (colour) - no per-tree arrays / growing JS arrays.
+const OSTRIDE = 8;
+const mkOut = () => ({ n: 0, cnt: [0, 0], f: [new Float32Array(MAXN * OSTRIDE), new Float32Array(MAXN * OSTRIDE)], c: [new Uint8Array(MAXN * 3), new Uint8Array(MAXN * 3)] });
+const outs = [];
+function freshOut() {
+  if (outs.length < 2) outs.push(mkOut(), mkOut());
+  const o = outs[0] === lastOut ? outs[1] : outs[0];
+  o.n = 0; o.cnt[0] = o.cnt[1] = 0;
+  return o;
+}
+let kupKey = '', kupTab = null;
+function keepUpper(D0, R) {
+  const key = D0 + '/' + R;
+  if (key !== kupKey) { kupKey = key; kupTab = new Float64Array(Math.ceil(R) + 2); for (let i = 0; i < kupTab.length; i++) kupTab[i] = keep(i, D0, R); }
+  return kupTab;
+}
 function* generate(cx, cz, cy, out) {
   const { R, D0 } = quality();
-  const WM = world.WM, DM = world.DM, Rr = R + MARGIN;
+  const WM = world.WM, DM = world.DM, Rr = R + MARGIN, Rr2 = Rr * Rr;
+  const { hts, W, H, cell } = world;   // terrain height inlined below (same formula as world.js / bombs.js triHeight)
   const j0 = Math.max(0, Math.floor((cz - Rr + DM / 2) / PZ)), j1 = Math.min(FH - 1, Math.ceil((cz + Rr + DM / 2) / PZ));
   const i0 = Math.max(0, Math.floor((cx - Rr + WM / 2) / PX)), i1 = Math.min(FW - 1, Math.ceil((cx + Rr + WM / 2) / PX));
   const B = ctx.buildings;
+  // conservative early reject from the horizontal distance alone (before the terrain lookup and pow): d >= dh - MARGIN and
+  // keep() decreases with d, so keep(d) <= KUP[floor(dh - MARGIN)] (the value at the bin start). Exact test follows.
+  const KUP = keepUpper(D0, R), KN = KUP.length - 1, D2 = D0 * 0.9;
   let rows = 0;
   for (let j = j0; j <= j1; j++) {
     const z0 = (j + 0.5) * PZ - DM / 2;
-    for (let i = i0; i <= i1; i++) {
+    // only the chord of the circle (+1 pixel for the jitter): pixels outside fail the dh > Rr test anyway
+    const dzr = Math.max(0, Math.abs(z0 - cz) - PZ), half = dzr < Rr ? Math.sqrt(Rr2 - dzr * dzr) + PX : -1;
+    if (half < 0) { if (++rows % 24 === 0) yield; continue; }
+    const ia = Math.max(i0, Math.floor((cx - half + WM / 2) / PX)), ib = Math.min(i1, Math.ceil((cx + half + WM / 2) / PX));
+    for (let i = ia; i <= ib; i++) {
       const k = j * FW + i;
       if (!((FM[k >> 3] >> (k & 7)) & 1)) continue;
       const x0 = (i + 0.5) * PX - WM / 2;
       for (let slot = 0; slot < 2; slot++) {
         const r = hash2(i, j, 11 + slot * 7);
         const x = x0 + (hash2(i, j, 3 + slot * 5) - 0.5) * PX * 0.95, z = z0 + (hash2(i, j, 5 + slot * 3) - 0.5) * PZ * 0.95;
-        const dh = Math.hypot(x - cx, z - cz);
+        const ddx = x - cx, ddz = z - cz, dh = Math.sqrt(ddx * ddx + ddz * ddz);
         if (dh > Rr) break;
-        const y = TH(x, z);
-        const d = Math.max(0, Math.hypot(dh, y - cy) - MARGIN);
+        const dLow = dh - MARGIN;
+        if (dLow > 0 && (slot ? dLow >= D2 : r >= KUP[Math.min(KN, dLow | 0)])) continue;
+        let y;
+        {
+          let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+          fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
+          const ti = fi | 0, tj = fj | 0, a = fi - ti, b = fj - tj, tk = tj * W + ti;
+          y = a + b <= 1 ? hts[tk] + (hts[tk + 1] - hts[tk]) * a + (hts[tk + W] - hts[tk]) * b
+            : hts[tk + W + 1] + (hts[tk + W] - hts[tk + W + 1]) * (1 - a) + (hts[tk + 1] - hts[tk + W + 1]) * (1 - b);
+        }
+        const dy = y - cy, d = Math.max(0, Math.sqrt(dh * dh + dy * dy) - MARGIN);
         const kp = slot ? keep2(d, D0) : keep(d, D0, R);
         if (r >= kp) continue;
         if (y > 1850 + 120 * hash2(i, j, 9)) continue;
@@ -228,14 +252,19 @@ function* generate(cx, cz, cy, out) {
         const w = h * (kind ? 0.45 + 0.15 * hash2(i, j, 41) : 0.28 + 0.07 * hash2(i, j, 41));
         // colour: species base, varied, blended with the local photo colour
         const v = hash2(i, j, 51 + slot);
-        let c = kind ? [0.032 + 0.02 * v, 0.05 + 0.02 * v, 0.014] : [0.014 + 0.008 * v, 0.03 + 0.01 * v, 0.018 + 0.006 * v];
+        let c0, c1, c2;
+        if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
         if (photo) {
           const pi = Math.min(photoW - 1, Math.floor((x + WM / 2) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z + DM / 2) / DM * photoH)), q = 4 * (pj * photoW + pi);
-          const pc = [s2l(photo[q]), s2l(photo[q + 1]), s2l(photo[q + 2])], pl = (pc[0] + pc[1] + pc[2]) / 3;
-          const cl = (c[0] + c[1] + c[2]) / 3;
-          c = c.map((v0, t) => Math.max(0.004, v0 + (pc[t] - pl) * 0.35 + (pl - cl) * 0.08));   // local hue (autumn larches...)
+          const p0 = s2l(photo[q]), p1 = s2l(photo[q + 1]), p2 = s2l(photo[q + 2]), pl = (p0 + p1 + p2) / 3;
+          const cl = (c0 + c1 + c2) / 3;
+          c0 = Math.max(0.004, c0 + (p0 - pl) * 0.35 + (pl - cl) * 0.08);   // local hue (autumn larches...)
+          c1 = Math.max(0.004, c1 + (p1 - pl) * 0.35 + (pl - cl) * 0.08);
+          c2 = Math.max(0.004, c2 + (p2 - pl) * 0.35 + (pl - cl) * 0.08);
         }
-        out.kinds[kind].push(x, y - 0.4, z, r, h, w, hash2(i, j, 61) * 6.283, slot, Math.min(255, c[0] * 2.2 * 255), Math.min(255, c[1] * 2.2 * 255), Math.min(255, c[2] * 2.2 * 255));
+        const m = out.cnt[kind]++, F = out.f[kind], o = m * OSTRIDE, C = out.c[kind];
+        F[o] = x; F[o + 1] = y - 0.4; F[o + 2] = z; F[o + 3] = r; F[o + 4] = h; F[o + 5] = w; F[o + 6] = hash2(i, j, 61) * 6.283; F[o + 7] = slot;
+        C[3 * m] = Math.min(255, c0 * 2.2 * 255); C[3 * m + 1] = Math.min(255, c1 * 2.2 * 255); C[3 * m + 2] = Math.min(255, c2 * 2.2 * 255);
         out.n++;
       }
     }
@@ -244,19 +273,19 @@ function* generate(cx, cz, cy, out) {
 }
 function swapIn(out) {
   for (let k = 0; k < 2; k++) {
-    const { geo } = kinds[k], A = out.kinds[k], n = A.length / 11;
+    const { geo } = kinds[k], F = out.f[k], n = out.cnt[k];
     const P = geo.attributes.iPos, D = geo.attributes.iData, C = geo.attributes.iCol;
     for (let i = 0; i < n; i++) {
-      const o = 11 * i;
-      P.array[4 * i] = A[o]; P.array[4 * i + 1] = A[o + 1]; P.array[4 * i + 2] = A[o + 2]; P.array[4 * i + 3] = A[o + 3];
-      D.array[4 * i] = A[o + 4]; D.array[4 * i + 1] = A[o + 5]; D.array[4 * i + 2] = A[o + 6]; D.array[4 * i + 3] = A[o + 7];
-      C.array[3 * i] = A[o + 8]; C.array[3 * i + 1] = A[o + 9]; C.array[3 * i + 2] = A[o + 10];
+      const o = OSTRIDE * i;
+      P.array[4 * i] = F[o]; P.array[4 * i + 1] = F[o + 1]; P.array[4 * i + 2] = F[o + 2]; P.array[4 * i + 3] = F[o + 3];
+      D.array[4 * i] = F[o + 4]; D.array[4 * i + 1] = F[o + 5]; D.array[4 * i + 2] = F[o + 6]; D.array[4 * i + 3] = F[o + 7];
     }
+    C.array.set(out.c[k].subarray(0, 3 * n));
     geo.attributes.iDmg.array.fill(0, 0, 2 * n);
     for (const a of [P, D, C, geo.attributes.iDmg]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
     geo.instanceCount = n;
   }
-  ctx.trees = { count: out.n, conifers: out.kinds[0].length / 11, broadleaf: out.kinds[1].length / 11 };
+  ctx.trees = { count: out.n, conifers: out.cnt[0], broadleaf: out.cnt[1] };
   lastOut = out;   // pristine copy (restored on a damage reset)
   const Dm = ctx.damage;
   if (Dm?.areas) {
@@ -323,7 +352,7 @@ function syncDamage() {
 function startJob() {
   const c = ctx.camera.position;
   center = { x: c.x, z: c.z, y: c.y };
-  const out = { n: 0, kinds: [[], []] };
+  const out = freshOut();
   job = { it: generate(c.x, c.z, c.y, out), out };
 }
 
@@ -333,7 +362,6 @@ export async function init() {
   const F = window.FOREST; if (!F) return;
   const bin = atob(F.data); FM = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) FM[i] = bin.charCodeAt(i);
   FW = F.w; FH = F.h; PX = world.WM / FW; PZ = world.DM / FH;
-  TH = makeTerrainFn();
   try {   // low-res copy of the photo for local tree tints
     const img = ctx.orthoImg;
     if (img?.width && typeof document !== 'undefined') {
@@ -346,7 +374,8 @@ export async function init() {
   const mat = makeMaterial();
   for (const geo of [coniferGeo(), broadleafGeo()]) {
     const mesh = new THREE.Mesh(geo, mat);
-    mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = true;
+    mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
+    mesh.userData.shadowLayer = 'trees';   // shadows.js: trees only go into the near cascades
     ctx.scene.add(mesh); kinds.push({ mesh, geo });
   }
   startJob();   // streamed by update() in ~3 ms slices

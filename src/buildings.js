@@ -725,7 +725,7 @@ export function update(dt, now) {
   for (const m of meshes) {
     const c = m.userData.center;
     const dx = Math.max(0, Math.abs(c.x - cam.position.x) - CELL / 2), dz = Math.max(0, Math.abs(c.z - cam.position.z) - CELL / 2);
-    const d = Math.hypot(dx, dz);
+    const d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
     const v = m.userData.variant;
     m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : d >= nearR && d < farR;
   }

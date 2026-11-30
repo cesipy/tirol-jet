@@ -110,3 +110,28 @@ export const BELL_PARTIALS = [
   [0.5, 0.55, 5.5], [1.0, 0.65, 3.6], [1.183, 0.45, 2.6], [1.506, 0.22, 1.8], [2.0, 0.42, 1.6],
   [2.514, 0.14, 1.1], [2.662, 0.12, 0.9], [3.011, 0.1, 0.8], [4.166, 0.06, 0.5],
 ];
+
+// ---- tactical radio callouts (audio.js radio()). say: SpeechSynthesis line; beeps: [Hz, s] procedural tone pattern played
+// through the radio filter first (also the whole cue when speech is unavailable); cd: s before the same callout may repeat
+// (one "Fox Two" per salvo); pri: a higher priority cuts off a lower one that is playing and drops queued lower ones.
+export const RADIO = {
+  fox2: { say: 'Fox two!', caption: 'FOX TWO', beeps: [[1250, 0.06], [1650, 0.08]], cd: 1.6, pri: 1 },
+  splash: { say: 'Splash one!', caption: 'SPLASH ONE', beeps: [[880, 0.07], [880, 0.07], [1320, 0.13]], cd: 1.2, pri: 2 },
+  missile: { say: 'Missile warning!', caption: 'MISSILE WARNING', beeps: [[1900, 0.06], [1300, 0.06], [1900, 0.06], [1300, 0.06]], cd: 5, pri: 3 },
+  winchester: { say: 'Winchester.', caption: 'WINCHESTER', beeps: [[720, 0.12], [520, 0.2]], cd: 8, pri: 1 },
+};
+// per-callout cooldown gate: gate(kind, now s) → true if the callout may play now (and records it)
+export function makeRadioGate(table = RADIO) {
+  const last = {};
+  return (kind, now) => {
+    const r = table[kind];
+    if (!r || now - (last[kind] ?? -Infinity) < r.cd) return false;
+    last[kind] = now; return true;
+  };
+}
+// soft-clip curve for the radio "overdriven handset" sound (k = drive)
+export function radioCurve(n = 256, k = 3) {
+  const c = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1; c[i] = Math.tanh(k * x) / Math.tanh(k); }
+  return c;
+}

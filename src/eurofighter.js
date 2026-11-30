@@ -214,15 +214,203 @@ function canopyPt(z, th, grow = 0) {
   return [(wc + grow) * spow(c, 2 / 2.3), base + (top + grow - base) * spow(s, 2 / 2.3), z];
 }
 
+// ------------------------------------------------------------------------------------------------ liveries (J1)
+// Data-driven paint schemes, all procedural (no downloads). Each one is rendered into the two projected atlases by
+// makeAtlases(): a per-pixel base pattern in jet coordinates (two-tone, splinter / blotch / digital camo, gradients, streaks,
+// display panels, gold tiles), then the shared weathering, panel lines, rivets, roundels, fin marking and stencils on top.
+// `roundel` {disc, tri, ring?} (null = none), `fin` flag | lowvis | eagle | none, `mat` = skin material params.
+// setLivery(id | {a, b, pattern}) swaps the atlas textures (no shader recompile unless clearcoat switches on/off), persists the
+// choice (localStorage 'tiroljet_livery', custom colours 'tiroljet_livery_custom'); locked ones need ctx.unlockLivery(id)
+// (localStorage 'tiroljet_unlocks' = JSON array of ids).
+const RW = { disc: '#b8222e', tri: '#eeeeea' };   // Austrian roundel, full colour
+export const LIVERIES = [
+  { id: 'bundesheer', name: 'Bundesheer', sub: 'Luftstreitkräfte-Grau, wie 7L-WA in Zeltweg', top: '#7b8289', bot: '#a0a6ab', pattern: 'none',
+    roundel: RW, fin: 'flag', serial: 'rgba(48,52,56,0.85)', weather: 1, mat: { metalness: 0.28, roughness: 0.5 } },
+  { id: 'adler', name: 'Tiroler Adler', sub: 'Rot-Weiß-Rot mit dem Tiroler Adler am Leitwerk', top: '#eceeee', bot: '#f3f4f3', pattern: 'adler', colors: ['#c8102e'],
+    roundel: RW, fin: 'eagle', serial: 'rgba(40,42,46,0.85)', weather: 0.45, mat: { metalness: 0.1, roughness: 0.32, clearcoat: 0.6, clearcoatRoughness: 0.15 } },
+  { id: 'nacht', name: 'Nachtschicht', sub: 'Nachttarn, Low-Vis-Kokarden', top: '#24282d', bot: '#2e3339', pattern: 'splinter', colors: ['#1a1d21', '#30353c'], seed: 11,
+    roundel: { disc: '#3d434a', tri: '#565d65' }, fin: 'none', serial: 'rgba(92,98,106,0.85)', weather: 0.6, mat: { metalness: 0.2, roughness: 0.62 } },
+  { id: 'schnee', name: 'Schneetarn', sub: 'Alpiner Splittertarn, Weiß und Eisgrau', top: '#e2e8eb', bot: '#f1f4f5', pattern: 'splinter', colors: ['#aab8c3', '#c8d1d8', '#8d99a4'], seed: 5,
+    roundel: { disc: '#97a3ad', tri: '#d6dde2' }, fin: 'lowvis', serial: 'rgba(110,118,126,0.85)', weather: 0.5, mat: { metalness: 0.12, roughness: 0.55 } },
+  { id: 'gluehen', name: 'Alpenglühen', sub: 'Abendrot über der Nordkette', top: '#e8706b', bot: '#f4e9d8', pattern: 'gradient', colors: ['#e8706b', '#f6b17a', '#b56f9a', '#5d4a8c'],
+    roundel: RW, fin: 'flag', serial: 'rgba(255,240,226,0.92)', weather: 0.35, mat: { metalness: 0.25, roughness: 0.34, clearcoat: 0.8, clearcoatRoughness: 0.1 } },
+  { id: 'retro', name: 'Retro 60s', sub: 'Blankes Metall, Tagesleuchtfarbe, rote Nase', top: '#c4c9ce', bot: '#cdd1d4', pattern: 'retro', colors: ['#ff5a1f', '#c8102e', '#141618'],
+    roundel: RW, fin: 'flag', serial: 'rgba(30,32,36,0.9)', weather: 0.3, mat: { metalness: 0.88, roughness: 0.3, clearcoat: 0.3, clearcoatRoughness: 0.2 } },
+  { id: 'foehn', name: 'Föhn', sub: 'Föhnfenster: Himmelblau mit Windfahnen', top: '#4f7fae', bot: '#bcd0e0', pattern: 'streaks', colors: ['#eef3f6', '#f3c9a0'], seed: 3,
+    roundel: RW, fin: 'flag', serial: 'rgba(240,245,250,0.9)', weather: 0.4, mat: { metalness: 0.2, roughness: 0.4, clearcoat: 0.5, clearcoatRoughness: 0.15 } },
+  { id: 'gletscher', name: 'Gletscher', sub: 'Digitaltarn in Gletschereis-Blau', top: '#bcd8e6', bot: '#e2eff5', pattern: 'digital', colors: ['#dcedf5', '#9cc4da', '#5f93b3', '#2f5f80'], seed: 9,
+    roundel: { disc: '#4d7a96', tri: '#c9e0ec' }, fin: 'lowvis', serial: 'rgba(40,80,108,0.85)', weather: 0.4, mat: { metalness: 0.15, roughness: 0.5 } },
+  { id: 'poster', name: 'Alpen-Poster', sub: 'Nachtblau, Creme, Messing: die Farben des Plakats', top: '#14213a', bot: '#e6dcc4', pattern: 'poster', colors: ['#c8102e', '#c9a45c'],
+    roundel: { disc: '#c8102e', tri: '#e6dcc4', ring: '#c9a45c' }, fin: 'flag', serial: 'rgba(201,164,92,0.95)', weather: 0.35, mat: { metalness: 0.2, roughness: 0.38, clearcoat: 0.7, clearcoatRoughness: 0.12 } },
+  { id: 'gold', name: 'Goldenes Dachl', sub: '2.657 feuervergoldete Schindeln', top: '#d8a93b', bot: '#c99a34', pattern: 'gold', colors: [],
+    roundel: { disc: '#141414', tri: null }, fin: 'none', serial: 'rgba(20,20,20,0.9)', weather: 0.15, mat: { metalness: 1, roughness: 0.25, clearcoat: 0.4, clearcoatRoughness: 0.1 },
+    lock: 'Gold-Medaille im Ringrennen' },
+  { id: 'custom', name: 'Eigenbau', sub: 'Zwei Farben und ein Muster nach Wahl', custom: true, a: '#2f5d50', b: '#d9c9a0', pattern: 'splinter',
+    roundel: RW, fin: 'flag', serial: 'rgba(30,32,36,0.85)', weather: 0.6, mat: { metalness: 0.25, roughness: 0.45, clearcoat: 0.3, clearcoatRoughness: 0.2 } },
+];
+export const CUSTOM_PATTERNS = [['none', 'Zweifarbig'], ['splinter', 'Splitter'], ['blotch', 'Flecken'], ['digital', 'Digital'], ['streaks', 'Streifen'], ['gradient', 'Verlauf']];
+const LS_LIV = 'tiroljet_livery', LS_CUSTOM = 'tiroljet_livery_custom', LS_UNLOCK = 'tiroljet_unlocks';
+const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } };
+function unlockSet() {
+  const raw = lsGet(LS_UNLOCK); if (!raw) return new Set();
+  try { const v = JSON.parse(raw); return new Set(Array.isArray(v) ? v : Object.keys(v).filter(k => v[k])); } catch (e) { return new Set(raw.split(',').map(s => s.trim())); }
+}
+export const liveryUnlocked = id => { const L = LIVERIES.find(l => l.id === id); return !!L && (!L.lock || unlockSet().has(id)); };
+export function unlockLivery(id) {
+  if (!LIVERIES.some(l => l.id === id)) return false;
+  const s = unlockSet(); s.add(id); lsSet(LS_UNLOCK, JSON.stringify([...s]));
+  ctx.onLiveryUnlock?.forEach?.(f => f(id));
+  return true;
+}
+// the custom livery as a full definition: colour a = base, b = accent / pattern colour
+function customDef(c = {}) {
+  const base = LIVERIES.find(l => l.id === 'custom');
+  const a = /^#[0-9a-f]{6}$/i.test(c.a || '') ? c.a : base.a, b = /^#[0-9a-f]{6}$/i.test(c.b || '') ? c.b : base.b;
+  const pattern = CUSTOM_PATTERNS.some(p => p[0] === c.pattern) ? c.pattern : base.pattern;
+  const mixHex = (x, y, t) => '#' + [1, 3, 5].map(i => Math.round(parseInt(x.substr(i, 2), 16) * (1 - t) + parseInt(y.substr(i, 2), 16) * t).toString(16).padStart(2, '0')).join('');
+  const lum = h => [1, 3, 5].reduce((s, i, k) => s + parseInt(h.substr(i, 2), 16) * [0.3, 0.59, 0.11][k], 0) / 255;
+  const d = { ...base, a, b, pattern, top: a, seed: 4 };
+  if (pattern === 'none') { d.bot = b; }
+  else if (pattern === 'gradient') { d.colors = [a, mixHex(a, b, 0.5), b]; d.bot = mixHex(b, '#ffffff', 0.45); }
+  else if (pattern === 'streaks') { d.colors = [b, mixHex(b, '#ffffff', 0.4)]; d.bot = mixHex(a, '#ffffff', 0.4); }
+  else { d.colors = [b, mixHex(a, b, 0.5)]; d.bot = mixHex(a, '#ffffff', 0.35); d.belly = pattern === 'digital'; }
+  d.serial = lum(a) > 0.55 ? 'rgba(30,32,36,0.85)' : 'rgba(240,240,236,0.88)';
+  return d;
+}
+export function resolveLivery(arg) {
+  if (arg && typeof arg === 'object') return customDef(arg);
+  if (arg === 'custom') { let c = {}; try { c = JSON.parse(lsGet(LS_CUSTOM) || '{}') || {}; } catch (e) { /* ignore */ } return customDef(c); }
+  return LIVERIES.find(l => l.id === arg) || null;
+}
+function savedLivery() {   // ?livery=id overrides (tests / screenshots; not persisted)
+  const id = URLQ.get('livery') || lsGet(LS_LIV);
+  return (id && liveryUnlocked(id) && resolveLivery(id)) || LIVERIES[0];
+}
+
+// ---- per-pixel base pattern (sRGB 0..255), evaluated in jet coordinates. plan = top/bottom tile (Y fixed), else side (X fixed).
+const hexRGB = h => [1, 3, 5].map(i => parseInt(h.substr(i, 2), 16));
+const hash3 = (x, y, z) => { let h = (Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(z, 1440662683)) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+function noise3(x, y, z) {
+  const xi = Math.floor(x), yi = Math.floor(y), zi = Math.floor(z), fx = x - xi, fy = y - yi, fz = z - zi;
+  const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy), w = fz * fz * (3 - 2 * fz);
+  const L = (a, b, t) => a + (b - a) * t;
+  return L(L(L(hash3(xi, yi, zi), hash3(xi + 1, yi, zi), u), L(hash3(xi, yi + 1, zi), hash3(xi + 1, yi + 1, zi), u), v),
+    L(L(hash3(xi, yi, zi + 1), hash3(xi + 1, yi, zi + 1), u), L(hash3(xi, yi + 1, zi + 1), hash3(xi + 1, yi + 1, zi + 1), u), v), w);
+}
+const fbm3 = (x, y, z) => noise3(x, y, z) * 0.58 + noise3(x * 2.03 + 5.1, y * 2.03 + 1.7, z * 2.03 + 3.3) * 0.29 + noise3(x * 4.1 + 9.2, y * 4.1 + 7.4, z * 4.1 + 2.6) * 0.13;
+function makeShader(L) {
+  const top = hexRGB(L.top), bot = hexRGB(L.bot), cols = (L.colors || []).map(hexRGB), pat = L.pattern;
+  let seed = (L.seed || 1) * 7919; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const ox = rnd() * 50, oy = rnd() * 50, oz = rnd() * 50;
+  // splinter: random cutting planes, mostly "vertical" so the plan and side tiles agree near the fuselage shoulder
+  const planes = [];
+  for (let i = 0; i < 12; i++) {
+    const a = rnd() * Math.PI, ny = (rnd() - 0.5) * 0.9, n = [Math.cos(a), ny, Math.sin(a)], l = Math.hypot(...n);
+    const c = [(rnd() - 0.5) * 10, (rnd() - 0.5) * 2.5, -8 + rnd() * 15];
+    planes.push([n[0] / l, n[1] / l, n[2] / l, (n[0] * c[0] + n[1] * c[1] + n[2] * c[2]) / l]);
+  }
+  const set = (o, c) => { o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; };
+  const mixTo = (o, c, t) => { o[0] += (c[0] - o[0]) * t; o[1] += (c[1] - o[1]) * t; o[2] += (c[2] - o[2]) * t; };
+  const ramp = (o, t) => { const n = cols.length - 1, f = clamp(t, 0, 1) * n, i = Math.min(n - 1, Math.floor(f)); set(o, cols[i]); mixTo(o, cols[i + 1], f - i); };
+  return (X, Y, Z, up, plan, o) => {
+    set(o, bot); mixTo(o, top, up);
+    const upper = L.belly || up > 0.5;
+    switch (pat) {
+      case 'splinter': {
+        if (!upper) break;
+        let code = 0; for (let i = 0; i < planes.length; i++) { const p = planes[i]; if (p[0] * X + p[1] * Y + p[2] * Z > p[3]) code |= 1 << i; }
+        const k = Math.floor(hash3(code, 17, L.seed || 1) * (cols.length + 1));
+        if (k < cols.length) set(o, cols[k]); else set(o, top);
+        break;
+      }
+      case 'blotch': {
+        if (!upper) break;
+        const v = fbm3(X * 0.45 + ox, Y * 0.45 + oy, Z * 0.45 + oz);
+        if (v > 0.53) mixTo(o, cols[0], sstep(0.53, 0.545, v));
+        if (cols[1] && v > 0.62) mixTo(o, cols[1], sstep(0.62, 0.635, v));
+        break;
+      }
+      case 'digital': {
+        const q = 0.13, qx = plan ? Math.floor(X / q) : (X > 0 ? 1 : -1) * 5, qy = plan ? (Y > 0 ? 3 : -7) : Math.floor(Y / q), qz = Math.floor(Z / q);
+        const v = fbm3(qx * q * 0.55 + ox, qy * q * 0.55 + oy, qz * q * 0.55 + oz) * 0.82 + hash3(qx, qy, qz) * 0.18;
+        const k = Math.floor(clamp((v - 0.3) / 0.42, 0, 0.999) * cols.length);
+        set(o, cols[k]); if (!upper) mixTo(o, bot, 0.55);
+        break;
+      }
+      case 'gradient': {
+        const t = (Z + 7.6) / 14.6 + 0.07 * Math.sin(Y * 1.4 + X * 0.5) - (plan ? 0 : (Y - 0.4) * 0.05);
+        const c = [0, 0, 0]; ramp(c, t); set(o, bot); mixTo(o, c, sstep(0.25, 0.75, up));
+        break;
+      }
+      case 'streaks': {
+        const w = plan ? X * 0.8 : Y * 1.6;
+        const f = w * 1.9 + (noise3(Z * 0.16 + ox, w * 0.35, 3.7) - 0.5) * 3.2 + Z * 0.04;
+        const s = Math.abs(Math.sin(f * Math.PI)), m = sstep(0.38, 0.62, noise3(Z * 0.28 + oz, w * 1.1, 9.1));
+        mixTo(o, cols[0], sstep(0.9, 0.95, s) * m * 0.92);
+        const s2 = Math.abs(Math.sin((f * 1.7 + 0.3) * Math.PI)), m2 = sstep(0.5, 0.7, noise3(Z * 0.35 + 4.4, w * 1.6, 1.3));
+        if (cols[1]) mixTo(o, cols[1], sstep(0.95, 0.98, s2) * m2 * 0.85);
+        break;
+      }
+      case 'adler': {   // red-white-red along the fuselage: red nose + red tail, red wing tips
+        const red = plan ? (Z < -4.95 || (Z > 3.75 && Math.abs(X) < 1.15) || Math.abs(X) > 3.95) : ((Z < -4.95 || Z > 3.75) && Y < 0.7);
+        if (red) set(o, cols[0]);
+        break;
+      }
+      case 'retro': {   // silver, Day-Glo panels, red nose cone, black anti-glare panel
+        const dg = plan ? ((Z > -6.1 && Z < -5.35) || Math.abs(X) > 4.0 || (Z > 4.2 && Z < 5.0 && Math.abs(X) < 1.3)) : ((Z > -6.1 && Z < -5.35) || (Y > 2.12) || (Z > 4.2 && Z < 5.0 && Y < 0.7));
+        if (dg) set(o, cols[0]);
+        if (Z < -6.25) set(o, cols[1]);
+        if (plan && up > 0.5 && Math.abs(X) < 0.36 && Z > -6.25 && Z < -4.95) set(o, cols[2]);
+        if (!plan && up > 0.5 && Z > -6.25 && Z < -4.95 && Y > 0.18) set(o, cols[2]);
+        break;
+      }
+      case 'poster': {   // navy over cream with a hard shoulder line, red cheat line + thin brass line on the sides
+        set(o, up > 0.5 ? top : bot);
+        if (!plan && Z > -7.4 && Z < 6.3) {
+          if (Y > -0.36 && Y < -0.22) set(o, cols[0]);
+          else if (Y > -0.18 && Y < -0.15) set(o, cols[1]);
+        }
+        break;
+      }
+      case 'gold': {   // gilded shingles: offset rows, per-tile brightness, darker seams
+        const a = plan ? X : Y, r = Math.floor(Z / 0.16), sh = (r & 1) * 0.5, cpos = a / 0.2 + sh, c = Math.floor(cpos);
+        const fz = Z / 0.16 - r, fc = cpos - c, k = 0.95 + 0.1 * hash3(c, r, plan ? 1 : 2), seam = Math.min(fz, fc, 1 - fc) < 0.06 ? 0.9 : 1;
+        o[0] = clamp(o[0] * k * seam, 0, 255); o[1] = clamp(o[1] * k * seam * (0.98 + 0.04 * hash3(r, c, 5)), 0, 255); o[2] = clamp(o[2] * k * seam, 0, 255);
+        break;
+      }
+      default: break;
+    }
+  };
+}
+
+// stylised Tyrolean eagle (red, gold crown, beak and talons, green "Ehrenkränzl") for the fin; local s = forward, t = up
+function eagle(P, cz, cy, R) {
+  const M = pts => pts.map(([s, t]) => [cz - s * R, cy + t * R]);
+  const mirror = pts => pts.map(([s, t]) => [-s, t]);
+  const wing = [[0.12, 0.28], [0.32, 0.62], [0.58, 0.86], [0.66, 0.62], [0.86, 0.72], [0.84, 0.44], [1.0, 0.42], [0.86, 0.16], [0.98, 0.04], [0.76, -0.1], [0.84, -0.26], [0.52, -0.22], [0.2, -0.04]];
+  const red = '#c8102e', gold = '#d9a93a', dark = 'rgba(60,10,16,0.55)';
+  for (const w of [wing, mirror(wing)]) { P.fill(M(w), red); P.line(M(w), { close: true, w: 0.9, depth: 0.05, col: 0.35 }); }
+  const body = P.ellipse(0, 0.04, 0.2, 0.46, 24).map(([s, t]) => [s, t]), tail = [[-0.2, -0.36], [0.2, -0.36], [0.36, -0.86], [0.12, -0.74], [0, -0.9], [-0.12, -0.74], [-0.36, -0.86]];
+  P.fill(M(tail), red); P.fill(M(body), red);
+  P.fill(M(P.ellipse(0.06, 0.6, 0.15, 0.14, 18)), red);
+  P.fill(M([[0.18, 0.66], [0.36, 0.6], [0.2, 0.52]]), gold);                                  // beak
+  P.fill(M([[-0.08, 0.74], [-0.06, 0.9], [0.02, 0.8], [0.08, 0.94], [0.14, 0.8], [0.22, 0.9], [0.2, 0.74]]), gold);   // crown
+  for (const sg of [-1, 1]) P.fill(M([[sg * 0.1, -0.34], [sg * 0.26, -0.5], [sg * 0.3, -0.44], [sg * 0.16, -0.3]]), gold);  // talons
+  P.fill(M([[-0.34, 0.2], [-0.06, 0.08], [0.24, 0.24], [0.3, 0.16], [-0.04, -0.02], [-0.36, 0.12]]), '#2f7a3a');        // wreath
+  P.line(M(body), { close: true, w: 0.8, depth: 0.05, col: 0.3 });
+  P.fill(M(P.ellipse(0.1, 0.62, 0.025, 0.025, 8)), dark);
+}
+
 // ------------------------------------------------------------------------------------------------ paint atlases
 const PLAN = { x0: -5.8, xw: 11.6, z0: -8.8, zl: 16.4 }, SIDE = { z0: -8.8, z1: 7.6, y1: 3.0, yh: 5.6 };
-function makeAtlases(scale) {
+function makeAtlases(scale, L = LIVERIES[0]) {
   const PW = Math.round(2048 * scale), PH = Math.round(1448 * scale), SW = Math.round(2048 * scale), SH = Math.round(1400 * scale);
   const cv = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
   const pc = cv(PW, PH), ph = cv(PW, PH), sc = cv(SW, SH), sh = cv(SW, SH);
   const ppm = PW / 2 / PLAN.xw, spm = SW / 16.4;
   let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
-  const UP = '#7b8289', LO = '#a0a6ab';
+  const shade = makeShader(L), WX = L.weather ?? 1;
   // a painter for one tile: map(a, b) -> [px, py], clip rect
   function painter(colC, hC, map, clip) {
     const c = colC.getContext('2d'), h = hC.getContext('2d');
@@ -252,12 +440,15 @@ function makeAtlases(scale) {
     P.ellipse = (a, b, ra, rb, n = 28) => lin(0, Math.PI * 2, n).slice(0, n).map(t => [a + Math.cos(t) * ra, b + Math.sin(t) * rb]);
     P.blob = (a, b, r, col) => within(() => { const [u, v] = map(a, b), R = r * ppm; const g = c.createRadialGradient(u, v, 0, u, v, R); g.addColorStop(0, col); g.addColorStop(1, 'rgba(0,0,0,0)'); c.fillStyle = g; c.fillRect(u - R, v - R, 2 * R, 2 * R); });
     // Austrian roundel: red disc, white equilateral triangle, apex towards "down" in the tile (tail on the wings, ground on the sides)
-    P.roundel = (a, b, r, apexDir = 1) => within(() => {
-      const [u, v] = map(a, b), R = r * ppm;
-      c.fillStyle = '#b8222e'; c.beginPath(); c.arc(u, v, R, 0, 7); c.fill();
-      c.fillStyle = '#eeeeea'; c.beginPath();
-      for (let k = 0; k < 3; k++) { const t = apexDir * Math.PI / 2 + k * 2 * Math.PI / 3; c.lineTo(u + Math.cos(t) * R * 0.86, v + Math.sin(t) * R * 0.86); }
-      c.fill();
+    P.roundel = (a, b, r, apexDir = 1) => L.roundel && within(() => {
+      const [u, v] = map(a, b), R = r * ppm, RD = L.roundel;
+      if (RD.ring) { c.fillStyle = RD.ring; c.beginPath(); c.arc(u, v, R * 1.14, 0, 7); c.fill(); }
+      c.fillStyle = RD.disc; c.beginPath(); c.arc(u, v, R, 0, 7); c.fill();
+      if (RD.tri) {
+        c.fillStyle = RD.tri; c.beginPath();
+        for (let k = 0; k < 3; k++) { const t = apexDir * Math.PI / 2 + k * 2 * Math.PI / 3; c.lineTo(u + Math.cos(t) * R * 0.86, v + Math.sin(t) * R * 0.86); }
+        c.fill();
+      }
       h.strokeStyle = 'rgba(0,0,0,0.12)'; h.lineWidth = 1; h.beginPath(); h.arc(u, v, R, 0, 7); h.stroke();   // paint edge
     });
     P.text = (str, a, b, hgt, col, font = 'bold') => within(() => { const [u, v] = map(a, b); c.fillStyle = col; c.font = `${font} ${Math.round(hgt * ppm)}px Arial, Helvetica, sans-serif`; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(str, u, v); });
@@ -267,24 +458,30 @@ function makeAtlases(scale) {
   const bot = painter(pc, ph, (x, z) => [PW / 2 + (x - PLAN.x0) * ppm, (z - PLAN.z0) * ppm], [PW / 2, 0, PW / 2, PH]);
   const rgt = painter(sc, sh, (z, y) => [(SIDE.z1 - z) * spm, (SIDE.y1 - y) * spm], [0, 0, SW, SH / 2]);
   const lft = painter(sc, sh, (z, y) => [(z - SIDE.z0) * spm, SH / 2 + (SIDE.y1 - y) * spm], [0, SH / 2, SW, SH / 2]);
-  // ---- base colours
-  { const x = pc.getContext('2d'); x.fillStyle = UP; x.fillRect(0, 0, PW / 2, PH); x.fillStyle = LO; x.fillRect(PW / 2, 0, PW / 2, PH); }
-  for (const H of [ph, sh]) { const x = H.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, H.width, H.height); }
-  {
-    const x = sc.getContext('2d');
-    for (const t of [0, 1]) {
-      const y0 = t * SH / 2, yAt = y => y0 + (SIDE.y1 - y) * spm, g = x.createLinearGradient(0, yAt(0.05), 0, yAt(-0.55));
-      g.addColorStop(0, UP); g.addColorStop(1, LO); x.fillStyle = g; x.fillRect(0, y0, SW, SH / 2);
+  // ---- base colours: the livery's pattern, evaluated per pixel at reduced resolution, upscaled smoothly
+  const fr = L.pattern === 'digital' || L.pattern === 'gold' ? 0.5 : 0.35;
+  const paintBase = (C, isPlan) => {
+    const w = Math.max(8, Math.round(C.width * fr)), h = Math.max(8, Math.round(C.height * fr)), tmp = cv(w, h), tx = tmp.getContext('2d');
+    const img = tx.createImageData(w, h), d = img.data, sx = C.width / w, sy = C.height / h, o = [0, 0, 0];
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+      const u = (i + 0.5) * sx, v = (j + 0.5) * sy;
+      if (isPlan) { const lo = u >= PW / 2; shade((lo ? u - PW / 2 : u) / ppm + PLAN.x0, lo ? -0.85 : 0.45, v / ppm + PLAN.z0, lo ? 0 : 1, true, o); }
+      else { const left = v >= SH / 2, y = SIDE.y1 - (left ? v - SH / 2 : v) / spm; shade(left ? -0.85 : 0.85, y, left ? u / spm + SIDE.z0 : SIDE.z1 - u / spm, clamp((y + 0.55) / 0.6, 0, 1), false, o); }
+      const k = (j * w + i) * 4; d[k] = o[0]; d[k + 1] = o[1]; d[k + 2] = o[2]; d[k + 3] = 255;
     }
-  }
+    tx.putImageData(img, 0, 0);
+    const x = C.getContext('2d'); x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high'; x.drawImage(tmp, 0, 0, C.width, C.height);
+  };
+  paintBase(pc, true); paintBase(sc, false);
+  for (const H of [ph, sh]) { const x = H.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, H.width, H.height); }
   const sides = [rgt, lft], plans = [top, bot];
   // ---- weathering: soft mottling, exhaust soot, leading-edge wear
   for (const P of [...plans, ...sides]) for (let i = 0; i < 260; i++) {
     const a = P === top || P === bot ? -5.6 + rnd() * 11.2 : -8 + rnd() * 15, b = P === top || P === bot ? -8 + rnd() * 15 : -1.6 + rnd() * 4.4;
-    P.blob(a, b, 0.25 + rnd() * 1.1, rnd() < 0.5 ? `rgba(70,74,78,${0.035 + rnd() * 0.04})` : `rgba(200,205,210,${0.03 + rnd() * 0.035})`);
+    P.blob(a, b, 0.25 + rnd() * 1.1, rnd() < 0.5 ? `rgba(70,74,78,${(0.035 + rnd() * 0.04) * WX})` : `rgba(200,205,210,${(0.03 + rnd() * 0.035) * WX})`);
   }
-  for (const P of plans) for (const sx of [-1, 1]) for (let i = 0; i < 12; i++) P.blob(sx * (0.2 + rnd() * 0.8), 5.6 + rnd() * 1.3, 0.35 + rnd() * 0.4, `rgba(38,36,34,${0.08 + rnd() * 0.06})`);
-  for (const P of sides) for (let i = 0; i < 14; i++) P.blob(5.7 + rnd() * 1.1, -0.5 + rnd() * 0.9, 0.3 + rnd() * 0.4, `rgba(38,36,34,${0.08 + rnd() * 0.06})`);
+  for (const P of plans) for (const sx of [-1, 1]) for (let i = 0; i < 12; i++) P.blob(sx * (0.2 + rnd() * 0.8), 5.6 + rnd() * 1.3, 0.35 + rnd() * 0.4, `rgba(38,36,34,${(0.08 + rnd() * 0.06) * (0.4 + 0.6 * WX)})`);
+  for (const P of sides) for (let i = 0; i < 14; i++) P.blob(5.7 + rnd() * 1.1, -0.5 + rnd() * 0.9, 0.3 + rnd() * 0.4, `rgba(38,36,34,${(0.08 + rnd() * 0.06) * (0.4 + 0.6 * WX)})`);
   for (const P of plans) for (const sx of [-1, 1]) {   // slightly darker leading-edge band, darker radome-like pod noses
     P.fill([[sx * 0.9, ZLE(0.9)], [sx * 5.2, ZLE(5.2)], [sx * 5.2, ZLE(5.2) + 0.10], [sx * 0.9, ZLE(0.9) + 0.22]], 'rgba(60,64,68,0.16)');
     P.fill(P.ellipse(sx * POD_X, 3.75, 0.16, 0.5), 'rgba(60,64,68,0.35)');
@@ -338,12 +535,15 @@ function makeAtlases(scale) {
     P.line(lin(0.75, 2.55, 6).map(y => [FIN_LE(y) + 0.35, y]));
     P.line([[FIN_TE(RUD_Y0) - RUD_C, RUD_Y0], [FIN_TE(RUD_Y1) - RUD_C, RUD_Y1]], { w: 1.8, depth: 0.9, col: 0.5 });
     for (const y of [1.2, 1.8, 2.35]) P.line([[FIN_LE(y) + 0.1, y], [FIN_TE(y) - 0.05, y]], { rivet: 0.08 });
-    P.fill(P.rect(4.55, 1.45, 5.65, 1.68), '#b8222e'); P.fill(P.rect(4.55, 1.68, 5.65, 1.91), '#eeeeea'); P.fill(P.rect(4.55, 1.91, 5.65, 2.14), '#b8222e');
-    P.line(P.rect(4.55, 1.45, 5.65, 2.14), { close: true, w: 0.8, depth: 0.25, col: 0.1 });
+    if (L.fin === 'flag' || L.fin === 'lowvis') {
+      const [cr, cw] = L.fin === 'flag' ? ['#b8222e', '#eeeeea'] : [L.roundel?.disc || '#8a9299', L.roundel?.tri || '#c4cacf'];
+      P.fill(P.rect(4.55, 1.45, 5.65, 1.68), cr); P.fill(P.rect(4.55, 1.68, 5.65, 1.91), cw); P.fill(P.rect(4.55, 1.91, 5.65, 2.14), cr);
+      P.line(P.rect(4.55, 1.45, 5.65, 2.14), { close: true, w: 0.8, depth: 0.25, col: 0.1 });
+    } else if (L.fin === 'eagle') eagle(P, 4.85, 1.56, 0.55);
     // roundel on the intake side (apex down), serial, stencils
     P.roundel(-1.85, -0.86, 0.30, 1);
-    P.text('7L-WA', 4.95, 1.18, 0.17, 'rgba(48,52,56,0.85)');
-    P.text('WA', -3.05, -1.0, 0.16, 'rgba(48,52,56,0.8)');
+    P.text('7L-WA', 4.95, L.fin === 'eagle' ? 0.9 : 1.18, 0.17, L.serial);
+    P.text('WA', -3.05, -1.0, 0.16, L.serial);
     P.fill([[-4.25, 0.12], [-4.05, 0.12], [-4.15, 0.28]].map(([z, y]) => [z, y]), '#c9302c');   // ejection-seat warning triangle
     P.text('RESCUE', -3.6, 0.08, 0.06, 'rgba(225,170,40,0.9)');
     P.fill(P.rect(-3.85, 0.0, -3.35, 0.025), 'rgba(225,170,40,0.9)');
@@ -368,10 +568,13 @@ function makeAtlases(scale) {
 }
 
 // skin material: MeshStandardMaterial + projected atlas (colour, roughness, bump)
+// (MeshPhysicalMaterial so a livery can add clearcoat; with clearcoat 0 it compiles to the same lighting as Standard)
+const SKIN_U = { tPlan: { value: null }, tSide: { value: null }, uBump: { value: 0.0016 } };   // shared by every program variant
 function skinMaterial(tex) {
-  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, metalness: 0.28, roughness: 0.5 });
+  const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, metalness: 0.28, roughness: 0.5 });
+  SKIN_U.tPlan.value = tex.plan; SKIN_U.tSide.value = tex.side;
   m.onBeforeCompile = function (sh, r) {
-    sh.uniforms.tPlan = { value: tex.plan }; sh.uniforms.tSide = { value: tex.side }; sh.uniforms.uBump = { value: 0.0016 };
+    sh.uniforms.tPlan = SKIN_U.tPlan; sh.uniforms.tSide = SKIN_U.tSide; sh.uniforms.uBump = SKIN_U.uBump;
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute vec3 aJet;\nvarying vec3 vJ;\nvarying vec3 vJN;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\nvJ = aJet; vJN = objectNormal;');
@@ -399,7 +602,7 @@ function skinMaterial(tex) {
     normal = normalize(abs(det) * normal - grd); }`);
     THREE.Material.prototype.onBeforeCompile.call(this, sh, r);   // sky.js: aerial perspective + terrain shadow on every material
   };
-  m.customProgramCacheKey = () => 'ef-skin-v1';
+  m.customProgramCacheKey = () => 'ef-skin-v2';
   m.userData.atmWrapped = true;
   return m;
 }
@@ -411,7 +614,7 @@ function materials() {
   const q = ctx.quality, lvl = typeof q === 'string' ? q : q?.level;
   const S = (c, r, m, o = {}) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m, ...o });
   MATS = {
-    skin: skinMaterial(makeAtlases(lvl === 'low' ? 0.5 : 1)),
+    skin: skinMaterial(liveryAtlas(LIV = savedLivery(), lvl === 'low' ? 0.5 : 1)),
     dark: S(0x24272b, 0.75, 0.2), bay: S(0x3d4247, 0.7, 0.25), intake: S(0x2c3034, 0.8, 0.1, { side: THREE.DoubleSide }),
     frame: S(0x6f767d, 0.5, 0.35), gear: S(0xb4b9bd, 0.45, 0.3), chrome: S(0xe0e0e0, 0.12, 1.0), tire: S(0x161616, 0.9, 0.0), hub: S(0x8d9196, 0.4, 0.6),
     heat: S(0xffffff, 0.38, 0.85, { vertexColors: true, side: THREE.DoubleSide }), liner: S(0x3a3330, 0.55, 0.7, { side: THREE.DoubleSide }),
@@ -430,8 +633,75 @@ function materials() {
     navW: new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 3, 3) }), strobe: new THREE.MeshBasicMaterial({ color: new THREE.Color(0.6, 0.6, 0.6) }),
     land: new THREE.MeshBasicMaterial({ color: new THREE.Color(0.8, 0.8, 0.75) }),
   };
+  applyLiveryMat(LIV);
   return MATS;
 }
+
+// ---- livery switching: atlases are generated lazily (only the current one + the previous one are kept, the rest disposed)
+let LIV = null;
+const ATLAS_CACHE = new Map();   // key -> {plan, side}
+const liveryKey = L => L.custom ? `custom:${L.a}:${L.b}:${L.pattern}` : L.id;
+function liveryAtlas(L, scale) {
+  const key = liveryKey(L) + '@' + scale;
+  let t = ATLAS_CACHE.get(key);
+  if (t) { ATLAS_CACHE.delete(key); ATLAS_CACHE.set(key, t); return t; }   // refresh LRU order
+  const t0 = performance.now();
+  t = makeAtlases(scale, L);
+  ctx.perf?.addTime?.('livery', performance.now() - t0);
+  ATLAS_CACHE.set(key, t);
+  while (ATLAS_CACHE.size > 2) { const [k, old] = ATLAS_CACHE.entries().next().value; ATLAS_CACHE.delete(k); old.plan.dispose(); old.side.dispose(); }
+  return t;
+}
+function applyLiveryMat(L) {
+  const m = MATS.skin, p = L.mat || {};
+  m.metalness = p.metalness ?? 0.28; m.roughness = p.roughness ?? 0.5;
+  m.clearcoat = p.clearcoat ?? 0; m.clearcoatRoughness = p.clearcoatRoughness ?? 0.1;
+  m.envMapIntensity = p.envMapIntensity ?? 1;
+  // canopy frame follows the upper colour (a little darker)
+  MATS.frame.color.set(L.top).multiplyScalar(0.82);
+  MATS.frame.metalness = Math.min(1, (p.metalness ?? 0.28) + 0.07);
+}
+export const getLivery = () => LIV || savedLivery();
+// id string ('bundesheer', 'adler', ... 'custom') or {a:'#rrggbb', b:'#rrggbb', pattern} (= custom). Returns false if locked/unknown.
+export function setLivery(arg) {
+  const L = resolveLivery(arg);
+  if (!L || (!L.custom && !liveryUnlocked(L.id))) return false;
+  if (L.custom && arg && typeof arg === 'object') lsSet(LS_CUSTOM, JSON.stringify({ a: L.a, b: L.b, pattern: L.pattern }));
+  lsSet(LS_LIV, L.custom ? 'custom' : L.id);
+  LIV = L;
+  if (!MATS) return true;   // not built yet: materials() picks the saved one up
+  const q = ctx.quality, lvl = typeof q === 'string' ? q : q?.level;
+  const tex = liveryAtlas(L, lvl === 'low' ? 0.5 : 1);
+  SKIN_U.tPlan.value = tex.plan; SKIN_U.tSide.value = tex.side;
+  applyLiveryMat(L);
+  ctx.onLiveryChange?.forEach?.(f => f(L));
+  return true;
+}
+// small plan-view preview (nose left) of a livery for menus; returns a canvas
+export function liveryPreview(arg, W = 132, H = 84) {
+  const L = typeof arg === 'object' && arg.id && !arg.custom ? arg : resolveLivery(arg?.custom ? { a: arg.a, b: arg.b, pattern: arg.pattern } : arg) || LIVERIES[0];
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  const x = c.getContext('2d'), k = Math.min(W / 16.6, H / 11.4), U = z => (z + 8.3) * k, V = xx => H / 2 + xx * k;
+  const sh = makeShader(L), img = x.createImageData(W, H), d = img.data, o = [0, 0, 0];
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) { sh((j + 0.5 - H / 2) / k, 0.45, (i + 0.5) / k - 8.3, 1, true, o); const q = (j * W + i) * 4; d[q] = o[0]; d[q + 1] = o[1]; d[q + 2] = o[2]; d[q + 3] = 255; }
+  const tmp = document.createElement('canvas'); tmp.width = W; tmp.height = H; tmp.getContext('2d').putImageData(img, 0, 0);
+  const half = [[0, -8.0], [0.35, -7.0], [0.6, -6.0], [0.72, -5.4], [2.15, CAN_LE(2.15)], [2.15, CAN_TE(2.15)], [0.85, -3.5], [0.9, ZLE(0.9)], [W_TIP_X, W_TIP_LE], [POD_X, 3.4], [POD_X, 5.0], [W_TIP_X, W_TE], [0.75, W_TE], [0.75, 7.2], [0, 7.3]];
+  const outline = [...half, ...half.slice().reverse().map(([a, b]) => [-a, b])];
+  x.save(); x.beginPath(); outline.forEach(([a, b], i) => (i ? x.lineTo(U(b), V(a)) : x.moveTo(U(b), V(a)))); x.closePath();
+  x.shadowColor = 'rgba(0,0,0,0.45)'; x.shadowBlur = 6; x.shadowOffsetY = 2; x.fillStyle = '#000'; x.fill(); x.shadowColor = 'transparent';
+  x.clip(); x.drawImage(tmp, 0, 0);
+  if (L.roundel) for (const sx of [-1, 1]) {
+    const u = U(3.95), v = V(sx * 3.75), R = 0.5 * k;
+    if (L.roundel.ring) { x.fillStyle = L.roundel.ring; x.beginPath(); x.arc(u, v, R * 1.14, 0, 7); x.fill(); }
+    x.fillStyle = L.roundel.disc; x.beginPath(); x.arc(u, v, R, 0, 7); x.fill();
+    if (L.roundel.tri) { x.fillStyle = L.roundel.tri; x.beginPath(); for (let q = 0; q < 3; q++) { const t = q * 2 * Math.PI / 3; x.lineTo(u + Math.cos(t) * R * 0.86, v + Math.sin(t) * R * 0.86); } x.fill(); }
+  }
+  x.fillStyle = 'rgba(20,24,30,0.75)'; x.beginPath(); x.ellipse(U(-3.4), V(0), 1.5 * k, 0.32 * k, 0, 0, 7); x.fill();   // canopy
+  x.restore();
+  return c;
+}
+ctx.onLiveryChange = ctx.onLiveryChange || [];   // fn(livery) after a repaint
+ctx.liveries = LIVERIES; ctx.setLivery = setLivery; ctx.getLivery = getLivery; ctx.unlockLivery = unlockLivery; ctx.liveryUnlocked = liveryUnlocked;
 
 // ------------------------------------------------------------------------------------------------ geometry helpers
 function skin(g) { g.setAttribute('aJet', g.attributes.position.clone()); return g; }
@@ -608,7 +878,10 @@ function buildLevel(hi, U) {
       const go = new THREE.BufferGeometry(); go.setAttribute('position', new THREE.Float32BufferAttribute(posO, 3)); go.setIndex(idx); go.computeVertexNormals();
       g.morphAttributes.position = [go.attributes.position]; g.morphAttributes.normal = [go.attributes.normal];
       heatColours(g, z0, z1);
-      const pm = new THREE.Mesh(g, M.heat); root.add(pm); U.petals.push(pm);
+      // own material instance: the morph-target program variant differs from the plain 'heat' meshes; sharing one
+      // material made three.js re-resolve the program (getParameters + cache key) twice per frame
+      M.heatMorph ??= M.heat.clone();
+      const pm = new THREE.Mesh(g, M.heatMorph); root.add(pm); U.petals.push(pm);
       put('liner', cyl(0.41, 0.40, 0.6, 20, [cx, NOZ_Y, 6.35], [cx, NOZ_Y, 6.95]).rotateY(0));
       put('dark', new THREE.TorusGeometry(0.24, 0.025, 6, 20).translate(cx, NOZ_Y, 6.70));
     } else put('heat', heatColours(cyl(0.5, 0.44, 0.7, 10, [cx, NOZ_Y, 6.6], [cx, NOZ_Y, 7.3]), 6.4, 8.4));

@@ -19,6 +19,9 @@ export const FOG = new THREE.Color(0xc4d8ea);         // legacy export: current 
 // cirrus = [coverage, height m]; hiSun = sunlight colour seen by high clouds (still lit after the ground sunset).
 // glow = sharpness of the sun-side horizon colour (1 = broad, 2 = confined to ~±50° around the sun); band = vertical fall-off of
 // the horizon haze into the zenith colour (1 = default, >1 = tighter band). Both default to 1 (see the map below the array).
+// ray = strength of the molecular (Rayleigh) part of the aerial perspective (sea-level β = 5.8 / 13.5 / 33.1 e-6 per m, 8 km scale
+// height) on top of the low haze layer `beta` / `scale`: distant ridges turn blue and pale, the further the bluer, and it reaches
+// up to any altitude (the haze layer alone is thin above ~2.5 km). Default 0 (Dusk / Blue hour keep their designed look).
 export const PRESETS = [
   // Dusk = the dark "war-game" evening: sun 1.6° up (red, dim), indigo zenith, tight orange-red band round the sun fading through
   // pink/mauve, copper clouds with dark bellies (cloud[3] = 1.6; keep < 2). Ambient is ~12 % lower than before, but the exposure is
@@ -35,15 +38,15 @@ export const PRESETS = [
     alpen: [0, 0, 0], cloud: [0.45, 2900, 1800, 0.8, 0], cirrus: [0.5, 8500], night: 0.85, exposure: 1.9, env: 0.7 },
   { name: 'Midday', el: 56, az: 172, sun: [1.0, 0.95, 0.88], sunI: 1.0, hiSun: [1.0, 0.97, 0.92],
     zenith: [0.06, 0.15, 0.42], horSun: [0.50, 0.60, 0.74], horAnti: [0.44, 0.54, 0.70], belt: [0, 0, 0],
-    mie: [0.25, 0.75, 0.25, 0.25], beta: [2.0e-5, 2.6e-5, 3.6e-5], base: 520, scale: 1350,
+    mie: [0.25, 0.75, 0.25, 0.25], beta: [2.0e-5, 2.6e-5, 3.6e-5], base: 520, scale: 1350, ray: 1.0,
     ambSky: [0.30, 0.36, 0.46], ambGround: [0.09, 0.085, 0.07], light: [0.6, 1.0, 0.0, 0.6],
     alpen: [0, 0, 0], cloud: [0.32, 3000, 1700, 0.35, 0], cirrus: [0.35, 9000], night: 0.0, exposure: 0.95, env: 1.0 },
   { name: 'Golden hour', el: 9, az: 247, sun: [1.0, 0.64, 0.34], sunI: 1.35, hiSun: [1.3, 0.9, 0.6],
     zenith: [0.045, 0.095, 0.24], horSun: [0.70, 0.45, 0.25], horAnti: [0.28, 0.32, 0.42], belt: [0.02, 0.01, 0.015],
-    mie: [0.45, 0.78, 0.3, 0.4], beta: [2.6e-5, 3.0e-5, 3.8e-5], base: 540, scale: 1000,
+    mie: [0.45, 0.78, 0.3, 0.4], beta: [2.6e-5, 3.0e-5, 3.8e-5], base: 540, scale: 1000, ray: 0.8,
     ambSky: [0.20, 0.24, 0.33], ambGround: [0.07, 0.06, 0.045], light: [0.3, 1.45, 0.45, 0.5],
     alpen: [0.30, 0.12, 0.10], cloud: [0.40, 2950, 1800, 0.45, 0], cirrus: [0.45, 8800], night: 0.06, exposure: 1.05, env: 1.0 },
-].map(p => ({ glow: 1, band: 1, ...p }));
+].map(p => ({ glow: 1, band: 1, ray: 0, ...p }));
 
 // ---- shared atmosphere uniforms (the same objects are referenced by every material -> one update reaches all)
 const v3 = () => ({ value: new THREE.Vector3() });
@@ -56,7 +59,7 @@ export const ATM_UNIFORMS = {
   atmLight: { value: new THREE.Vector4() },    // terrain: wrap, direct-sun gain, alpenglow gain, object shadow floor
   atmCloud: { value: new THREE.Vector4() },    // cumulus coverage, base height, thickness, darkness
   atmCirrus: { value: new THREE.Vector4() },   // cirrus coverage, height, time (s), unused
-  atmShape: { value: new THREE.Vector4(1, 1, 0, 0) },   // haze glow sharpness towards the sun, horizon band exponent, unused x2
+  atmShape: { value: new THREE.Vector4(1, 1, 0, 0) },   // haze glow sharpness towards the sun, horizon band exponent, Rayleigh strength, unused
   // weather (weather.js through WX below; all zero = clear, every weather branch in the shaders is skipped)
   atmFogSea: { value: new THREE.Vector4(1100, 0, 0, 0) },  // inversion fog sea: top (m), amount 0..1, extinction below the fog base (1/m), unused
   atmDeck: { value: new THREE.Vector4(2000, 2600, 0, 0) }, // overcast deck: base, top (m), fog amount inside, direct-sun loss below it (0..1)
@@ -195,7 +198,13 @@ vec3 atmApply(vec3 col, vec3 camPos, vec3 off) {
   float h0 = max(camPos.y - atmParams.x, -300.0), h1 = max(camPos.y + off.y - atmParams.x, -300.0);
   float a = exp(-h0 / atmParams.y), dh = h1 - h0;
   float dens = abs(dh) < 1.0 ? a : atmParams.y * (a - exp(-h1 / atmParams.y)) / dh;   // mean density along the ray
-  vec3 T = exp(-atmBeta * dens * dist);
+  vec3 tau = atmBeta * (dens * dist);
+  if (atmShape.z > 0.0) {   // + molecular (Rayleigh) scattering: 8 km scale height above sea level, mean density along the ray
+    float r0 = exp(-max(camPos.y, 0.0) / 8000.0), r1 = exp(-max(camPos.y + off.y, 0.0) / 8000.0), dy = off.y;
+    float rd8 = abs(dy) < 1.0 ? r0 : 8000.0 * (r0 - r1) / dy;
+    tau += vec3(5.8e-6, 13.5e-6, 33.1e-6) * (atmShape.z * rd8 * dist);
+  }
+  vec3 T = exp(-tau);
   col = col * T + atmHaze(rd) * (1.0 - T);
   // weather fog last: when the camera is in it, it is the medium nearest to the eye
   if (atmFogSea.y > 0.001 || atmDeck.z > 0.001) col = atmWxFog(col, camPos, off, dist, 1.0);
@@ -509,7 +518,7 @@ function applyPreset(p0) {
   U.atmLight.value.fromArray(p.light);
   U.atmCloud.value.fromArray(p.cloud);
   U.atmCirrus.value.x = p.cirrus[0]; U.atmCirrus.value.y = p.cirrus[1];
-  U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, 0, 0);
+  U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, (p.ray ?? 0) * (1 - 0.5 * WX.grey), 0);
   U.atmFogSea.value.set(WX.fogTop, WX.fog, WX.fogLow, 0);
   U.atmDeck.value.set(WX.deckBase, WX.deckTop, WX.deckFog, WX.deckSun);
   U.atmWx.value.set(WX.snowLine, WX.snow, WX.flash, p.cloud[4] ?? 0);

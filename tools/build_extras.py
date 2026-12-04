@@ -6,23 +6,13 @@ from concurrent.futures import ThreadPoolExecutor
 from PIL import Image
 
 HERE = os.path.dirname(__file__)
-OUT = os.path.join(HERE, "..", "data")
+OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
 CACHE = os.path.join(HERE, ".cache")
-X0, Y0, NX, NY = 2176, 1434, 5, 4               # whole map, z12 tiles (same as build_map.py)
-HIRES = [(x, y) for y in (1435, 1436) for x in (2176, 2177, 2178, 2179)]   # z12 tiles to refine
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mapframe import X0, Y0, NX, NY, WEST, EAST, NORTH, SOUTH, WM, DM, ll2w, tile2lon, tile2lat, merc   # extent + world frame
+HIRES = [(x, y) for y in (1435, 1436) for x in (2176, 2177, 2178, 2179)]   # z12 tiles to refine (the Inn valley core)
 Z = 15
-
-def tile2lon(x, z): return x / 2**z * 360 - 180
-def tile2lat(y, z): return math.degrees(math.atan(math.sinh(math.pi - 2 * math.pi * y / 2**z)))
-WEST, EAST = tile2lon(X0, 12), tile2lon(X0 + NX, 12)
-NORTH, SOUTH = tile2lat(Y0, 12), tile2lat(Y0 + NY, 12)
-merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-WM = (EAST - WEST) * 111320 * math.cos(math.radians((NORTH + SOUTH) / 2))
-DM = WM * NY / NX
-def ll2w(lat, lon):
-    u = (lon - WEST) / (EAST - WEST)
-    v = (merc(NORTH) - merc(lat)) / (merc(NORTH) - merc(SOUTH))
-    return (u - 0.5) * WM, (v - 0.5) * DM
 
 def fetch(url, name):
     p = os.path.join(CACHE, name)
@@ -50,31 +40,41 @@ for (cx, cy) in HIRES:
     b = io.BytesIO(); im.save(b, "JPEG", quality=82)
     open(out, "w").write("(window.HIRES=window.HIRES||[]).push({cx:%d,cy:%d,img:'data:image/jpeg;base64,%s'});\n"
                          % (cx - X0, cy - Y0, base64.b64encode(b.getvalue()).decode()))
+    os.makedirs(os.path.join(OUT, "img"), exist_ok=True)   # the game loads these plain JPEGs (index.html), the .js for tools/tests
+    open(os.path.join(OUT, "img", f"hires_{cx}_{cy}.jpg"), "wb").write(b.getvalue())
     print("hires", cx, cy, len(b.getvalue()) // 1024, "KB")
+json.dump([{"cx": cx - X0, "cy": cy - Y0, "src": f"data/img/hires_{cx}_{cy}.jpg"} for (cx, cy) in HIRES],
+          open(os.path.join(OUT, "img", "hires.json"), "w"))
 
 # ---------- buildings (OSM via Overpass)
-s, n = tile2lat(1437, 12), tile2lat(1435, 12)
-w, e = tile2lon(2176, 12), tile2lon(2180, 12)
+s, n = SOUTH, NORTH          # the whole map (until 2026-12: only tiles x 2176-2179, y 1435-1436)
+w, e = WEST, EAST
 osm = os.path.join(CACHE, "buildings.json")
-MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter",
+MIRRORS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
            "https://overpass.kumi.systems/api/interpreter"]
 if not os.path.exists(osm):
+    # one request per z12 tile (~6.6 km square), each cached in .cache/bld/ so an interrupted run resumes
     import time
     allel = {}
-    for k in range(4):                       # 4 strips west->east to keep requests small
-        ww, ee = w + (e - w) * k / 4, w + (e - w) * (k + 1) / 4
-        q = f'[out:json][timeout:300];way["building"]({s},{ww},{n},{ee});out tags geom;'
-        for attempt in range(6):
-            url = MIRRORS[attempt % len(MIRRORS)]
-            try:
-                req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(),
-                                             headers={"User-Agent": "absam-flight-game/1.0"})
-                with urllib.request.urlopen(req, timeout=400) as r: part = json.load(r)["elements"]
-                for el in part: allel[el["id"]] = el
-                print("strip", k, len(part), "via", url); break
-            except Exception as ex:
-                print("retry", k, url, ex); time.sleep(10)
-        else: raise SystemExit("overpass failed")
+    os.makedirs(os.path.join(CACHE, "bld"), exist_ok=True)
+    for ty in range(Y0, Y0 + NY):
+        for tx in range(X0, X0 + NX):
+            part_p = os.path.join(CACHE, "bld", f"{tx}_{ty}.json")
+            if not os.path.exists(part_p):
+                q = f'[out:json][timeout:300];way["building"]({tile2lat(ty + 1)},{tile2lon(tx)},{tile2lat(ty)},{tile2lon(tx + 1)});out tags geom;'
+                for attempt in range(40):      # (Overpass is often at capacity: exponential backoff)
+                    url = MIRRORS[attempt % len(MIRRORS)]
+                    try:
+                        req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": q}).encode(),
+                                                     headers={"User-Agent": "tirol-jet-game/1.0"})
+                        with urllib.request.urlopen(req, timeout=400) as r: data = json.load(r)
+                        if "remark" in data and "error" in data["remark"].lower(): raise RuntimeError(data["remark"])
+                        json.dump(data["elements"], open(part_p, "w"))
+                        print("tile", tx, ty, len(data["elements"]), "via", url, flush=True); break
+                    except Exception as ex:
+                        print("retry", tx, ty, url, ex, flush=True); time.sleep(min(240, 5 * 1.6 ** attempt))
+                else: raise SystemExit("overpass failed")
+            for el in json.load(open(part_p)): allel[el["id"]] = el
     json.dump({"elements": list(allel.values())}, open(osm, "w"))
 els = json.load(open(osm))["elements"]
 TYPES = {"house": 0, "detached": 0, "residential": 0, "semidetached_house": 0, "farm": 3, "barn": 3, "farm_auxiliary": 3,

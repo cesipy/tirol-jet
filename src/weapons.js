@@ -171,8 +171,8 @@ function salvoPress(code, e) {
   salvo.holding = true; salvo.active = false; salvo.holdT = 0; salvo.lockT = 0; salvo.targets.length = 0;
   // fire right away (no wait for the release); remember what that missile homes on: it becomes salvo slot 1
   const m = ctx.missiles, lk = m.lock;
-  const tg = lk?.locked && lk.tgt?.alive ? lk.tgt : null;
-  salvo.first = m.fire() ? tg : null;
+  const tg = lk?.locked && lk.tgt?.alive ? lk.tgt : null, ots = !!m.otsReady?.();   // OTS: that missile flies at the bandit behind
+  salvo.first = m.fire() && !ots ? tg : null;
 }
 function salvoRelease(code) {
   if (!FIRE_KEYS.includes(code) || !salvo.holding) return;

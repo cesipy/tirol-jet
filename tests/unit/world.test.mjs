@@ -16,12 +16,21 @@ function hav(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-test('world map extent ≈ 33.2 × 26.6 km, centred on 0,0', { skip }, () => {
-  near(world.WM, 33190, 300, 'width'); near(world.DM, 26550, 300, 'depth');
+test('world map extent ≈ 46.5 × 39.8 km (z12 tiles x 2175-2181, y 1433-1438), centred on 0,0', { skip }, () => {
+  near(world.WM, 46464, 300, 'width'); near(world.DM, 39826, 300, 'depth');
+  near(world.X0, -world.WM / 2, 0.01, 'west edge'); near(world.Z0, -world.DM / 2, 0.01, 'north edge');
   const c = world.ll2world((world.bounds.north + world.bounds.south) / 2, (world.bounds.east + world.bounds.west) / 2);
   near(c.x, 0, 1, 'centre x');
   // Mercator: the latitude midpoint is NOT exactly at z=0, but close
   near(c.z, 0, 150, 'centre z');
+});
+
+test('world frame is fixed (independent of the baked extent): known points keep their coordinates', { skip }, () => {
+  // values of the original 5 x 4 tile map (before the 2026-12 extension); every hard-coded world coordinate relies on them
+  const a = world.ll2world(47.2964, 11.5058); near(a.x, 2724.36, 0.05, 'Absam x'); near(a.z, -1911.79, 0.05, 'Absam z');
+  const r = world.ll2world(47.25887, 11.33160); near(r.x, -10431.67, 0.05, 'RWY 08 threshold x'); near(r.z, 2265.93, 0.05, 'RWY 08 threshold z');
+  near(world.CORE.hx, 16594.3, 1, 'core half width'); near(world.CORE.hz, 13275.45, 1, 'core half depth');
+  const b = world.world2ll(a.x, a.z); near(b.lat, 47.2964, 1e-7, 'inverse lat'); near(b.lon, 11.5058, 1e-7, 'inverse lon');
 });
 
 test('ll2world: north = -z, east = +x, distances match haversine within 1.5 %', { skip }, () => {
@@ -68,7 +77,8 @@ test('heightAt is continuous (bilinear): no jumps > slope bound between 1 m step
       if (d > worst) { worst = d; where = `x=${(x0 + dx).toFixed(0)} z=${z.toFixed(0)}`; }
     }
   }
-  assert.ok(worst < 2.5, `max Δh per metre across chunk seams ${worst.toFixed(2)} at ${where}`);
+  // (bound 3.2: the Karwendel walls north of the Hinterautal, Laliderer Wände, are ~70° over a 26 m cell)
+  assert.ok(worst < 3.2, `max Δh per metre across chunk seams ${worst.toFixed(2)} at ${where}`);
   // NaN / out-of-bounds safety
   for (const [x, z] of [[1e7, 0], [-1e7, 0], [0, 1e7], [0, -1e7], [NaN, 0]]) {
     const h = world.heightAt(x, z);

@@ -51,13 +51,58 @@ function gpuName() {
     return r;
   } catch (e) { return ''; }
 }
-// conservative: never auto-picks 'high' (opt-in). M1 Pro @ Retina -> medium (pixel ratio 1.25 instead of 2 = 2.6x fewer pixels)
-export function detectLevel(gpu = gpuName()) {
-  const g = gpu.toLowerCase(), cores = navigator.hardwareConcurrency || 4;
-  if (/swiftshader|llvmpipe|software|basic render|microsoft basic/.test(g)) return 'low';
-  if (/apple m\d/.test(g) || g === 'apple gpu' || /apple/.test(g)) return cores <= 4 ? 'low' : 'medium';
-  if (/intel/.test(g)) return 'low';                         // Intel Iris / UHD Macs
-  if (/radeon|amd|nvidia|geforce|rtx|gtx/.test(g)) return cores <= 4 ? 'low' : 'medium';
+// Auto level from the unmasked GPU name (WEBGL_debug_renderer_info; Chrome/Edge on Windows report the ANGLE D3D11 string,
+// e.g. "ANGLE (NVIDIA, NVIDIA GeForce RTX 3070 Direct3D11 vs_5_0 ps_5_0, D3D11)"; Firefox buckets names "..., or similar";
+// Linux: Mesa strings). M1 Pro @ Retina -> medium (pixel ratio 1.25 instead of 2 = 2.6x fewer pixels). 'high' only for
+// clearly fast desktop-class GPUs; mid-range ones stay medium on screens with > ~5 M physical pixels (4K / 5K).
+//   low:    software renderers, mobile GPUs, Intel UHD/HD/Iris Plus, MX / GT / GTX ≤ 1050, older AMD APUs, ≤ 4 cores on Apple
+//   medium: Apple Silicon, Iris Xe / Arc iGPU, Arc A3xx, GTX 1060-1080 / 16xx, RTX xx50, RX 5500-6650 / 4xx-5xx / Vega, 680M/780M/890M
+//   high:   RTX ≥ xx60 (≥ xx70 on 4K+), RX 6700+ / 7700+ / 9060+, Arc A7xx / B5xx+
+export function detectLevel(gpu = gpuName(), env = {}) {
+  const g = String(gpu || '').toLowerCase();
+  const cores = env.cores ?? (globalThis.navigator?.hardwareConcurrency || 4);
+  const scr = globalThis.screen, pixels = env.pixels ?? Math.round((scr?.width || innerWidth) * (scr?.height || innerHeight) * dpr() * dpr());
+  const big = pixels > 5.2e6;                                 // 4K / 5K panels: every level costs ~2x the pixels of 1440p
+  const ifBig = (hi, lo) => big ? lo : hi;
+  if (!g) return cores <= 2 ? 'low' : 'medium';
+  if (/swiftshader|llvmpipe|lavapipe|softpipe|software|basic render/.test(g)) return 'low';
+  if (/adreno|mali|powervr|immortalis|xclipse|apple a\d+ gpu|videocore/.test(g)) return 'low';   // phones / tablets / Pi
+  if (/apple/.test(g)) return cores <= 4 ? 'low' : 'medium';  // Apple Silicon (M1 ... M4): medium; 'high' is opt-in
+  let m;
+  if (/nvidia|geforce|quadro|rtx|gtx|tesla/.test(g)) {
+    if ((m = g.match(/rtx\s*(\d{2})(\d{2})/))) {              // RTX 2060 ... 5090 (laptop names too)
+      const tier = +m[2];
+      if (tier <= 50) return 'medium';                       // RTX 2050 / 3050 / 4050 / 5050
+      return tier >= 70 ? 'high' : ifBig('high', 'medium');
+    }
+    if (/rtx\s*a?\d{3,4}|quadro rtx|rtx a\d/.test(g)) return 'high';   // workstation RTX (A2000 ... A6000, RTX 4000 Ada)
+    if ((m = g.match(/gtx\s*(\d{3,4})/))) {
+      const n = +m[1];
+      if (n >= 1600 || (n >= 1060 && n < 1100) || n === 980 || n === 970) return 'medium';   // 16xx, 1060-1080, 970/980
+      return 'low';                                          // 1050, 9xx-, 7xx
+    }
+    if (/\bmx\s*\d|\bgt\s*\d|\bgt\d/.test(g)) return 'low';  // MX laptop chips, GT 710/1030
+    return cores <= 2 ? 'low' : 'medium';
+  }
+  if (/radeon|amd|\bati\b/.test(g)) {
+    if ((m = g.match(/rx\s*(\d{4})/))) {                     // RX 5500 ... 9070
+      const n = +m[1], gen = Math.floor(n / 1000), tier = Math.floor(n / 100) % 10;
+      if (gen >= 9) return Math.floor(n / 10) % 10 >= 6 ? 'high' : 'medium';   // RX 9060 / 9070 (tier = 3rd digit)
+      if (gen >= 6 && tier >= 7) return tier >= 8 ? 'high' : ifBig('high', 'medium');   // 6700 / 7700 (xt), 6800+ / 7800+
+      return tier >= 5 || gen >= 6 ? 'medium' : 'low';       // 5500 / 5700 / 6400-6600 / 7600
+    }
+    if (/rx\s*(4|5)\d0|vega\s*(56|64)|radeon vii|r9\s|pro\s*(5|w5|w6|w7)/.test(g)) return 'medium';   // Polaris, Vega, Mac Pro / iMac
+    if (/\b(6[89]|7[6-8]|8[0-9])0m\b/.test(g)) return 'medium';   // RDNA2/3 APUs: 680M, 760M/780M, 880M/890M
+    return 'low';                                           // "Radeon(TM) Graphics", Vega 3-11 APUs, older
+  }
+  if (/intel/.test(g)) {
+    if ((m = g.match(/arc\(tm\)\s*(a|b)(\d{3})|arc\s*(a|b)(\d{3})/))) {
+      const n = +(m[2] || m[4]);
+      return n >= 700 || (m[1] || m[3]) === 'b' ? 'high' : 'medium';   // A7xx / B5xx+ high, A3xx / A5xx medium
+    }
+    if (/arc|xe\b|xe graphics|iris\(r\) xe|iris xe/.test(g)) return cores <= 4 ? 'low' : 'medium';   // Xe / Arc iGPUs
+    return 'low';                                           // UHD / HD / Iris Plus (Intel Macs)
+  }
   return cores <= 4 ? 'low' : 'medium';
 }
 

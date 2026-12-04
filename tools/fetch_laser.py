@@ -57,7 +57,7 @@ jobs = [(t, k) for t in tiles for k in ("dom", "dgm")]
 todo = [j for j in jobs if not os.path.exists(path(*j))]
 print(f"{len(tiles)} tiles, {len(todo)} files to download (~{len(todo)*76//1024} MB)", flush=True)
 t0, got = time.time(), 0
-with ThreadPoolExecutor(6) as ex:
+with ThreadPoolExecutor(16) as ex:
     for n, b in enumerate(ex.map(download, todo), 1):
         got += b
         if n % 50 == 0 or n == len(todo):

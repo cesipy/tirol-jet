@@ -60,7 +60,7 @@ perf.mark('core modules');
 // optional modules (added by feature work); each exports init() and update(dt, now). All are fetched in parallel, then
 // initialised in this order. DEFERRED ones (heavy geometry builds) are initialised after the menu is on screen, so the
 // loading screen does not wait for them; they join the update loop (in list order) once ready.
-const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial'];
+const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial', 'padlock'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
 const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));

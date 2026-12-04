@@ -16,7 +16,7 @@ import base64, io, math, os
 from PIL import Image, ImageChops, ImageFilter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "..", "data")
+OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
 CACHE = os.path.join(HERE, ".cache")
 TREELINE, MAX_SLOPE = 1950.0, 47.0
 
@@ -24,7 +24,7 @@ src = open(os.path.join(OUT, "ortho.js")).read().split(",", 1)[1].rstrip("';\n")
 im = Image.open(io.BytesIO(base64.b64decode(src))).convert("RGB")
 MW, MH = im.size
 
-# ---- terrain: elevation + slope on the 1280x1024 grid, upsampled to the photo size
+# ---- terrain: elevation + slope on the height grid, upsampled to the photo size
 tj = open(os.path.join(OUT, "terrain.js")).read()
 def field(name):
     k = tj.index(name + ":") + len(name) + 1
@@ -34,7 +34,10 @@ TW, TH, TS = int(field("w")), int(field("h")), float(field("scale"))
 north, south, west, east = (float(field(n)) for n in ("north", "south", "west", "east"))
 raw = base64.b64decode(field("data"))
 hts = [(raw[2 * k] | raw[2 * k + 1] << 8) / TS for k in range(TW * TH)]
-cell = (east - west) * 111320 * math.cos(math.radians((north + south) / 2)) / TW
+import sys
+sys.path.insert(0, HERE)
+from mapframe import KX
+cell = (east - west) * KX / TW   # grid spacing (m), fixed world scale (tools/mapframe.py)
 slope = [0.0] * (TW * TH)
 for j in range(TH):
     for i in range(TW):
@@ -72,7 +75,7 @@ bits = bytearray((MW * MH + 7) // 8)
 cnt = 0
 for k in range(MW * MH):
     if mb[k]: bits[k >> 3] |= 1 << (k & 7); cnt += 1
-mask.resize((1024, 819)).save(os.path.join(CACHE, "forest_preview.png"))
+mask.resize((1024, 1024 * MH // MW)).save(os.path.join(CACHE, "forest_preview.png"))
 tint = Image.new("RGB", (MW, MH), (255, 40, 200))
 Image.composite(Image.blend(im, tint, 0.45), im, mask).save(os.path.join(CACHE, "forest_overlay.png"))
 open(os.path.join(OUT, "forest.js"), "w").write("window.FOREST={w:%d,h:%d,data:'%s'};\n" % (MW, MH, base64.b64encode(bytes(bits)).decode()))

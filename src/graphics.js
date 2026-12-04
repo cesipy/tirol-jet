@@ -16,12 +16,12 @@ const Q = new URLSearchParams(location.search);
 
 // ------------------------------------------------------------------------------------------------ terrain material
 const TERRAIN_VS = /* glsl */`
-attribute vec2 uvHi;
+uniform vec4 hiXf;   // chunk uv from the whole-map uv: (NCX, cx, NCY, NCY - 1 - cy) - no per-vertex uvHi attribute (memory)
 varying vec2 vUv, vUvHi; varying vec3 vW, vN;
 #include <common>
 #include <logdepthbuf_pars_vertex>
 void main() {
-  vUv = uv; vUvHi = uvHi; vN = normal;
+  vUv = uv; vUvHi = vec2(uv.x * hiXf.x - hiXf.y, uv.y * hiXf.z - hiXf.w); vN = normal;
   vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
   gl_Position = projectionMatrix * viewMatrix * w;
   #include <logdepthbuf_vertex>
@@ -108,7 +108,10 @@ const DETAIL_GLSL = /* glsl */`
 `;
 // Terrain fragment shader. Extension points (filled by photostream.js through ctx.terrainExt.set()):
 //   ext.pars   – uniforms / functions,  ext.normal – may replace the normal `n` (relief from streamed elevation),
-//   ext.albedo – may replace the photo colour `alb` (streamed photo rings), ext.defines / ext.uniforms are merged in.
+//   ext.cover  – runs BEFORE the baked photos are sampled: adds streamed photo colour to `extAcc` (premultiplied) and multiplies
+//                `extRem` (share still uncovered, starts at 1) by (1 - its weight); the baked base / hi-res photos are only
+//                sampled while extRem > 0 (near the camera the finest ring usually covers everything: 2 texture reads saved),
+//   ext.albedo – may replace the photo colour `alb` afterwards, ext.defines / ext.uniforms are merged in.
 // Available to the extension code: vW, dist, rd, dWx / dWy (screen derivatives of vW), nGeo (vertex normal), n, alb.
 function terrainFS(ext = {}) {
   return /* glsl */`
@@ -128,16 +131,23 @@ void main() {
   vec3 dWx = dFdx(vW), dWy = dFdy(vW);
   vec3 nGeo = normalize(vN), n = nGeo;
   ${ext.normal || ''}
-  vec3 alb = texture2D(map, vUv).rgb;
-  if (hiOn > 0.0) {
-    vec3 hi = texture2D(mapHi, vUvHi).rgb * hiGain;
-    float f = hiOn;
-    f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.x), hiEdge.x));
-    f = min(f, mix(1.0, smoothstep(0.0, 0.035, 1.0 - vUvHi.x), hiEdge.y));
-    f = min(f, mix(1.0, smoothstep(0.0, 0.035, 1.0 - vUvHi.y), hiEdge.z));
-    f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.y), hiEdge.w));
-    alb = mix(alb, hi, f);
+  vec3 extAcc = vec3(0.0); float extRem = 1.0;
+  ${ext.cover || ''}
+  vec3 alb = vec3(0.0);
+  vec2 uvDx = dFdx(vUv), uvDy = dFdy(vUv), hiDx = dFdx(vUvHi), hiDy = dFdy(vUvHi);   // (outside the non-uniform branch)
+  if (extRem > 0.002) {
+    alb = textureGrad(map, vUv, uvDx, uvDy).rgb;
+    if (hiOn > 0.0) {
+      vec3 hi = textureGrad(mapHi, vUvHi, hiDx, hiDy).rgb * hiGain;
+      float f = hiOn;
+      f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.x), hiEdge.x));
+      f = min(f, mix(1.0, smoothstep(0.0, 0.035, 1.0 - vUvHi.x), hiEdge.y));
+      f = min(f, mix(1.0, smoothstep(0.0, 0.035, 1.0 - vUvHi.y), hiEdge.z));
+      f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.y), hiEdge.w));
+      alb = mix(alb, hi, f);
+    }
   }
+  alb = alb * extRem + extAcc;
   ${ext.albedo || ''}
   // soft mid-scale variation (breaks up the blur of the coarse photo; weak where the streamed photo is sharp)
   float fade = 1.0 - smoothstep(250.0, 2600.0, dist);
@@ -269,12 +279,13 @@ const waterUniform = { value: black };
 const detAUniform = { value: grey }, detBUniform = { value: grey }, detOnUniform = { value: Q.get('detail') === '0' ? 0 : 1 };
 const terrainMats = new Map();   // "cx,cy" -> material
 let terrainExt = {};
-function makeTerrainMaterial(baseTex) {
+function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
+  const w = ctx.world;
   return new THREE.ShaderMaterial({
     defines: { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) },
     uniforms: {
       ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
-      hiOn: { value: 0 }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
+      hiOn: { value: 0 }, hiXf: { value: new THREE.Vector4(w.NCX, cx, w.NCY, w.NCY - 1 - cy) }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
       detA: detAUniform, detB: detBUniform, detOn: detOnUniform, ...(terrainExt.uniforms || {}),
     },
     vertexShader: TERRAIN_VS, fragmentShader: terrainFS(terrainExt), fog: false,
@@ -297,7 +308,7 @@ const timeUniform = { value: 0 };
 
 // ---- water mask: pale grey-green-cyan pixels near the valley bottom, cleaned with a connected-component filter
 function buildWaterMask() {
-  const w = ctx.world, img = ctx.orthoImg, MW = 2048, MH = Math.round(MW * img.height / img.width);
+  const w = ctx.world, img = ctx.orthoImg, MW = Math.round(2048 * w.WM / 33190), MH = Math.round(MW * img.height / img.width);   // ~16 m/px whatever the map size
   const cv = document.createElement('canvas'); cv.width = MW; cv.height = MH;
   const c2 = cv.getContext('2d', { willReadFrequently: true }); c2.drawImage(img, 0, 0, MW, MH);
   const px = c2.getImageData(0, 0, MW, MH).data;
@@ -867,7 +878,7 @@ export async function init() {
   const { world, scene } = ctx;
   // terrain materials
   for (const m of world.chunks) {
-    const mat = makeTerrainMaterial(ctx.orthoTex);
+    const mat = makeTerrainMaterial(ctx.orthoTex, m.userData.cx, m.userData.cy);
     m.material.dispose(); m.material = mat;
     terrainMats.set(`${m.userData.cx},${m.userData.cy}`, mat);
   }

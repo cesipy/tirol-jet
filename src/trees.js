@@ -528,7 +528,7 @@ export async function init() {
   try {   // low-res copy of the photo for local tree tints
     const img = ctx.orthoImg;
     if (img?.width && typeof document !== 'undefined') {
-      photoW = 1024; photoH = Math.round(1024 * img.height / img.width);
+      photoW = Math.round(1024 * world.WM / 33190); photoH = Math.round(photoW * img.height / img.width);   // ~32 m/px
       const c = document.createElement('canvas'); c.width = photoW; c.height = photoH;
       const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, photoW, photoH);
       photo = g.getImageData(0, 0, photoW, photoH).data;

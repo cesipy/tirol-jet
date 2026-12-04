@@ -7,10 +7,11 @@ import { decodeBuildings } from '../lib/decode.mjs';
 
 loadData('terrain');
 const T = globalThis.TERRAIN;
-const WM = (T.east - T.west) * 111320 * Math.cos((T.north + T.south) / 2 * Math.PI / 180), DM = WM / T.w * T.h;
+// fixed world scale (tools/mapframe.py, src/world.js FRAME): m per degree of longitude at the original map's mid latitude
+const KX = 111320 * Math.cos(47.279094606701776 * Math.PI / 180), WM = (T.east - T.west) * KX, DM = WM / T.w * T.h;
 
 test('terrain.js: size, bounds, height range', () => {
-  assert.equal(T.w, 1280); assert.equal(T.h, 1024);
+  assert.equal(T.w, 1792); assert.equal(T.h, 1536); assert.equal(T.tx0, 2175); assert.equal(T.ty0, 1433);
   const bin = Buffer.from(T.data, 'base64');
   assert.equal(bin.length, T.w * T.h * 2, 'uint16 per sample');
   let mn = 1e9, mx = -1e9, zeros = 0, spikes = 0;
@@ -41,7 +42,7 @@ test('hires_*.js: 8 chunks with valid cx/cy and JPEG payloads, no duplicates', (
   assert.ok(H.length >= 1, 'at least one hi-res chunk');
   const seen = new Set();
   for (const c of H) {
-    assert.ok(c.cx >= 0 && c.cx < 5 && c.cy >= 0 && c.cy < 4, `chunk ${c.cx},${c.cy} in 5×4 grid`);
+    assert.ok(c.cx >= 0 && c.cx < T.w / 256 && c.cy >= 0 && c.cy < T.h / 256, `chunk ${c.cx},${c.cy} in the ${T.w / 256}×${T.h / 256} grid`);
     assert.ok(!seen.has(`${c.cx},${c.cy}`), `duplicate chunk ${c.cx},${c.cy}`); seen.add(`${c.cx},${c.cy}`);
     assert.match(c.img.slice(0, 23), /^data:image\/jpeg;base64/);
   }
@@ -87,7 +88,7 @@ test('buildings.js: decodes exactly n records, sane footprints and heights insid
 test('forest.js: bitmask size matches ORTHO, plausible forest share', { skip: !hasData('forest') && 'no data/forest.js' }, () => {
   loadData('forest');
   const F = globalThis.FOREST, bits = Buffer.from(F.data, 'base64');
-  assert.equal(F.w, 4096); assert.equal(F.h, 3276);
+  assert.equal(F.w, 5376); assert.equal(F.h, 4608);   // = data/ortho.js / data/img/ortho.jpg (768 px per z12 tile)
   assert.ok(bits.length >= Math.ceil(F.w * F.h / 8), `mask bytes ${bits.length} ≥ ${Math.ceil(F.w * F.h / 8)}`);
   let ones = 0; for (const b of bits) { let v = b; while (v) { ones += v & 1; v >>= 1; } }
   const share = ones / (F.w * F.h);

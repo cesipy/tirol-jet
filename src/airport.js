@@ -20,17 +20,17 @@ import { ctx, THREE, DEG } from './ctx.js';
 import { noiseTex } from './sky.js';
 
 const HALF_W = 22.5, SH_W = 7.5;
-const LIFT = { rw: 0.25, pad: 0.22, tw: 0.2, twb: 0.19, ap: 0.17 };
+export const LIFT = { rw: 0.25, pad: 0.22, tw: 0.2, twb: 0.19, ap: 0.17 };
 const TEX_M = 20;                                  // asphalt texture tile (m)
 // fixed layout frame F (along = from the 08 threshold, across = south), the RUNWAY line as first measured
-const F_A = [47.25914, 11.33154], F_B = [47.26176, 11.35763];
-const TAXIWAYS = [   // F-frame polylines [along, across]; w = half width; clip = starts on the runway
+export const F_A = [47.25914, 11.33154], F_B = [47.26176, 11.35763];   // (exported: airtraffic.js taxi routes)
+export const TAXIWAYS = [   // F-frame polylines [along, across]; w = half width; clip = starts on the runway
   { pts: [[392, 0], [403, 38], [420, 62], [535, 205], [556, 231], [592, 249], [640, 256], [1150, 256]], w: 9, fillet: 12, clip: true },
   { pts: [[1005, 250], [1005, 300]], w: 8, fillet: 0, branch: true },
   { pts: [[1597, 0], [1597, 241]], w: 10, fillet: 10, clip: true },
   { pts: [[1287, 0], [1287, -149]], w: 8, fillet: 8, clip: true },
 ];
-const APRONS = [
+export const APRONS = [
   { a0: 1145, a1: 1690, c0: 237, c1: 342, stands: true },
   { a0: 995, a1: 1145, c0: 290, c1: 342 },
   { a0: 1090, a1: 1300, c0: -200, c1: -145 },
@@ -43,7 +43,7 @@ const FALLBACK_BOXES = [   // F frame: along0, along1, across0, across1, height 
 let R, L, dir, nrm, FA, Fdir, Fn, TH, pave, lights, lightMat, fallbackDone = false, checkT = 0;
 
 // ------------------------------------------------------------------------------------------------ helpers
-function makeTH(w) {   // exact height of the rendered terrain triangles (same diagonal split as world.buildTerrain)
+export function makeTH(w) {   // exact height of the rendered terrain triangles (same diagonal split as world.buildTerrain)
   const { hts, W, H, cell, WM, DM } = w;
   return (x, z) => {
     let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;

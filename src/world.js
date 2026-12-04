@@ -7,22 +7,40 @@ const W = T.w, H = T.h;
 const bin = atob(T.data);
 const hts = new Float32Array(W * H);
 for (let k = 0; k < W * H; k++) hts[k] = (bin.charCodeAt(2 * k) | (bin.charCodeAt(2 * k + 1) << 8)) / T.scale;
-const latC = (T.north + T.south) / 2;
 const mercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * DEG / 2));
-const WM = (T.east - T.west) * 111320 * Math.cos(latC * DEG);   // world width (m)
-const cell = WM / W;                                              // grid spacing (m) ≈ 26 m
-const DM = cell * H;                                              // world depth (m)
-const MN = mercY(T.north), MS = mercY(T.south);
+// ---- fixed world frame (identical in tools/mapframe.py). It does NOT depend on the baked extent, so every hard-coded
+// world coordinate (runway, airport, combat routes, patrols, ...) stays valid when the map grows:
+// origin = centre of the original 5 x 4 z12 tile block (x 2176-2180, y 1434-1437) = tile coordinate (2178.5, 1436.0);
+// scale = metres per degree of longitude at that block's mid latitude, the same for x and z (Mercator).
+const tileLat = y => Math.atan(Math.sinh(Math.PI - 2 * Math.PI * y / 4096)) / DEG;
+const FRAME = { tx: 2178.5, ty: 1436, refLat: (tileLat(1434) + tileLat(1438)) / 2 };
+const KX = 111320 * Math.cos(FRAME.refLat * DEG);               // m per degree of longitude
+const KM = KX / DEG;                                             // m per unit of Mercator y (= per radian of longitude)
+const LON0 = FRAME.tx / 4096 * 360 - 180, MERC0 = Math.PI - 2 * Math.PI * FRAME.ty / 4096;
+// baked extent in world metres (X0/Z0 = west/north edge of the height grid; the grid's first sample is at X0 + cell / 2)
+const X0 = (T.west - LON0) * KX, X1 = (T.east - LON0) * KX;
+const Z0 = (MERC0 - mercY(T.north)) * KM, Z1 = (MERC0 - mercY(T.south)) * KM;
+const WM = X1 - X0;                                              // world width (m)
+const cell = WM / W;                                             // grid spacing (m) ≈ 26 m
+const DM = cell * H;                                             // world depth (m)
+// Other modules use the map as [-WM/2, WM/2] x [-DM/2, DM/2]: the extent is grown symmetrically (tools/mapframe.py
+// asserts it). An off-centre extent would need those modules to switch to world.X0 / Z0.
+if (Math.abs(X0 + X1) > 1 || Math.abs(Z0 + Z1) > 1 || Math.abs(Z1 - Z0 - DM) > 1) console.warn('[world] map extent is not centred on the world origin', X0, X1, Z0, Z1);
+// the original 5 x 4 tile map (half extents): the core of the action (combat spawn distances etc. are tuned to it)
+const TILE_M = 360 / 4096 * KX;
+const CORE = { hx: 2.5 * TILE_M, hz: 2 * TILE_M };
 const CHUNK = 256;                       // one z12 elevation tile = 256 grid samples; hi-res photo chunks align to this
-const NCX = W / CHUNK, NCY = H / CHUNK;  // 5 x 4 chunks
+const NCX = W / CHUNK, NCY = H / CHUNK;  // 7 x 6 chunks (5 x 4 before 2026-12)
 
 function ll2world(lat, lon) {
-  const u = (lon - T.west) / (T.east - T.west);
-  const v = (MN - mercY(lat)) / (MN - MS);
-  return new THREE.Vector3((u - 0.5) * WM, 0, (v - 0.5) * DM);
+  return new THREE.Vector3((lon - LON0) * KX, 0, (MERC0 - mercY(lat)) * KM);
+}
+function world2ll(x, z) {
+  const m = MERC0 - z / KM;
+  return { lat: (2 * Math.atan(Math.exp(m)) - Math.PI / 2) / DEG, lon: LON0 + x / KX };
 }
 function heightAt(x, z) {
-  let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+  let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
   fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
   const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
   return (hts[k] * (1 - a) + hts[k + 1] * a) * (1 - b) + (hts[k + W] * (1 - a) + hts[k + W + 1] * a) * b;
@@ -52,7 +70,7 @@ const RUNWAY = { a: rwA, b: rwB, width: 45, elev: 0, hdg: 0, length: rwA.distanc
   RUNWAY.hdg = (Math.atan2(dir.x, -dir.z) / DEG + 360) % 360;
   // flatten a corridor (runway + 150 m shoulders, blended out to 400 m)
   for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) {
-    const x = (i + 0.5) * cell - WM / 2, z = (j + 0.5) * cell - DM / 2;
+    const x = (i + 0.5) * cell + X0, z = (j + 0.5) * cell + Z0;
     const rx = x - rwA.x, rz = z - rwA.z;
     const along = rx * dir.x + rz * dir.z, across = Math.abs(rx * n.x + rz * n.z);
     const da = Math.max(0, -along, along - RUNWAY.length), dc = Math.max(0, across - 150), d = Math.sqrt(da * da + dc * dc);   // (1.3 M samples at load: no Math.hypot)
@@ -65,7 +83,8 @@ const RUNWAY = { a: rwA, b: rwB, width: 45, elev: 0, hdg: 0, length: rwA.distanc
 // the same BufferAttributes, so only the index differs). updateTerrainLod(camPos) picks one per chunk by camera distance.
 // Cracks between neighbours at different strides are hidden by a short vertical skirt around every chunk (depth = the
 // coarsest LOD's worst edge error); on the map border the skirt reaches down to the ground ring (GROUND_Y).
-// Attributes: position (f32), normal (i8 normalised), uv (f32, whole map), uvHi (f32, 0..1 in chunk), color (u8 normalised).
+// Attributes: position (f32), normal (i8 normalised), uv (f32, whole map), color (u8 normalised). (The chunk uv of the hi-res
+// photo is derived from uv in the terrain shader: graphics.js hiXf.)
 const terrain = new THREE.Group();
 const chunks = [];
 const LOD_STRIDES = [1, 2, 4];
@@ -78,14 +97,13 @@ function buildTerrain(baseTexture) {
     const i0 = cx * CHUNK, j0 = cy * CHUNK;
     const i1 = Math.min(W - 1, i0 + CHUNK), j1 = Math.min(H - 1, j0 + CHUNK);   // share edge row with the neighbour
     const nw = i1 - i0 + 1, nh = j1 - j0 + 1, N = nw * nh, NS = 2 * nw + 2 * nh, NV = N + NS;
-    const pos = new Float32Array(NV * 3), uv = new Float32Array(NV * 2), uvHi = new Float32Array(NV * 2), col = new Uint8Array(NV * 3), nor = new Int8Array(NV * 3);
+    const pos = new Float32Array(NV * 3), uv = new Float32Array(NV * 2), col = new Uint8Array(NV * 3), nor = new Int8Array(NV * 3);
     let y0 = 1e9, y1 = -1e9;
     for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
       const k = j * W + i, v = (j - j0) * nw + (i - i0);
-      pos[3 * v] = (i + 0.5) * cell - WM / 2; pos[3 * v + 1] = hts[k]; pos[3 * v + 2] = (j + 0.5) * cell - DM / 2;
+      pos[3 * v] = (i + 0.5) * cell + X0; pos[3 * v + 1] = hts[k]; pos[3 * v + 2] = (j + 0.5) * cell + Z0;
       y0 = Math.min(y0, hts[k]); y1 = Math.max(y1, hts[k]);
       uv[2 * v] = (i + 0.5) / W; uv[2 * v + 1] = 1 - (j + 0.5) / H;
-      uvHi[2 * v] = (i - i0 + 0.5) / CHUNK; uvHi[2 * v + 1] = 1 - (j - j0 + 0.5) / CHUNK;
       const hl = hts[j * W + Math.max(i - 1, 0)], hr = hts[j * W + Math.min(i + 1, W - 1)];
       const hu = hts[Math.max(j - 1, 0) * W + i], hd = hts[Math.min(j + 1, H - 1) * W + i];
       const nx = hl - hr, ny = 2 * cell, nz = hu - hd, l = Math.sqrt(nx * nx + ny * ny + nz * nz);   // (not Math.hypot: 3x slower, 1.3 M vertices at boot)
@@ -115,14 +133,14 @@ function buildTerrain(baseTexture) {
       const y = pos[3 * src + 1] - depth;
       pos[3 * dst + 1] = isBorder ? Math.min(y, GROUND_Y - 6) : y;
       for (let c = 0; c < 3; c++) { nor[3 * dst + c] = nor[3 * src + c]; col[3 * dst + c] = col[3 * src + c]; }
-      uv[2 * dst] = uv[2 * src]; uv[2 * dst + 1] = uv[2 * src + 1]; uvHi[2 * dst] = uvHi[2 * src]; uvHi[2 * dst + 1] = uvHi[2 * src + 1];
+      uv[2 * dst] = uv[2 * src]; uv[2 * dst + 1] = uv[2 * src + 1];
     };
     for (let i = 0; i < nw; i++) { copyV(skN + i, vid(i, 0), border.n); copyV(skS + i, vid(i, nh - 1), border.s); }
     for (let j = 0; j < nh; j++) { copyV(skE + j, vid(nw - 1, j), border.e); copyV(skW + j, vid(0, j), border.w); }
 
     const attrs = {
       position: new THREE.BufferAttribute(pos, 3), normal: new THREE.BufferAttribute(nor, 3, true),
-      uv: new THREE.BufferAttribute(uv, 2), uvHi: new THREE.BufferAttribute(uvHi, 2), color: new THREE.BufferAttribute(col, 3, true),
+      uv: new THREE.BufferAttribute(uv, 2), color: new THREE.BufferAttribute(col, 3, true),
     };
     const lods = [];
     for (const st of LOD_STRIDES) {
@@ -161,7 +179,7 @@ function buildTerrain(baseTexture) {
   }
   // ground beyond the map edge: a flat ring (frame) around the map rectangle - no overdraw under the terrain
   {
-    const R = 200000, x0 = -WM / 2 + cell * 0.5 + 2, x1 = WM / 2 - cell * 0.5 - 2, z0 = -DM / 2 + cell * 0.5 + 2, z1 = DM / 2 - cell * 0.5 - 2;
+    const R = 200000, x0 = X0 + cell * 0.5 + 2, x1 = X1 - cell * 0.5 - 2, z0 = Z0 + cell * 0.5 + 2, z1 = Z1 - cell * 0.5 - 2;
     const v = [-R, 0, -R, R, 0, -R, R, 0, R, -R, 0, R, x0, 0, z0, x1, 0, z0, x1, 0, z1, x0, 0, z1];
     const idx = [];
     for (let k = 0; k < 4; k++) { const o0 = k, o1 = (k + 1) % 4, i0 = 4 + k, i1 = 4 + (k + 1) % 4; idx.push(o0, i0, o1, o1, i0, i1); }
@@ -210,7 +228,21 @@ const places = [
   { n: '▲ Großer Bettelwurf', lat: 47.3478, lon: 11.5247, cls: 'peak', r: 600 },
   { n: '▲ Patscherkofel', lat: 47.2089, lon: 11.4608, cls: 'peak', r: 500 },
   { n: '▲ Glungezer', lat: 47.2186, lon: 11.5236, cls: 'peak', r: 1500 },
+  // the outer ring of the 7 x 6 tile map (2026-12)
+  { n: 'Seefeld', lat: 47.3297, lon: 11.1878, cls: 'big' },
+  { n: 'Schwaz', lat: 47.3517, lon: 11.7095, cls: 'big' },
+  { n: 'Zirl', lat: 47.2738, lon: 11.2397 },
+  { n: 'Scharnitz', lat: 47.3886, lon: 11.2647 },
+  { n: 'Fulpmes', lat: 47.1476, lon: 11.3497 },
+  { n: 'Neustift im Stubaital', lat: 47.1101, lon: 11.3075 },
+  { n: 'Matrei am Brenner', lat: 47.1283, lon: 11.4519 },
+  { n: 'Maurach am Achensee', lat: 47.4206, lon: 11.7461 },
+  { n: '▲ Birkkarspitze', lat: 47.4108, lon: 11.4375, cls: 'peak', r: 500 },
+  { n: '▲ Serles', lat: 47.1236, lon: 11.3836, cls: 'peak', r: 500 },
+  { n: '▲ Reither Spitze', lat: 47.3231, lon: 11.2357, cls: 'peak', r: 500 },
+  { n: '▲ Kellerjoch', lat: 47.3192, lon: 11.7703, cls: 'peak', r: 500 },
 ];
+for (let k = places.length - 1; k >= 0; k--) { const q = ll2world(places[k].lat, places[k].lon); if (q.x < X0 || q.x > X1 || q.z < Z0 || q.z > Z1) places.splice(k, 1); }   // (older, smaller data)
 for (const p of places) {
   p.p = ll2world(p.lat, p.lon);
   if (p.cls === 'peak') { p.p = snapToPeak(p.p, p.r); p.n += ` ${Math.round(heightAt(p.p.x, p.p.z))} m`; }
@@ -219,8 +251,8 @@ for (const p of places) {
 const place = name => places.find(p => p.n.includes(name));
 
 export const world = {
-  W, H, hts, cell, WM, DM, CHUNK, NCX, NCY, bounds: T,
-  ll2world, heightAt, maxHeightAround, snapToPeak,
+  W, H, hts, cell, WM, DM, X0, X1, Z0, Z1, CORE, FRAME, CHUNK, NCX, NCY, bounds: T,
+  ll2world, world2ll, heightAt, maxHeightAround, snapToPeak,
   RUNWAY, places, place,
   terrain, chunks, buildTerrain, updateTerrainLod, LOD_STRIDES, LOD_DIST, lodStats, GROUND_Y,
 };

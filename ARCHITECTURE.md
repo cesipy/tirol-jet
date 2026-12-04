@@ -6,17 +6,30 @@ Run with `./play.command` (or `python3 -m http.server` in this folder) — ES mo
 ## Data (built by Python in `tools/`, loaded as classic <script>s that set globals)
 | global | file | content |
 |---|---|---|
-| `TERRAIN` | data/terrain.js | 1280×1024 heights (uint16 LE, metres×4, base64), bounds west/east/north/south (Web-Mercator z12 tiles x 2176–2180, y 1434–1437) |
-| `ORTHO` | data/ortho.js | 4096×3276 JPEG data-URL of the whole map (basemap.at orthophoto, ~8 m/px) |
-| `HIRES` | data/hires_*.js | array of `{cx, cy, img}`: 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px). 8 chunks: cx 0–3, cy 1–2 |
+| `TERRAIN` | data/terrain.js | 1792×1536 heights (uint16 LE, metres×4, base64), `tx0, ty0` = first z12 tile of the grid, bounds west/east/north/south (Web-Mercator z12 tiles x 2175–2181, y 1433–1438; extent in `tools/mapframe.py`, built by `tools/build_map.py`) |
+| `ORTHO` | data/img/ortho.jpg (game) / data/ortho.js (tools, tests) | 5376×4608 JPEG of the whole map (768 px per z12 tile, ~8.7 m/px; basemap.at orthophoto z14, the Bavarian NW corner filled from DOP40 Bayerische Vermessungsverwaltung, colour-matched) |
+| `HIRES` | data/img/hires_TX_TY.jpg (list in index.html, cx/cy = tile − `TERRAIN.tx0/ty0`) / data/hires_*.js | array of `{cx, cy, img}`: 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px). 8 chunks: z12 tiles x 2176–2179, y 1435–1436 = cx 1–4, cy 2–3 (the rest of the map: photostream.js) |
 | `BUILDINGS` | data/buildings.js | `{n, v:2, data, ext}` (built by `tools/encode_buildings.py` from OSM + Land Tirol laser heights). `data` base64 (unchanged legacy layout): per building `u8 npts, u8 height_m (roof top above ground), u8 type`, then npts × (`i16 x, i16 z`) world metres, ring not closed. type: 0 house,1 apartments/public,2 commercial/industrial,3 farm,4 church,5 garage/shed/hut. `ext` base64, same order, per building 8 bytes `u16 height_dm, u16 eave_dm, u8 roof (0 flat,1 gabled,2 hipped,3 pyramidal,4 dome,5 skillion,6 half-hipped), u8 flags (1 laser-measured, 2 roof colour follows, 4 wall colour follows, 8 tower, 16 ridge across short axis, 32 church w/o tower polygon, 64 roof colour sampled from the orthophoto), u8 levels, u8 0` + optional `u8 r,g,b` roof colour (tag, else photo median, white-balanced), then optional `u8 r,g,b` wall colour (sRGB). Runtime: `ctx.buildings = {list, query(x,z,r), topAt(x,z)→roof-top y or -Infinity, stats}` (set once footprints are prepared; geometry streams in afterwards, `ctx.buildingsReady` = promise) (buildings.js; list items have `pts` world ring, `x0..z1` bbox, `base`, `g0` ground, `top`, `h`, `eave`, `roof`, `type`) |
 | `FOREST` | data/forest.js | `{w,h,data}` 1-bit mask (LSB-first, row-major) same extent/size as ORTHO: 1 = tree pixel |
 
+Data pipeline (extent + frame: `tools/mapframe.py`; `TJ_DATA_OUT=dir` writes elsewhere): `build_map.py` (terrain + base photo) →
+`build_extras.py` (hi-res chunks; OSM buildings per z12 tile into `.cache/buildings.json`) → `fetch_laser.py` → `encode_buildings.py`
+→ `encode_forest.py` (after build_extras, which still writes a legacy forest.js) · `build_water.py` · `encode_roads.py`.
+Overpass is often at capacity for whole-map requests: `tools/osm_extract.py` (pyosmium) writes the same `.cache/*.json` from a
+.pbf extract (Tirol: download.openstreetmap.fr) merged with a small Overpass result for the Bavarian corner.
+
 ## World frame
-x = east (m), y = up (real metres above sea level), z = south (m); north = −z. Map is ~33.8 × 27 km centred on 0,0.
+x = east (m), y = up (real metres above sea level), z = south (m); north = −z. Map is ~46.5 × 39.8 km centred on 0,0.
+The frame is FIXED and independent of the baked extent (`world.FRAME`, `tools/mapframe.py`): origin = z12 tile coordinate
+(2178.5, 1436) = centre of the original 5×4 tile map, scale = m per degree of longitude at that map's mid latitude (47.2791°),
+same factor for x and z (Mercator). So hard-coded world coordinates never move when the map grows. `world.X0/X1/Z0/Z1` = map
+edges; the extent is grown symmetrically (mapframe.py asserts it) because many modules use `±WM/2`, `±DM/2`.
+`world.CORE {hx, hz}` = half extents of the original 33.2 × 26.6 km map (combat spawn distances are tuned to it).
+`world.world2ll(x, z)` is the inverse of `ll2world`. Outside Austria (NW corner) basemap.at has no tiles: photostream.js rejects
+white tiles near that border, the baked photo there is the Bavarian DOP.
 Objects face −Z (three.js convention). Heading in degrees = `atan2(dir.x, -dir.z)`.
-Terrain = 5×4 chunk meshes (`world.chunks`, each 256×256 cells of ~26.4 m, `mesh.userData = {cx, cy}`),
-attributes `position (f32), normal (i8 normalised), uv (whole-map), uvHi (0..1 within chunk), color (u8 = baked shade / 1.12)`.
+Terrain = 7×6 chunk meshes (`world.chunks`, each 256×256 cells of ~26.4 m, `mesh.userData = {cx, cy}`),
+attributes `position (f32), normal (i8 normalised), uv (whole-map), color (u8 = baked shade / 1.12)` (the hi-res chunk uv is derived from `uv` in the shader, uniform `hiXf`).
 LOD: each chunk has `userData.lods` = 3 geometries (grid stride 1/2/4) sharing the same attributes; `world.updateTerrainLod(camPos, quality.terrainLod)`
 (main loop) swaps `mesh.geometry` by camera distance (`LOD_DIST` 3/9 km). A vertical skirt around each chunk hides LOD cracks
 (on the map border it reaches the flat ground ring at `GROUND_Y` = 560 m, which has a hole under the map: no overdraw).
@@ -26,7 +39,19 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
 - `ctx.js` – shared `ctx` object (see comments there). Everything talks through it.
 - `main.js` – renderer, boot, menu, modes, main loop. **Integration file – only the lead edits it.**
 - `world.js` – terrain data, `heightAt(x,z)`, `ll2world(lat,lon)`, places, `RUNWAY {a,b,width,elev,hdg,length}`.
-- `sky.js` – fog, lights, sky dome, clouds. `SUN_DIR` = direction towards the sun.
+- `sky.js` – fog, lights, sky dome, clouds. `SUN_DIR` = direction towards the sun. Aerial perspective `atmApply` (ATMOS_GLSL,
+  used by every material): low haze layer (preset `beta` / `base` / `scale`) + a molecular Rayleigh term (sea-level β 5.8 / 13.5 /
+  33.1 e-6 /m, 8 km scale height, strength = preset `ray` → `atmShape.z`; Midday 1, Golden hour 0.8, Dusk / Blue hour 0): distant
+  ridges turn blue and pale also when seen from altitude.
+- `graphics.js` terrain shader – **16 texture units in use is the WebGL2 limit on Apple / ANGLE-D3D11** (15 now: base photo, hi-res
+  chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo rings):
+  anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, cover, albedo, ...})`:
+  `cover` composites streamed photos into `extAcc` / `extRem` BEFORE the baked photos, which are only sampled where `extRem > 0`.
+- `photostream.js` – streamed basemap.at orthophoto rings z15 / z16 / z17 / **z18 (0.4 m/px)** (low: one z16 ring) + Terrarium z14
+  elevation ring around the camera; all photo rings of a level share one N×N RGBA mask (channel = ring slot), so they have the
+  same N (medium 12, high 14). Rings are composited finest → coarsest with an early-out (`extRem`). GPU memory ≈ 200 MB (medium) /
+  275 MB (high); z18 tiles are ~10–25 KB (~30 tiles/s at 260 m/s low level). Debug `?psdebug` (tint: blue z15, green z16, red z17,
+  yellow z18), `?ps=0` off. Note: the z17/z18 tiles carry a small year stamp ("2025") in some fields (in the source tiles).
 - `postfx.js` (used by graphics.js) – post pipeline: shadows → scene (HDR + depth) → [cloud pass] → AO (half res, log depth,
   depth-aware blur) → dual-filter bloom → log-luma + 1×1 adapted exposure → ONE final pass (AO + bloom + sun flare + grade +
   vignette + exposure × gentle auto exposure + ACES + sRGB + dither) → SMAA / FXAA. `ctx.post` (`configure(q)`, `setSize()`,
@@ -51,7 +76,13 @@ Other modules must not assume `ctx.buildings` / trees exist during their own `in
 
 ## Performance / ctx.quality (`perf.js`)
 `perf.js` is imported by main.js before the renderer and all modules, so `ctx.quality` is ready in every `init()`.
-Levels `low | medium | high`: auto-detected (GPU name via WEBGL_debug_renderer_info, cores; never auto-high; M1 Pro → medium),
+Levels `low | medium | high`: auto-detected by `detectLevel(gpu, {cores, pixels})` from the unmasked GPU name (WEBGL_debug_renderer_info;
+ANGLE-D3D11 / Metal / Mesa / Firefox "or similar" strings), core count and physical screen pixels (unit test: tests/unit/perf.test.mjs):
+Apple Silicon → medium (≤ 4 cores → low); NVIDIA RTX ≥ xx60 (≥ xx70 on > 5.2 M px, i.e. 4K/5K) and workstation RTX → high, RTX xx50 /
+GTX 16xx / 1060–1080 / 970–980 → medium, GTX ≤ 1050 / MX / GT → low; AMD RX 6700+ / 7700+ / 9060+ → high (6700/7700 medium on 4K+),
+RX 5500–6650 / 7600 / Polaris / Vega 56/64 / 680M–890M APUs → medium, other APUs ("Radeon(TM) Graphics", Vega 3–11) → low; Intel
+Arc A7xx / B-series → high, Arc A3xx/A5xx and Xe / Arc iGPUs → medium (≤ 4 cores → low), UHD / HD / Iris Plus → low; software
+renderers and mobile GPUs → low; unknown → medium. M1 Pro → medium,
 overridable with `?q=low|medium|high`, saved in localStorage `tiroljet_quality` when the player picks one (menu `<select id="quality">`, key **P**/F3).
 
 | field | low | medium | high | meaning |
@@ -92,6 +123,12 @@ Transparent order: ground light points (traffic, airport: renderOrder −6) → 
 and the fog sea cover the lights; the airport lights also get the weather fog transmittance (fog sea, overcast deck).
 Profiler overlay: **F2** or **`** (also `?perf=1`): FPS, frame/CPU ms, renderer.info (counted over all composer passes:
 `info.autoReset` is off and reset once per frame), pixel ratio, terrain LOD counts, per-module update ms, boot timings.
+GPU profiling (headless Chrome on the real GPU, Metal): `tests/_gfx_profile.mjs <q> <outDir> <tag> [--shots] [--nofly] [--extra=tod=midday]`
+(uncapped low-level flight down the Inn valley: frame / CPU ms, calls, triangles, per-module ms; `--shots` = 5 fixed cameras, the camera
+driven through the `ctx.photo` hook so streaming follows it), `tests/_gfx_bench.mjs <q>` (synced full-frame ms with one feature off at a
+time), `tests/_gfx_ab.mjs <q> <portA> <portB>` (A/B of two servers, min of medians). M1 Pro, medium, 1800×1125: ~11–12 ms GPU in town
+views; buildings ~4 ms (cost follows their triangle count, not the pixels: swapping the near LOD for boxes or skipping facade code
+gains nothing measurable), terrain ~2.5, shadows ~1.3, AO ~0.5, bloom / SMAA ~0.3 each; CPU ~1.3 ms update + HUD 0.6.
 `ctx.perf`: `mark(name)` boot timing, `addTime(name, ms)`, `shouldYield(ms)` / `await yield()` for long init loops,
 `setQuality(level)`, `toggleOverlay()`, `holdDynRes(secs)` (call before a known hitch). Tab hidden → no rendering.
 Hitch avoidance (fast flight / quick turns): `ctx.perf.preupload(mesh)` queues a mesh whose buffers should be on the GPU before
@@ -99,13 +136,14 @@ it is first seen; `pumpPreupload()` (main loop, once per frame) uploads ≤ ~3 M
 override material into a 1×1 target (world.js: all terrain LOD geometries at boot; buildings.js: each cell one cell before its
 visibility range). shadows.js renders the cascades through a proxy scene sharing `scene.children` (three.js keeps the light
 setup per scene: rendering the main scene with light-less shadow cameras re-derived every lit material's program every frame
-→ ~1 MB garbage/frame). photostream.js uploads ≤ `maxTiles` (2/3/4) tiles per frame on top of its ms budget and centres its
+→ ~1 MB garbage/frame). photostream.js uploads ≤ `maxTiles` (2/4/5) tiles per frame on top of its ms budget and centres its
 rings on a low-passed look-ahead direction. graphics.js cumulus: full O(n log n) sort when the puff count changes.
 
 ### Combat polish (salvo lock, CCIP circle + cluster bombs, gun lead, impacts, high-G, ejection, radio)
 | feature | logic | drawing / sound |
 |---|---|---|
 | Missile salvo: X/Enter press = 1 missile at once (slot 1 = its target); held > 0.3 s sweeps the 30° cone, one lock per 0.35 s, up to 4 slots (≤ missiles), release ripples one missile per unfired slot 0.15 s apart | `weapons.js` → `ctx.salvo {holding, active, targets[{tg,t}], lockT, queue, max}`; needs `ctx.missiles.{fire(tg, force), inView, inCone, inKeep, canUse, stock}` (missiles.js). `ctx.input.onRelease(fn)` (input.js) | hud.js: numbered red diamonds 1–4 + SALVO slot bar |
+| Over-the-shoulder shot (bandit on your six: X = OTS shot): an air target (drone/fighter/ace/bomber/heli) > 100° off the nose, 0.25–4.5 km, terrain LOS, tracked 0.6 s → OTS RDY; X with no air target in the seeker cone ahead launches a missile that pulls a 60 g thrust-vectored turn (speed held ≤ 300 m/s, TVC only while the motor burns) until the bandit is < 25° off its nose, then PN (TVC limit until burn-out) | `missiles.js` updateRear() / otsReady(); `ctx.missiles.rear {tgt, t, ready}`, `ctx.missiles.otsReady()`; missile `m.ots` / `m.tvc`; weapons.js salvo slot 1 stays empty for an OTS press | missiles.js HUD: ring at the bottom centre with a caret at the bandit's clock position (top-down: 12 = nose, 6 = tail), "BANDIT n O'CLOCK [HIGH/LOW]", range, blinking OTS RDY · X; low double chirp |
 | Missile retargeting: a guided missile that loses its target (killed, decoy gone, overshoot, out of the seeker) picks a new one in its own 35° cone ≤ 4.5 km with line of sight, preferring targets no other missile chases; max 2× per missile | `missiles.js` retarget() | |
 | CCIP impact circle; **N** toggles bombs GP / CLU (cluster: opens 2.4 s before impact, 12–16 bomblets on a 105 m disc, small blasts + craters, one damage.js area blast) | `bombs.js` → `ctx.bombs.ccip {valid, p, t, onTarget, radius, mode}`, `ctx.bombs.mode/setMode/subs` | hud.js: circle draped on the terrain (dashed = CLU); bombs.js: pipper |
 | Gun lead pipper (target ≤ 1.2 km: missile lock, else nearest ≤ 25° off the nose); exact for the straight-flying rounds | `weapons.js` → `ctx.gunLead {valid, tg, aim, dist, tof, err, hitR, shoot}` | hud.js: pipper + range arc, SHOOT |
@@ -127,7 +165,7 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 
 ### Hooks on ctx
 `hudHooks` fn(hx,w,h) · `miniHooks` fn(mx,toMini) · `resetHooks` fn(mode) · `statHooks` fn()→html ·
-`targets` [{pos,vel,radius,alive,kind,hit(src)}] · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
+`targets` [{pos,vel,radius,alive,kind,hit(src)}] (civil traffic is never added) · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
 `render()` (replace for post-processing) · `onResize` [fn] · `warning()`→string · `spawnPlane(mode)` ·
 `showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet`.
 
@@ -142,3 +180,38 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 | Bomb impacts → blast.js (one call per GP impact, one per cluster pattern; legacy visuals only as fallback) | – | `bombs.js` |
 | Bomber/gunship escort waves (n % 4 == 3), Ace bandits, armoured-train boss on the Unterinntalbahn (n % 8 == 4, escapes into a tunnel), night ops (every 5th wave: ground units hidden unless flare-lit / < 1.2 km / firing), flak searchlights (8 pooled cones, nightFactor ≥ 0.35) | – | `combat.js`: `ctx.combat.{enemyAir(), waveSpec(n), isHidden(u), train, beams}`; rail polyline from `tools/build_rail.py` (OSM) |
 | Wingman "Falke 2" (Luftkampf only, loose formation, own gun/missiles, not in ctx.targets) | – | `wingman.js`: `ctx.wingman {pos, vel, alive, hp, hit(dmg), callsign, state}`; kills via `target.hit('wingman', dmg)` → kill feed ROTTE, 50 % score |
+
+### Padlock / look back (`padlock.js`, optional module, last in the list)
+| key | what | how |
+|---|---|---|
+| hold **3** | Padlock: view tracks rear bandit (`ctx.missiles.rear.tgt`) → locked target (`ctx.missiles.lock.tgt`) → nearest hostile air target ≤ 8 km (sticky while held, kept ≤ 10 km); no target = look back | cockpit: head yaw ±160°, pitch −30…+90°, ≤ 200°/s + 70 ms lag, stops at the limit (HUD "LIMIT"); past ~70° the eye moves back to the pilot's head (flight.js `cockpitEye` is 0.6 m ahead of it) and the jet model is shown (canopy, wings, fins). Chase: camera orbits the jet on the line target → jet (34 m, shortest-arc swing ≤ 260°/s, blends out only once back behind the jet) |
+| hold **4** | Look back over the left shoulder (right if the head is already turned right) | same head model / orbit |
+| drag (mouse/trackpad, button down) while 3/4 held | extra yaw / pitch offset | `pointermove` on the canvas |
+Hook: flight.js `updateCamera()` ends with `ctx.padlock?.apply(camera, dt, snap)` (both views), so frustum / LOD / photostream / shadows see
+the final camera; photo mode (no updateCamera), kill cam (combat.js) and ejection camera (effects.js) override it later in the frame.
+HUD (hudHooks): target corner brackets + range (red = bandit on the six) or an edge arrow, NOSE arrow / waterline mark, dashed horizon
+line, head-direction ring (jet top view, view wedge, target bearing dot, pitch bar) at the left edge.
+`ctx.padlock = { mode: 'off'|'padlock'|'back', tgt, yaw, pitch, limited, active, apply(), state, keys }`. Test: `tests/_padlock_check.mjs`.
+
+### Civil air traffic at LOWI (`airtraffic.js`, optional module after `airport`)
+Airliners (A320 / A321 / B737-800 / E195 proportions from ONE procedural model via instance scale; fictional liveries + call signs,
+no real airline colours/logos). Moving aircraft / parked on the apron: low 2 / 2, medium 3 / 4, high 4 / 6 (`ctx.quality.level`).
+| flow | what |
+|---|---|
+| arrival (RWY 26 only, as the real LOWI) | spline descent down the Inn valley from the east map edge (~2050 m), 3.2° glide path from ~13 km, 140 kt final, gear < 11 km, flaps by speed, flare from 15 m, touchdown 450 m past the threshold (tyre smoke via `ctx.bombs.emit`), reversers + braking (~2.3 m/s²), exit taxiway A (west end), parallel taxiway → free stand (nose-in), parked, engines off after 40 s |
+| departure | parked aircraft: push-back (tail first) → engine start → taxi → runway-holding position (\|t\| ≈ 90 m) until the runway is free, the player is not on/near it and no arrival is < 140 s out → backtrack, U-turn on the turn pad, line up, 2 m/s² roll, rotate (8.5°), climb. RWY 26: west, left climbing turn over the Mittelgebirge, out east along the valley; RWY 08 (30 %, only with no arrival active; arrivals are held meanwhile): straight out east. Removed at the map edge |
+| separation | arrival 0.4–3.5 km before touchdown with the runway occupied (other aircraft, or the player < 120 m AGL within 100 m of the centreline) → go-around (climb-out like a RWY 26 departure, then leaves). Taxiing aircraft stop behind aircraft / the player's jet on the ground (30 m corridor; a 25 s head-on stand-off ghosts through) |
+| safety rules | civil aircraft are never in `ctx.targets`; the player flying/taxiing into one (fuselage / wing / fin boxes + 3.5 m) → `ctx.crash('Collision with …')` |
+| radio | sparse `ctx.radioCaption = {text: 'Tower: …', kind: 'tower'}` (+ squelch burst), ≥ 12 s apart, only in a game with the player < 14 km from the airport (cleared to land, taxi, line up, take-off, go around) |
+Motion: every phase follows a precomputed `Path` (ground = filleted polylines on airport.js' exported layout `TAXIWAYS / F_A / F_B`, draped
+with airport.js `makeTH` (exact terrain triangles) + 0.25 m; air = centripetal Catmull-Rom) with a backward-pass speed profile (decel
+limits, lateral-acceleration limit in ground turns). Heading / γ from the path tangent, pitch = γ + AoA(v) (rotation / flare / de-rotation
+fall out), bank = atan(v·ψ'/g) ≤ 30°. Model origin = main-gear contact point (pitch pivots there).
+Rendering: 3 draw calls (+ near LOD per shadow cascade): near / far LOD `InstancedMesh` (2.4 k / 0.5 k tris, < 2.6 km / beyond, 12 slots
+each; MeshStandardMaterial + vertex colours, per-instance `iCol1/iCol2` livery and `iAnim` = gear / flaps / reverser / cabin light,
+animated in the vertex shader via vertex attribute `aAnim`; near LOD casts shadows unless quality is low) + one `THREE.Points` for nav /
+beacon / strobe / landing / taxi lights (HDR → bloom, landing lights directional, nightFactor-scaled, renderOrder −6 like the airport
+lights). All built in init() (count 0 / empty draw range) → precompile + warmDraw. CPU ≈ 0.01 ms/frame.
+`ctx.airtraffic = { flights, stands, spawnArrival({remain|frac|stand}), startDeparture(f, 26|8), goAround(f), stats(), minClearance(),
+cam (debug camera fn / {p, look}, applied in update()), timeScale }`. `?airtraffic=0` disables. Tests: `tests/_airtraffic_check.mjs`
+(clearance, full cycle, screenshots, draw calls), `tests/_at_func.mjs` (go-around, collision, quality caps), `tests/_at_perf.mjs`.

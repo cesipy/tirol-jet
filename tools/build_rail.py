@@ -9,19 +9,10 @@ import json, math, os, sys, time, urllib.parse, urllib.request
 # ---- projection + helpers: copies of build_water.py (importing it would run its whole build)
 HERE = os.path.dirname(__file__)
 CACHE = os.path.join(HERE, ".cache")
-X0, Y0, NX, NY = 2176, 1434, 5, 4
-def tile2lon(x, z): return x / 2**z * 360 - 180
-def tile2lat(y, z): return math.degrees(math.atan(math.sinh(math.pi - 2 * math.pi * y / 2**z)))
-WEST, EAST = tile2lon(X0, 12), tile2lon(X0 + NX, 12)
-NORTH, SOUTH = tile2lat(Y0, 12), tile2lat(Y0 + NY, 12)
-merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-WM = (EAST - WEST) * 111320 * math.cos(math.radians((NORTH + SOUTH) / 2))
-DM = WM * NY / NX
-def ll2w(lat, lon):
-    u = (lon - WEST) / (EAST - WEST)
-    v = (merc(NORTH) - merc(lat)) / (merc(NORTH) - merc(SOUTH))
-    return (u - 0.5) * WM, (v - 0.5) * DM
-MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mapframe import X0, Y0, NX, NY, WEST, EAST, NORTH, SOUTH, WM, DM, ll2w, tile2lon, tile2lat, merc   # extent + world frame (tools/mapframe.py)
+MIRRORS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
            "https://overpass.private.coffee/api/interpreter"]
 BB = f"{SOUTH},{WEST},{NORTH},{EAST}"
 def dp(pts, tol):

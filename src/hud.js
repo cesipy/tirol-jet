@@ -20,7 +20,7 @@ ctx.hudStyle = { font: FONT, amber: AMB, amberDim: AMB_DIM, red: RED, halo: HALO
 
 // orthophoto for the moving map, toned like an old litho print (warm, slightly darkened). Done once.
 export function setMiniImage(img) {
-  const W = 1600;
+  const W = Math.round(1600 * img.width / 4096);   // ~20 m/px (4096 px = the 5 x 4 tile map, 5376 = 7 x 6)
   miniBase.width = W; miniBase.height = Math.round(W * img.height / img.width);
   const g = miniBase.getContext('2d');
   g.drawImage(img, 0, 0, miniBase.width, miniBase.height);
@@ -502,13 +502,13 @@ function headingTape(w, hdg, plane) {
     const pl = beaconPl[i].pl, code = beaconPl[i].code;
     let d = (Math.atan2(pl.p.x - plane.pos.x, -(pl.p.z - plane.pos.z)) / DEG - hdg + 540) % 360 - 180;
     if (Math.abs(d) > span) continue;
-    const x = cx + d * PPD; hx.globalAlpha = fade(d, span);
+    const x = cx + d * PPD; hx.globalAlpha = GA * fade(d, span);
     hx.beginPath(); hx.moveTo(x - 4, y - 8); hx.lineTo(x + 4, y - 8); hx.lineTo(x, y - 2); hx.closePath();
     hx.fillStyle = RED; hx.fill();
     let free = Math.abs(d) > 8; for (let k = 0; free && k < used.length; k++) if (Math.abs(used[k] - x) <= 30) free = false;   // codes stay 30 px apart
     if (free) { used.push(x); txt(code, x, y - 11, RED); }
   }
-  hx.globalAlpha = 1;
+  hx.globalAlpha = GA;
   // ticks: phase variant of the pre-drawn window (period 10°, one device pixel per variant)
   {
     const S = HSX, M = 8, per = Math.max(1, Math.round(10 * PPD * S)), ph = ((hdg % 10) + 10) % 10, i = Math.min(per - 1, Math.floor(ph / 10 * per));
@@ -527,12 +527,12 @@ function headingTape(w, hdg, plane) {
   TF = fnt(600, 13);
   for (let a = Math.ceil((hdg - span) / 10) * 10; a <= hdg + span; a += 10) {
     const x = cx + (a - hdg) * PPD, n = ((a % 360) + 360) % 360;
-    hx.globalAlpha = fade(a - hdg, span);
+    hx.globalAlpha = GA * fade(a - hdg, span);
     const lab = CARDINAL[n];
     if (lab) { TF = fnt(800, 16); txt(lab, x, y + 27, n === 0 ? RED : AMB); TF = fnt(600, 13); }
     else txt(HDG_NUM[n / 10], x, y + 25);
   }
-  hx.globalAlpha = 1;
+  hx.globalAlpha = GA;
   // current heading: caret + box above the tape
   shape('hdgBox', cx, y, -31, -36, 31, 2, drawHdgBox);
   TF = fnt(800, 19); txt(num(mHdg, Math.round(hdg) % 360, pad3), cx, y - 13.5);
@@ -564,7 +564,7 @@ function vTape(key, x, cy, val, minor, major, ppu, side, H) {
     const kM = side < 0 ? 'lM' : 'rM', km = side < 0 ? 'lm' : 'rm', fM = side < 0 ? T_LMAJ : T_RMAJ, fm = side < 0 ? T_LMIN : T_RMIN;
     for (let v = Math.ceil((val - span) / minor) * minor; v <= val + span; v += minor) {
       if (v < 0) continue;
-      hx.globalAlpha = fade(v - val, span);
+      hx.globalAlpha = GA * fade(v - val, span);
       if (v % major === 0) tick(kM, x, cy - (v - val) * ppu, fM); else tick(km, x, cy - (v - val) * ppu, fm);
     }
   }
@@ -573,10 +573,10 @@ function vTape(key, x, cy, val, minor, major, ppu, side, H) {
     if (v < 0) continue;
     const y = cy - (v - val) * ppu;
     if (Math.abs(y - cy) <= 16) continue;
-    hx.globalAlpha = fade(v - val, span);
+    hx.globalAlpha = GA * fade(v - val, span);
     txt(numS(v), x + side * 16, y);
   }
-  hx.globalAlpha = 1;
+  hx.globalAlpha = GA;
 }
 function readout(x, cy, side, str) {
   if (side < 0) shape('rdL', x, cy, -RD_TIP - RD_W - 3, -16, 3, 16, drawRdL); else shape('rdR', x, cy, -3, -16, RD_TIP + RD_W + 3, 16, drawRdR);
@@ -590,7 +590,7 @@ const scrC = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };
 const DASH_NONE = [], DASH_LEAD = [3, 5], DASH_CLU = [7, 6], DASH_LADDER = [7, 5], DASH_RING = [2, 4], DASH_TRACK = [4, 4];   // no array per call
 const ringM = new THREE.Matrix4();
 const ringV = new THREE.Vector3();
-let gSus = 0, vigNow = 0, polishT = 0;
+let gSus = 0, vigNow = 0, polishT = 0, glassA = 1, GA = 1;   // GA: alpha of the glass symbology being drawn (1 elsewhere)
 // tunnel vision: builds up after ~1 s above 7 g, fades within ~1.5 s once the pull eases. Drawn first, under the HUD lines.
 function drawVignette(w, h, plane, game, dt) {
   const g = game.mode && plane.alive && !game.paused ? plane.gLoad || 0 : 0;
@@ -610,9 +610,9 @@ function drawGunLead(w, h) {
   const col = L.shoot ? RED : AMB, r = 21;
   if (sight.g && Math.hypot(s.x - sight.gx, s.y - sight.gy) > r + 8) {   // steering line from the gun cross
     const dx = s.x - sight.gx, dy = s.y - sight.gy, l = Math.hypot(dx, dy);
-    hx.setLineDash(DASH_LEAD); hx.globalAlpha = 0.7;
+    hx.setLineDash(DASH_LEAD); hx.globalAlpha = GA * 0.7;
     hx.beginPath(); hx.moveTo(sight.gx + dx / l * 20, sight.gy + dy / l * 20); hx.lineTo(s.x - dx / l * (r + 4), s.y - dy / l * (r + 4)); ink(1, col);
-    hx.setLineDash(DASH_NONE); hx.globalAlpha = 1;
+    hx.setLineDash(DASH_NONE); hx.globalAlpha = GA;
   }
   hx.beginPath(); hx.arc(s.x, s.y, r, 0, 7); ink(1.3, col);
   const fr = THREE.MathUtils.clamp(1 - L.dist / 1200, 0, 1);   // range left: full ring at point blank
@@ -669,7 +669,7 @@ function drawCcipRing(plane, world) {
   }
   const dashed = c.mode === 'CLU';
   if (dashed) hx.setLineDash(DASH_CLU);
-  hx.globalAlpha = 0.85; ink(1.4, col); hx.globalAlpha = 1;
+  hx.globalAlpha = GA * 0.85; ink(1.4, col); hx.globalAlpha = GA;
   if (dashed) hx.setLineDash(DASH_NONE);
 }
 function drawEjectPrompt(w, h, now) {
@@ -692,6 +692,82 @@ function drawRadioCaption(w, now) {
   hx.globalAlpha = 1;
 }
 
+// forward HUD-glass symbology (gun cross, flight-path marker, pitch ladder, tapes, readouts, gun pipper, CCIP ring), drawn
+// with globalAlpha GA: it fades out while the pilot's head is turned away from the glass (padlock.js look-back, cockpit view)
+function drawGlass(w, h, plane, game, camera, world) {
+  // boresight (gun cross)
+  const g = project(tmpV.copy(plane.pos).addScaledVector(plane.fwd, 700), scr);
+  if (!g.behind) {
+    sight.g = true; sight.gx = g.x; sight.gy = g.y;
+    shape('gun', g.x, g.y, -21, -21, 21, 21, drawGunCross);
+  }
+  // flight path marker
+  if (plane.vel.lengthSq() > 1) {
+    const f = project(tmpV.copy(plane.pos).addScaledVector(plane.vel, 3), scr);
+    if (!f.behind) {
+      sight.f = true; sight.fx = f.x; sight.fy = f.y;
+      shape('fpm', f.x, f.y, -21, -21, 21, 21, drawFpm);
+    }
+  }
+  // pitch ladder (cockpit)
+  if (game.view === 'cockpit') {
+    const pitch = Math.asin(THREE.MathUtils.clamp(plane.fwd.y, -1, 1)), roll = Math.atan2(-plane.right.y, plane.up.y);
+    const focal = (h / 2) / Math.tan(camera.fov * DEG / 2);
+    hx.save(); hx.translate(w / 2, h / 2); hx.rotate(-roll);
+    hx.font = fnt(600, 12); hx.textBaseline = 'middle';
+    for (let a = -90; a <= 90; a += 10) {
+      if (Math.abs(pitch - a * DEG) > 0.6) continue;
+      const dy = Math.tan(pitch - a * DEG) * focal, half = a === 0 ? 280 : 74, gap = a === 0 ? 40 : 28, tk = a > 0 ? 7 : -7;
+      hx.setLineDash(a < 0 ? DASH_LADDER : DASH_NONE);
+      hx.beginPath();
+      if (a === 0) { hx.moveTo(-half, dy); hx.lineTo(-gap, dy); hx.moveTo(gap, dy); hx.lineTo(half, dy); }
+      else { hx.moveTo(-gap, dy + tk); hx.lineTo(-gap, dy); hx.lineTo(-half, dy); hx.moveTo(gap, dy + tk); hx.lineTo(gap, dy); hx.lineTo(half, dy); }
+      ink(LW); hx.setLineDash(DASH_NONE);
+      if (a) { const t = numS(Math.abs(a)); hx.textAlign = 'right'; txtV(t, -half - 7, dy); hx.textAlign = 'left'; txtV(t, half + 7, dy); }
+    }
+    hx.restore(); hx.setLineDash(DASH_NONE);
+  }
+  // ---- tapes
+  const hdg = (Math.atan2(plane.fwd.x, -plane.fwd.z) / DEG + 360) % 360;
+  headingTape(w, hdg, plane);
+  const off = tapeOffset(w), H = tapeHalfH(h), cy = h / 2;
+  const air = ctx.wind ? tmpV.copy(plane.vel).sub(ctx.wind) : plane.vel;
+  const kmh = air.length() * 3.6, alt = plane.pos.y, ground = world.heightAt(plane.pos.x, plane.pos.z), agl = alt - ground;
+  // speed (left)
+  const xs = w / 2 - off;
+  vTape('spd', xs, cy, kmh, 10, 50, 1.25, -1, H);
+  if (plane.onGround === true) {   // rotation bug at ~280 km/h during the take-off roll
+    const y = cy - (280 - kmh) * 1.25;
+    if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); TF = fnt(800, 12); TA = 0; TB = 1; txt('R', xs + 13, y, RED); }
+  }
+  readout(xs, cy, 1, num(mSpd, Math.round(kmh), numS));
+  // altitude (right), with the terrain below drawn as a hatched band
+  const xa = w / 2 + off, ppa = 0.22;
+  vTape('alt', xa, cy, alt, 50, 250, ppa, 1, H);
+  const gy = cy + agl * ppa;
+  if (gy < cy + H) {
+    const top = Math.max(gy, cy - H);
+    hatch(xa - 1, top, cy + H - top, H);   // terrain band: hatching anchored at its top edge (cached sprite)
+    hx.beginPath(); hx.moveTo(xa - 4, top); hx.lineTo(xa + 16, top); ink(1.8, RED);
+  }
+  readout(xa, cy, -1, num(mAlt, Math.round(alt), numS));
+  // captions + secondary values sit above the tapes (the corners below belong to the cluster and the map)
+  TF = fnt(600, 11); TB = 0;
+  const yc = cy - H - 10, y1 = yc - 18, y2 = yc - 36;
+  TA = 2; txt('KM/H', xs - 4, yc, AMB_DIM);
+  TA = 0; txt('ALT  M', xa + 4, yc, AMB_DIM);
+  TF = fnt(600, 15);
+  const mach = typeof plane.mach === 'number' ? plane.mach : air.length() / 340;
+  TA = 2;
+  txt(num(mMach, Math.round(mach * 100), mkMach), xs - 4, y1);
+  if (typeof plane.gLoad === 'number') txt(num(mG, Math.round(plane.gLoad * 10), mkG), xs - 4, y2, Math.abs(plane.gLoad) > 7 ? RED : AMB);
+  TA = 0;
+  txt(num(mR, Math.round(agl), mkR), xa + 4, y1, agl < 150 ? RED : AMB);
+  const vs = typeof plane.vs === 'number' ? plane.vs : plane.vel.y;
+  txt(num(mVS, Math.round(vs), mkVS), xa + 4, y2);
+  if (plane.throttle > 0.9) { TA = 2; TF = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
+  if (!game.paused) { drawCcipRing(plane, world); drawGunLead(w, h); }
+}
 export function drawHUD() {
   const w = innerWidth, h = innerHeight, { plane, game, camera, world } = ctx;
   if (hudRatio() !== hudR) resizeHud();   // quality level / devicePixelRatio changed (e.g. window moved to another screen)
@@ -706,78 +782,13 @@ export function drawHUD() {
   if (game.mode && !game.paused) drawRadioCaption(w, tNow);
   if (game.mode) {
     if (plane.alive && !ejected) {
-      // boresight (gun cross)
-      const g = project(tmpV.copy(plane.pos).addScaledVector(plane.fwd, 700), scr);
-      if (!g.behind) {
-        sight.g = true; sight.gx = g.x; sight.gy = g.y;
-        shape('gun', g.x, g.y, -21, -21, 21, 21, drawGunCross);
-      }
-      // flight path marker
-      if (plane.vel.lengthSq() > 1) {
-        const f = project(tmpV.copy(plane.pos).addScaledVector(plane.vel, 3), scr);
-        if (!f.behind) {
-          sight.f = true; sight.fx = f.x; sight.fy = f.y;
-          shape('fpm', f.x, f.y, -21, -21, 21, 21, drawFpm);
-        }
-      }
-      // pitch ladder (cockpit)
-      if (game.view === 'cockpit') {
-        const pitch = Math.asin(THREE.MathUtils.clamp(plane.fwd.y, -1, 1)), roll = Math.atan2(-plane.right.y, plane.up.y);
-        const focal = (h / 2) / Math.tan(camera.fov * DEG / 2);
-        hx.save(); hx.translate(w / 2, h / 2); hx.rotate(-roll);
-        hx.font = fnt(600, 12); hx.textBaseline = 'middle';
-        for (let a = -90; a <= 90; a += 10) {
-          if (Math.abs(pitch - a * DEG) > 0.6) continue;
-          const dy = Math.tan(pitch - a * DEG) * focal, half = a === 0 ? 280 : 74, gap = a === 0 ? 40 : 28, tk = a > 0 ? 7 : -7;
-          hx.setLineDash(a < 0 ? DASH_LADDER : DASH_NONE);
-          hx.beginPath();
-          if (a === 0) { hx.moveTo(-half, dy); hx.lineTo(-gap, dy); hx.moveTo(gap, dy); hx.lineTo(half, dy); }
-          else { hx.moveTo(-gap, dy + tk); hx.lineTo(-gap, dy); hx.lineTo(-half, dy); hx.moveTo(gap, dy + tk); hx.lineTo(gap, dy); hx.lineTo(half, dy); }
-          ink(LW); hx.setLineDash(DASH_NONE);
-          if (a) { const t = numS(Math.abs(a)); hx.textAlign = 'right'; txtV(t, -half - 7, dy); hx.textAlign = 'left'; txtV(t, half + 7, dy); }
-        }
-        hx.restore(); hx.setLineDash(DASH_NONE);
-      }
-      // ---- tapes
-      const hdg = (Math.atan2(plane.fwd.x, -plane.fwd.z) / DEG + 360) % 360;
-      headingTape(w, hdg, plane);
-      const off = tapeOffset(w), H = tapeHalfH(h), cy = h / 2;
-      const air = ctx.wind ? tmpV.copy(plane.vel).sub(ctx.wind) : plane.vel;
-      const kmh = air.length() * 3.6, alt = plane.pos.y, ground = world.heightAt(plane.pos.x, plane.pos.z), agl = alt - ground;
-      // speed (left)
-      const xs = w / 2 - off;
-      vTape('spd', xs, cy, kmh, 10, 50, 1.25, -1, H);
-      if (plane.onGround === true) {   // rotation bug at ~280 km/h during the take-off roll
-        const y = cy - (280 - kmh) * 1.25;
-        if (Math.abs(y - cy) < H) { hx.beginPath(); hx.moveTo(xs + 2, y); hx.lineTo(xs + 10, y - 5); hx.lineTo(xs + 10, y + 5); hx.closePath(); hx.fillStyle = RED; hx.fill(); TF = fnt(800, 12); TA = 0; TB = 1; txt('R', xs + 13, y, RED); }
-      }
-      readout(xs, cy, 1, num(mSpd, Math.round(kmh), numS));
-      // altitude (right), with the terrain below drawn as a hatched band
-      const xa = w / 2 + off, ppa = 0.22;
-      vTape('alt', xa, cy, alt, 50, 250, ppa, 1, H);
-      const gy = cy + agl * ppa;
-      if (gy < cy + H) {
-        const top = Math.max(gy, cy - H);
-        hatch(xa - 1, top, cy + H - top, H);   // terrain band: hatching anchored at its top edge (cached sprite)
-        hx.beginPath(); hx.moveTo(xa - 4, top); hx.lineTo(xa + 16, top); ink(1.8, RED);
-      }
-      readout(xa, cy, -1, num(mAlt, Math.round(alt), numS));
-      // captions + secondary values sit above the tapes (the corners below belong to the cluster and the map)
-      TF = fnt(600, 11); TB = 0;
-      const yc = cy - H - 10, y1 = yc - 18, y2 = yc - 36;
-      TA = 2; txt('KM/H', xs - 4, yc, AMB_DIM);
-      TA = 0; txt('ALT  M', xa + 4, yc, AMB_DIM);
-      TF = fnt(600, 15);
-      const mach = typeof plane.mach === 'number' ? plane.mach : air.length() / 340;
-      TA = 2;
-      txt(num(mMach, Math.round(mach * 100), mkMach), xs - 4, y1);
-      if (typeof plane.gLoad === 'number') txt(num(mG, Math.round(plane.gLoad * 10), mkG), xs - 4, y2, Math.abs(plane.gLoad) > 7 ? RED : AMB);
-      TA = 0;
-      txt(num(mR, Math.round(agl), mkR), xa + 4, y1, agl < 150 ? RED : AMB);
-      const vs = typeof plane.vs === 'number' ? plane.vs : plane.vel.y;
-      txt(num(mVS, Math.round(vs), mkVS), xa + 4, y2);
-      if (plane.throttle > 0.9) { TA = 2; TF = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
-      if (!game.paused) { drawCcipRing(plane, world); drawGunLead(w, h); drawSalvo(w, h); drawEjectPrompt(w, h, tNow); }
+      // head turned away from the HUD glass (padlock / look-back, cockpit only): the glass symbology fades out; target
+      // markers (salvo), the EJECT prompt, hooks (missiles.js rear-bandit cue etc.), messages and the map stay
+      const yaw = game.view === 'cockpit' ? Math.abs(ctx.padlock?.yaw || 0) : 0;
+      glassA += (1 - THREE.MathUtils.smoothstep(yaw, 0.4, 0.6) - glassA) * (1 - Math.exp(-pdt * 10));
+      if (glassA > 0.995) glassA = 1;
+      if (glassA > 0.01) { GA = glassA; hx.globalAlpha = GA; drawGlass(w, h, plane, game, camera, world); GA = 1; hx.globalAlpha = 1; }
+      if (!game.paused) { drawSalvo(w, h); drawEjectPrompt(w, h, tNow); }
     }
     TB = 0;
   }

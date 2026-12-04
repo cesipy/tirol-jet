@@ -669,6 +669,7 @@ export function updateCamera(dt, snap) {
   if (ctx.game.view === 'cockpit') {
     camera.position.copy(_ct.copy(cockpitEye).applyQuaternion(plane.q).add(plane.pos));
     camera.quaternion.copy(plane.q).multiply(_sq);
+    ctx.padlock?.apply(camera, dt, snap);   // padlock.js: head turn (padlock / look back)
     return;
   }
   const target = _ct.copy(camOff).applyQuaternion(plane.q).add(plane.pos);
@@ -681,6 +682,7 @@ export function updateCamera(dt, snap) {
   }
   camera.position.copy(basePos);
   camera.quaternion.copy(baseQ).multiply(_sq);
+  ctx.padlock?.apply(camera, dt, snap);   // padlock.js: target-lock orbit / look back
 }
 export function setView(v) { ctx.game.view = v; jet.visible = v === 'chase' && plane.alive; }
 export function updateJetModel(dt) {

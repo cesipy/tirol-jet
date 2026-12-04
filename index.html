@@ -336,7 +336,7 @@
 <div id="msg"></div>
 <div id="warn"></div>
 <canvas id="minimap" width="432" height="432"></canvas>
-<div id="credits">Orthophoto © basemap.at (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
+<div id="credits">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
   <div class="home">
@@ -420,6 +420,8 @@
           <h3>View &amp; system</h3>
           <table>
             <tr><td><kbd>C</kbd> <span class="sep">·</span> <kbd>H</kbd></td><td>Chase / cockpit view · HUD on / off</td></tr>
+            <tr><td><kbd>3</kbd> <em>hold</em></td><td>Padlock – view tracks the bandit on your six / locked target / nearest bandit ≤ 8 km <em>(cockpit: head turn ±160°; chase: camera orbits so jet and bandit are in frame; no target = look back)</em></td></tr>
+            <tr><td><kbd>4</kbd> <em>hold</em></td><td>Look back over the shoulder <em>(while 3 / 4 is held: drag the mouse to look around)</em></td></tr>
             <tr><td><kbd>O</kbd></td><td>Photo mode <em>(orbit camera, Enter saves a PNG)</em></td></tr>
             <tr><td><kbd>T</kbd></td><td>Time of day</td></tr>
             <tr><td><kbd>.</kbd> / <kbd>F4</kbd></td><td>Weather: Klar · Inversion · Föhn · Schneefall · Gewitter</td></tr>
@@ -432,7 +434,7 @@
           <h3>Weapons</h3>
           <table>
             <tr><td><kbd>Space</kbd></td><td>Cannon <em>(lead pipper inside 1.2 km: put the gun cross on it)</em></td></tr>
-            <tr><td><kbd>X</kbd> <span class="sep">or</span> <kbd>Enter</kbd></td><td>Missile <em>(homes when locked)</em> · hold to lock up to 3 more targets, release = salvo</td></tr>
+            <tr><td><kbd>X</kbd> <span class="sep">or</span> <kbd>Enter</kbd></td><td>Missile <em>(homes when locked)</em> · hold to lock up to 3 more targets, release = salvo · bandit on your six: X = over-the-shoulder shot</td></tr>
             <tr><td><kbd>V</kbd> <span class="sep">·</span> <kbd>N</kbd></td><td>Drop bomb (6 on board) on the red target sites · bomb type GP / cluster</td></tr>
             <tr><td><kbd>Tab</kbd> <span class="sep">·</span> <kbd>⇧</kbd><kbd>Tab</kbd></td><td>Next / previous target</td></tr>
             <tr><td><kbd>Y</kbd></td><td>Target nearest the gun cross</td></tr>
@@ -484,7 +486,9 @@
 <link rel="preload" href="data/img/ortho.jpg" as="image">
 <script>
   window.ORTHO = 'data/img/ortho.jpg';
-  window.HIRES = [[0, 1, "data/img/hires_2176_1435.jpg"], [0, 2, "data/img/hires_2176_1436.jpg"], [1, 1, "data/img/hires_2177_1435.jpg"], [1, 2, "data/img/hires_2177_1436.jpg"], [2, 1, "data/img/hires_2178_1435.jpg"], [2, 2, "data/img/hires_2178_1436.jpg"], [3, 1, "data/img/hires_2179_1435.jpg"], [3, 2, "data/img/hires_2179_1436.jpg"]].map(([cx, cy, src]) => ({ cx, cy, img: src }));
+  // hi-res chunk photos per z12 tile (tx, ty); chunk index = tile - the terrain grid's first tile (TERRAIN.tx0 / ty0)
+  window.HIRES = [[2176, 1435], [2176, 1436], [2177, 1435], [2177, 1436], [2178, 1435], [2178, 1436], [2179, 1435], [2179, 1436]]
+    .map(([tx, ty]) => ({ cx: tx - (TERRAIN.tx0 ?? 2176), cy: ty - (TERRAIN.ty0 ?? 1434), img: `data/img/hires_${tx}_${ty}.jpg` }));
 </script>
 <script src="data/buildings.js"></script>
 <script src="data/forest.js"></script>

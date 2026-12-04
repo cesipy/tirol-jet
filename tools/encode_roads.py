@@ -17,23 +17,13 @@ classes: 0 motorway 1 trunk 2 primary 3 secondary 4 tertiary 5 unclassified 6 re
 import json, math, os, struct, time, urllib.parse, urllib.request
 
 HERE = os.path.dirname(__file__)
-OUT = os.path.join(HERE, "..", "data")
+OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
 CACHE = os.path.join(HERE, ".cache")
-X0, Y0, NX, NY = 2176, 1434, 5, 4
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mapframe import X0, Y0, NX, NY, WEST, EAST, NORTH, SOUTH, WM, DM, ll2w, tile2lon, tile2lat, merc   # extent + world frame (tools/mapframe.py)
 
-def tile2lon(x, z): return x / 2**z * 360 - 180
-def tile2lat(y, z): return math.degrees(math.atan(math.sinh(math.pi - 2 * math.pi * y / 2**z)))
-WEST, EAST = tile2lon(X0, 12), tile2lon(X0 + NX, 12)
-NORTH, SOUTH = tile2lat(Y0, 12), tile2lat(Y0 + NY, 12)
-merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-WM = (EAST - WEST) * 111320 * math.cos(math.radians((NORTH + SOUTH) / 2))
-DM = WM * NY / NX
-def ll2w(lat, lon):
-    u = (lon - WEST) / (EAST - WEST)
-    v = (merc(NORTH) - merc(lat)) / (merc(NORTH) - merc(SOUTH))
-    return (u - 0.5) * WM, (v - 0.5) * DM
-
-MIRRORS = ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+MIRRORS = ["https://overpass-api.de/api/interpreter", "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
            "https://overpass.private.coffee/api/interpreter"]
 BB = f"{SOUTH},{WEST},{NORTH},{EAST}"
 HW = "motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link|unclassified|residential|living_street"
@@ -49,7 +39,7 @@ def overpass():
     p = os.path.join(CACHE, "roads.json")
     if os.path.exists(p): return json.load(open(p))["elements"]
     delay = 5
-    for attempt in range(9):
+    for attempt in range(40):
         url = MIRRORS[attempt % len(MIRRORS)]
         try:
             req = urllib.request.Request(url, data=urllib.parse.urlencode({"data": QUERY}).encode(),
@@ -61,7 +51,7 @@ def overpass():
             print("overpass", len(els), "elements via", url)
             return els
         except Exception as ex:
-            print("retry", attempt, url, ex); time.sleep(delay); delay = min(delay * 2, 60)
+            print("retry", attempt, url, ex); time.sleep(delay); delay = min(delay * 2, 240)
     raise SystemExit("overpass failed")
 
 ROAD = {"motorway": 0, "trunk": 1, "primary": 2, "secondary": 3, "tertiary": 4, "unclassified": 5, "residential": 6, "living_street": 7}

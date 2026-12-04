@@ -1,6 +1,7 @@
 // Lock-on homing missiles, target drones that drop flares, smoke trails and explosions.
 // Optional module (auto-loaded by main.js): export init() + update(dt, now).
-// Keys: X / Enter = fire missile, Tab / Shift+Tab = next / previous target, Y = target nearest the gun cross.
+// Keys: X / Enter = fire missile (no lock ahead + bandit on the six = over-the-shoulder shot), Tab / Shift+Tab = next /
+// previous target, Y = target nearest the gun cross.
 import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
@@ -14,6 +15,15 @@ const GIMBAL_COS = Math.cos(65 * DEG), DECOY_P = 0.11, DECOY_COS = Math.cos(30 *
 // searches its own seeker cone for a new one: ≤ RETGT_RANGE, terrain line of sight, not already chased by another of our
 // missiles (unless nothing else is left), not a flare; at most RETGT_MAX times per missile, and only with enough life + speed
 const RETGT_COS = Math.cos(35 * DEG), RETGT_RANGE = 4500, RETGT_MAX = 2, RETGT_SCAN = 0.1, RETGT_MIN_LIFE = 2, RETGT_MIN_V = 250;
+// over-the-shoulder (OTS) shot at a bandit behind the jet (IRIS-T style lock-on-after-launch): the jet's sensors (MAWS /
+// datalink) track an air target in the rear hemisphere (> REAR_ANG off the nose, REAR_MIN..REAR_MAX m, terrain LOS) for
+// REAR_TRACK s -> "OTS RDY"; X then launches a missile that pulls a thrust-vectored turn (≤ OTS_ACC while the motor burns,
+// aerodynamic MAX_ACC after burn-out) back towards the bandit and switches to normal proportional navigation once the bandit
+// is within OTS_CAPT of its nose. While turning, the motor's energy goes into the turn (induced drag): speed ≤ OTS_VMAX,
+// so the turn stays tight (60 g at 300 m/s ≈ 2 rad/s, ~1.6 s for a dead-six shot).
+const REAR_COS = Math.cos(100 * DEG), REAR_MIN = 250, REAR_MAX = 4500, REAR_TRACK = 0.6;
+const REAR_KIND = { drone: true, fighter: true, ace: true, bomber: true, heli: true };   // air targets (missiles.js drones + combat.js)
+const OTS_ACC = 60 * 9.81, OTS_CAPT = Math.cos(25 * DEG), OTS_VMAX = 300;
 const FLARE_MAX = 6, FLARE_REGEN = 30, REJOIN_T = 8;   // drone flare supply, seconds per recharged flare
 const PYLON = [new V3(-4.6, -0.5, 2.6), new V3(4.6, -0.5, 2.6)];
 // debug/test only: ?msltest#free parks a drone in front of the plane and auto-fires two missiles;
@@ -42,6 +52,7 @@ let stock = MAX_STOCK, reloadT = 0, fireCd = 0, side = 0, kills = 0, simT = 0, p
 const railCd = [0, 0];
 const lock = { tgt: null, t: 0, locked: false, manual: false, lockedT: 0, vis: false };
 let scanT = 0;
+const rear = { tgt: null, t: 0, ready: false, toneT: 0, scanT: 0 };   // bandit in the rear hemisphere (OTS shot)
 
 // =====================================================================
 // Particle system: one THREE.Points ring buffer for smoke trails, fireballs, flare sparks.
@@ -356,6 +367,11 @@ function fire(tg = null, force = false) {
   m.dir.copy(plane.fwd);
   m.alive = true; m.t = 0; m.lit = false; m.noticed = false; m.trailT = 0;
   m.target = tg && tg.alive ? tg : lock.locked && lock.tgt && lock.tgt.alive ? lock.tgt : null;
+  m.ots = m.tvc = false;
+  if (!tg && otsReady()) {   // bandit on our six and no air target locked ahead: over-the-shoulder shot
+    m.target = rear.tgt; m.ots = m.tvc = true;
+    tlog('OTS launch', rear.tgt.kind, rear.tgt.pos.distanceTo(plane.pos).toFixed(0));
+  }
   m.guided = !!m.target; m.retgt = 0; m.scanT = 0;
   m.lastEmit.copy(m.pos); m.prev.copy(m.pos);
   m.g.position.copy(m.pos); m.g.quaternion.copy(plane.q); m.g.visible = true; m.g.userData.glow.visible = false; m.flare.visible = false;
@@ -431,20 +447,28 @@ function updateMissile(m, dt) {
     const tg = m.target;
     _a.set(0, 0, 0);
     if (tg) {
-      if (!tg.alive) m.target = null;
+      if (!tg.alive) { m.target = null; m.ots = false; }
       else {
         const r = _b.copy(tg.pos).sub(m.pos), dist = r.length();
         const vr = _c.copy(tg.vel).sub(m.vel);
         const vc = -r.dot(vr) / dist;
-        if (r.dot(dir) / dist < GIMBAL_COS || (vc < 0 && dist > 60)) m.target = null;   // target left the seeker / overshot
+        if (m.ots && r.dot(dir) / dist < OTS_CAPT) {
+          // over the shoulder: thrust-vectored max-g turn towards the line of sight (no seeker gimbal / overshoot check yet)
+          _a.copy(r).divideScalar(dist).addScaledVector(dir, -r.dot(dir) / dist);
+          if (_a.lengthSq() < 1e-6) _a.copy(ctx.plane.up);   // bandit exactly behind the missile: pull "up" relative to the jet
+          speed = Math.min(speed, OTS_VMAX);
+          _a.setLength((m.t < BOOST_T ? OTS_ACC : MAX_ACC) * Math.min(1, speed / 220));
+          if (m.t > LIFE * 0.6) m.ots = false;   // turn never completed: let the normal seeker logic give up
+        } else if (r.dot(dir) / dist < GIMBAL_COS || (vc < 0 && dist > 60)) m.target = null;   // target left the seeker / overshot
         else {
           const om = _d.copy(r).cross(vr).divideScalar(dist * dist);
           r.divideScalar(dist);
           _a.copy(om).cross(r).multiplyScalar(PN_N * vc);
           _a.addScaledVector(dir, -_a.dot(dir));                       // lateral only
           _a.y += 9.81 * 0.8;                                           // gravity compensation
-          const lim = MAX_ACC * Math.min(1, speed / 350), al = _a.length();
+          const lim = (m.tvc && m.t < BOOST_T ? OTS_ACC : MAX_ACC) * Math.min(1, speed / 350), al = _a.length();   // TVC while the motor burns (OTS)
           if (al > lim) _a.multiplyScalar(lim / al);
+          if (m.ots) { m.ots = false; tlog('OTS captured', dist.toFixed(0)); }
         }
       }
     }
@@ -1141,6 +1165,40 @@ function updateLock(dt) {
   }
 }
 
+// an OTS shot takes priority unless an air target ahead is in the seeker cone (locking or locked); a balloon / ground lock
+// never beats a bandit behind
+function otsReady() {
+  return rear.ready && !!rear.tgt?.alive && !(lock.vis && lock.tgt?.alive && REAR_KIND[lock.tgt.kind]);
+}
+// bandit on our six: the closest air target in the rear hemisphere, in range and terrain line of sight
+function updateRear(dt) {
+  const { plane } = ctx;
+  if ((rear.scanT -= dt) <= 0) {
+    rear.scanT = 0.1;
+    let best = null, bd = REAR_MAX;
+    for (const tg of ctx.targets) {
+      if (!tg.alive || !REAR_KIND[tg.kind]) continue;
+      const r = _a.copy(tg.pos).sub(plane.pos), d = r.length();
+      if (d < REAR_MIN || d > bd || r.dot(plane.fwd) / d > REAR_COS) continue;
+      if (!losClear(plane.pos, tg.pos, d)) continue;
+      best = tg; bd = d;
+    }
+    if (best !== rear.tgt) { rear.tgt = best; rear.t = 0; rear.ready = false; }
+  }
+  if (rear.tgt && !rear.tgt.alive) { rear.tgt = null; rear.ready = false; }
+  if (!rear.tgt) return;
+  rear.t += dt;
+  if (!rear.ready && rear.t >= REAR_TRACK) {
+    rear.ready = true;
+    if (otsReady()) ctx.showMsg?.('<span style="font-size:22px">Bandit on your six – <b>X</b> = over-the-shoulder shot</span>', 1.6);
+  }
+  // low double chirp while a rear shot is available and nothing is locked ahead (the front lock tone has priority)
+  if (otsReady() && !lock.tgt && stock > 0 && (rear.toneT -= dt) <= 0) {
+    ctx.audio.tone(520, 520, 0.05, 0.035, 'square'); ctx.audio.tone(430, 430, 0.05, 0.03, 'square');
+    rear.toneT = 0.9;
+  }
+}
+
 // =====================================================================
 // HUD + minimap
 // =====================================================================
@@ -1244,6 +1302,28 @@ function drawHud(hx, w, h) {
       text2(hx, `${(d / 1000).toFixed(1)} KM`, x - dx * 26, y - dy * 26 + 4, col);
     }
   }
+  // bandit on our six: red caret at the bottom of the HUD showing its clock position + range, OTS cue
+  if (rear.tgt) {
+    const r = _a.copy(rear.tgt.pos).sub(plane.pos), d = r.length();
+    // clock face seen from above: 12 = nose (up on the HUD), 3 = right wing, 6 = tail (down). The caret is drawn at +y
+    // (6 o'clock) and rotated by ang: screen (−R·sin ang, R·cos ang) = R·(rx, −fx)/|…|, i.e. right of the ring for a bandit right
+    const rx = r.dot(plane.right), fx = r.dot(plane.fwd), el = Math.asin(THREE.MathUtils.clamp(r.dot(plane.up) / d, -1, 1));
+    const ang = Math.atan2(-rx, -fx);
+    const clock = ((Math.round(Math.atan2(rx, fx) / (Math.PI / 6)) + 12) % 12) || 12;
+    // bottom centre right of the flight-path marker / MSL status line (they own w/2)
+    const cx = w / 2 + 175, cy = h - 150, R = 30, ready = otsReady() && stock > 0;
+    const col = ready ? HS.red : HS.amber, blink = Math.floor(performance.now() / 250) % 2;
+    hx.globalAlpha = 0.85; hx.beginPath(); hx.arc(cx, cy, R, 0, 7); stroke2(hx, HS.dim, 1.2);
+    hx.beginPath(); hx.moveTo(cx, cy - 8); hx.lineTo(cx, cy + 6); hx.moveTo(cx - 8, cy); hx.lineTo(cx + 8, cy); hx.moveTo(cx - 4, cy + 6); hx.lineTo(cx + 4, cy + 6);
+    stroke2(hx, HS.dim, 1.2); hx.globalAlpha = 1;   // own jet, nose up
+    hx.save(); hx.translate(cx, cy); hx.rotate(ang);
+    hx.beginPath(); hx.moveTo(0, R + 12); hx.lineTo(-8, R - 2); hx.lineTo(8, R - 2); hx.closePath(); fill2(hx, col); hx.restore();
+    hx.font = `800 14px ${HS.font}`;
+    text2(hx, `BANDIT ${clock} O'CLOCK${el > 0.35 ? ' HIGH' : el < -0.35 ? ' LOW' : ''}`, cx, cy + R + 30, col);
+    hx.font = `700 12px ${HS.font}`;
+    text2(hx, `${(d / 1000).toFixed(1)} KM`, cx, cy + R + 45, col);
+    if (ready && blink) { hx.font = `800 15px ${HS.font}`; text2(hx, 'OTS RDY · X', cx, cy - R - 10, HS.red); }
+  }
   // own missiles in flight
   for (const m of missiles) {
     if (!m.alive) continue;
@@ -1322,7 +1402,7 @@ function attachRails() {
   for (let i = 0; i < 2; i++) { if (rails[i].parent !== ctx.jet) ctx.jet.add(rails[i]); }
 }
 function resetAll(mode) {
-  stock = MAX_STOCK; reloadT = 0; fireCd = 0; kills = 0; testT = 0; dropLock(false);
+  stock = MAX_STOCK; reloadT = 0; fireCd = 0; kills = 0; testT = 0; dropLock(false); rear.tgt = null; rear.ready = false; rear.t = 0;
   for (const m of missiles) { m.alive = false; m.g.visible = false; m.flare.visible = false; }
   for (const f of flares) f.alive = false;
   for (const s of fxSprites) s.sp.visible = false;
@@ -1338,7 +1418,7 @@ export async function init() {
   for (let i = 0; i < 16; i++) {
     const g = buildMissileMesh(false); g.visible = false; msGroup.add(g);
     const fl = new THREE.Sprite(flareMat); fl.visible = false; msGroup.add(fl);
-    missiles.push({ g, flare: fl, alive: false, pos: new V3(), vel: new V3(), dir: new V3(), prev: new V3(), lastEmit: new V3(), t: 0, target: null });
+    missiles.push({ g, flare: fl, alive: false, pos: new V3(), vel: new V3(), dir: new V3(), prev: new V3(), lastEmit: new V3(), t: 0, target: null, ots: false, tvc: false });
   }
   for (let i = 0; i < 2; i++) { const r = buildMissileMesh(true); r.position.copy(PYLON[i]); rails.push(r); }
   attachRails();
@@ -1368,10 +1448,10 @@ export async function init() {
     return `<span class="k">MSL</span>${stock}/${MAX_STOCK} ${lock.locked ? `<b style="color:${HS.red}">LOCK</b>` : lock.tgt ? `<b style="color:${HS.amber}">${lock.vis ? '…' : 'SEL'}</b>` : ''}`;
   });
   ctx.statHooks.push(() => ctx.game.mode === 'free' || ctx.game.mode === 'combat' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
-  ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock,
+  ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock, rear,
     // salvo lock (weapons.js): targets in view, seeker cone tests, rails
     inView: () => tlist, inCone: tg => seekerCos(tg) >= SEEK_COS, inKeep: tg => seekerCos(tg) >= KEEP_COS, canUse,
-    get stock() { return stock; }, max: MAX_STOCK, ai: { log: aiLog, stats: aiStats, names: AI_NAME, tracers, attackers: () => nAtk } };   // debug handle
+    otsReady, get stock() { return stock; }, max: MAX_STOCK, ai: { log: aiLog, stats: aiStats, names: AI_NAME, tracers, attackers: () => nAtk } };   // debug handle
 }
 
 export function update(dt, now) {
@@ -1402,7 +1482,8 @@ function sim(dt) {
   if (stock < MAX_STOCK && (reloadT += dt) >= RELOAD_T) { stock++; reloadT = 0; ctx.audio.tone(900, 1100, 0.05, 0.05, 'square'); }
   if (stock >= MAX_STOCK) reloadT = 0;
 
-  if (canUse()) updateLock(dt); else if (lock.tgt) dropLock(false);
+  if (canUse()) { updateLock(dt); updateRear(dt); }
+  else { if (lock.tgt) dropLock(false); rear.tgt = null; rear.ready = false; }
   // smoke drifts with the air mass (environment.js sets ctx.wind), slowly smoothed so old trails don't jump
   const uw = pMat.uniforms.uWind.value, kw = 1 - Math.exp(-dt / 6), wd = ctx.wind;
   uw.x += ((wd ? wd.x * 0.85 : 0) + 1.2 - uw.x) * kw; uw.y += ((wd ? wd.y * 0.5 : 0) + 0.6 - uw.y) * kw; uw.z += ((wd ? wd.z * 0.85 : 0) + 0.6 - uw.z) * kw;

@@ -139,7 +139,7 @@ function initVeg() {
   try {
     const img = ctx.orthoImg;
     if (img?.width) {
-      PW = 512; PH = Math.round(512 * img.height / img.width);
+      PW = Math.round(512 * ctx.world.WM / 33190); PH = Math.round(PW * img.height / img.width);   // ~65 m/px
       const c = document.createElement('canvas'); c.width = PW; c.height = PH;
       const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(img, 0, 0, PW, PH);
       photo = g.getImageData(0, 0, PW, PH).data;

@@ -30,22 +30,13 @@ OUTPUT FORMAT  window.BUILDINGS = {n, v: 2, data: '<base64>', ext: '<base64>'}
 import base64, json, math, os, struct, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(HERE, "..", "data")
+OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
 CACHE = os.path.join(HERE, ".cache")
 
 # ---- world frame: identical to build_extras.py ll2w
-X0, Y0, NX, NY = 2176, 1434, 5, 4
-def tile2lon(x, z): return x / 2**z * 360 - 180
-def tile2lat(y, z): return math.degrees(math.atan(math.sinh(math.pi - 2 * math.pi * y / 2**z)))
-WEST, EAST = tile2lon(X0, 12), tile2lon(X0 + NX, 12)
-NORTH, SOUTH = tile2lat(Y0, 12), tile2lat(Y0 + NY, 12)
-merc = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
-WM = (EAST - WEST) * 111320 * math.cos(math.radians((NORTH + SOUTH) / 2))
-DM = WM * NY / NX
-def ll2w(lat, lon):
-    u = (lon - WEST) / (EAST - WEST)
-    v = (merc(NORTH) - merc(lat)) / (merc(NORTH) - merc(SOUTH))
-    return (u - 0.5) * WM, (v - 0.5) * DM
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from mapframe import X0, Y0, NX, NY, WEST, EAST, NORTH, SOUTH, WM, DM, ll2w, tile2lon, tile2lat, merc   # extent + world frame (tools/mapframe.py)
 
 TYPES = {"house": 0, "detached": 0, "residential": 0, "semidetached_house": 0, "terrace": 0, "cabin": 0, "bungalow": 0,
          "farm": 3, "barn": 3, "farm_auxiliary": 3, "cowshed": 3, "stable": 3, "sty": 3,
@@ -122,6 +113,7 @@ for el in els:
     pts = [ll2w(p["lat"], p["lon"]) for p in g]
     if pts[0] == pts[-1] or math.dist(pts[0], pts[-1]) < 0.01: pts = pts[:-1]
     if len(pts) < 3 or len(pts) > 250: continue
+    if any(abs(x) > WM / 2 + 60 or abs(z) > DM / 2 + 60 for x, z in pts): continue   # outside the map (edge-straddling ok)
     area = abs(sum(pts[k][0] * pts[(k + 1) % len(pts)][1] - pts[(k + 1) % len(pts)][0] * pts[k][1] for k in range(len(pts)))) / 2
     if area < 6: continue
     t = el.get("tags", {})

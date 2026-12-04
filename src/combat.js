@@ -127,7 +127,8 @@ const BOMBER_LEGS = [
   { name: 'Stubaier Alpen', site: 'Gleirschtal', pts: [[-15000, 9500], [-8702, -11018], [-13500, -12300]] },
 ];
 // Armoured train: the real Unterinntalbahn (OSM railway=rail usage=main, tools/build_rail.py), the remote stretch east of
-// Fritzens: from the east map edge (x 16.9 km) westwards to the short tunnel / gallery at x 11.4 km (escape point, before
+// Fritzens: from x 16.9 km (the east edge of the original 5 x 4 tile map; since the 2026-12 extension the map reaches x 23 km,
+// so the train now appears in the open near Terfens / Vomp - extending the line east would run it past Schwaz) westwards to the short tunnel / gallery at x 11.4 km (escape point, before
 // Fritzens / Wattens). This part lies outside the building data bbox and >= 1.6 km from every town in world.places.
 // Points from east to west, ~150 m spacing; the last point is the tunnel portal.
 const TRAIN_LINE = [16948,-6971,16867,-6845,16786,-6718,16705,-6592,16625,-6465,16544,-6339,16463,-6213,16382,-6086,16302,-5960,16221,-5833,16140,-5707,16059,-5581,15979,-5454,15898,-5328,15817,-5201,15737,-5075,15642,-4959,15528,-4863,15397,-4791,15254,-4748,15106,-4731,14957,-4747,14807,-4762,14658,-4777,14509,-4789,14359,-4778,14215,-4738,14070,-4698,13926,-4657,13782,-4617,13637,-4577,13493,-4536,13348,-4496,13204,-4455,13059,-4415,12916,-4370,12778,-4311,12649,-4236,12525,-4151,12404,-4063,12283,-3974,12162,-3886,12041,-3797,11920,-3709,11799,-3620,11677,-3532,11543,-3465,11425,-3401];
@@ -746,11 +747,13 @@ function spawnFighter(wave, boss, kind = 'fighter', escort = null) {
   const P = ctx.plane, w = ctx.world;
   // come in from the Karwendel (north) or from the east / south-east, ~11 km from the player, inside the map
   const m = 3500, fromNorth = Math.random() < 0.65 || boss;
+  const cx = w.CORE?.hx ?? w.WM / 2, cz = w.CORE?.hz ?? w.DM / 2;
   let x, z;
   if (escort) { _a.set(-escort.fdir.z, 0, escort.fdir.x); const sd = (escort.slotN = (escort.slotN || 0) + 1) % 2 ? 1 : -1; x = escort.pos.x - escort.fdir.x * 500 + _a.x * 450 * sd; z = escort.pos.z - escort.fdir.z * 500 + _a.z * 450 * sd; }
   else if (boss) { x = boss.x + rnd(-2500, 2500); z = boss.z + rnd(-2500, 2500); }
-  else if (fromNorth) { x = clamp(P.pos.x + rnd(-6000, 6000), -w.WM / 2 + m, w.WM / 2 - m); z = -w.DM / 2 + m + rnd(0, 1500); }
-  else { x = w.WM / 2 - m - rnd(0, 1500); z = clamp(P.pos.z + rnd(-5000, 5000), -w.DM / 2 + m, w.DM / 2 - m); }
+  // (spawn box = the original 33 x 27 km map, world.CORE, so the distances stay as tuned on the larger map)
+  else if (fromNorth) { x = clamp(P.pos.x + rnd(-6000, 6000), -cx + m, cx - m); z = -cz + m + rnd(0, 1500); }
+  else { x = cx - m - rnd(0, 1500); z = clamp(P.pos.z + rnd(-5000, 5000), -cz + m, cz - m); }
   u.idx = ++S.unitN[kind];
   activate(u, wave);
   u.pos.set(x, escort ? escort.pos.y + 300 : Math.max(w.heightAt(x, z) + 1400, 2900 + rnd(0, 800)), z);

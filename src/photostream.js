@@ -1,16 +1,19 @@
 // Live photo + elevation streaming around the camera ("virtual texture light"), optional module (auto-loaded by main.js).
 //
-//  · Photo clipmap rings: up to 3 rings of basemap.at orthophoto tiles (CC BY 4.0, same source as the baked ORTHO/HIRES, so
-//    colours match), e.g. z15 (3.2 m/px) / z16 (1.6 m/px) / z17 (0.8 m/px). Each ring is one GPU texture of N×N tiles
+//  · Photo clipmap rings: up to 4 rings of basemap.at orthophoto tiles (CC BY 4.0, same source as the baked ORTHO/HIRES, so
+//    colours match), e.g. z15 (3.2 m/px) / z16 (1.6 m/px) / z17 (0.8 m/px) / z18 (0.4 m/px: the 30 cm orthophoto - cars, road
+//    markings, single trees when flying low or sitting on the runway). Each ring is one GPU texture of N×N tiles
 //    (256 px each) with TOROIDAL addressing: tile (tx,ty) lives in slot (tx mod N, ty mod N), so moving the window by one
 //    tile only replaces one row/column. The texture is sampled with REPEAT wrapping at uv = tile/N (continuous -> correct
 //    derivatives, no seam at the wrap). Mipmaps are rebuilt per uploaded tile by GPU blits (tiles are 2^k aligned, so a
 //    tile's mip chain never depends on its neighbours). Levels 0..8, the shader fades a ring out before it would need
 //    mip ≥ 6 (where neighbouring, possibly stale, slots could bleed in).
-//  · Per ring a tiny N×N RGBA mask texture (linear filtered, repeat): R = slot holds the right tile (0/1),
-//    G = soft weight (window-edge ramp × 0.5 s fade-in). Shader weight = clamp((R-0.75)*4) * G: never shows a stale or
-//    missing slot, ramps smoothly over ≥ ¼ tile towards missing tiles, the window edge and new tiles. Coarser ring /
-//    baked photo underneath, so nothing pops.
+//  · One shared N×N RGBA mask texture for all photo rings (linear filtered, repeat; channel k = ring slot k, so every photo
+//    ring of a level has the same N): 0 = slot does not hold the right tile, else 0.5 + 0.5 × soft weight (window-edge ramp
+//    × 0.5 s fade-in). Shader weight = clamp((m - 0.5) * 2): bilinear filtering towards a missing slot reaches 0 at the slot
+//    border, so it never shows a stale or missing slot, and ramps smoothly towards missing tiles, the window edge and new
+//    tiles. Coarser ring / baked photo underneath, so nothing pops. (One sampler for all masks: the terrain shader is at the
+//    16 texture-unit limit of WebGL2 on Apple / ANGLE-D3D11; the elevation ring keeps its own R/G mask, see psMaskW.)
 //  · Elevation ring: AWS Terrarium z14 PNGs (~6.5 m/px, source in Austria = 10 m OGD DEM) decoded in a Worker to Float32,
 //    stored in an R32F toroidal texture. The terrain shader takes central differences (offset = max(1 texel, pixel
 //    footprint) -> no normal aliasing) for a crisp lighting normal, blended to the vertex normal by footprint and validity.
@@ -29,48 +32,54 @@ const PHOTO_URL = (z, x, y) => `https://mapsneu.wien.gv.at/basemap/bmaporthofoto
 const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const TS = 256;                 // tile size (px)
 const PHOTO_LEVELS = 9;         // mip levels per tile: 256 .. 1 px
-const MAX_INFLIGHT = 6, MAX_INFLIGHT_ELEV = 2, RETRY_S = 60, FADE_S = 0.5;
-const SLOTS = 3;                // photo ring slots in the shader (0 = coarsest)
+const MAX_INFLIGHT = 10, MAX_INFLIGHT_ELEV = 2, RETRY_S = 60, FADE_S = 0.5;   // (tiles are ~10-25 KB: 10 in flight ≈ 60+ tiles/s)
+const SLOTS = 4;                // photo ring slots in the shader (0 = coarsest) = channels of the shared mask texture
 
-// per quality level: photo rings coarse -> fine ({z, n}: zoom, tiles per side), elevation ring, upload budget (ms/frame)
+// per quality level: photo rings coarse -> fine ({z, n}: zoom, tiles per side; the same n for all photo rings of a level -
+// shared mask texture), elevation ring, upload budget (ms/frame). Window ≈ n × 104 m × 2^(18-z): z18 n 12 ≈ 1.25 km.
+// GPU memory (sRGB8A8 + mips): medium 4 × 3072² ≈ 200 MB, high 4 × 3584² ≈ 275 MB, low 2048² ≈ 22 MB (+ R32F elevation).
 const CONFIG = {
   low: { photo: [{ z: 16, n: 8 }], elev: { z: 14, n: 4 }, budget: 1, maxTiles: 2, lru: 32 },
-  medium: { photo: [{ z: 15, n: 10 }, { z: 16, n: 10 }, { z: 17, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, maxTiles: 3, lru: 64 },
-  high: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 16 }], elev: { z: 14, n: 8 }, budget: 3, maxTiles: 4, lru: 96 },
+  medium: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 12 }, { z: 18, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, maxTiles: 4, lru: 96 },
+  high: { photo: [{ z: 15, n: 14 }, { z: 16, n: 14 }, { z: 17, n: 14 }, { z: 18, n: 14 }], elev: { z: 14, n: 8 }, budget: 3, maxTiles: 5, lru: 128 },
 };
 
 // ------------------------------------------------------------------------------------------------ shader extension
-const U = { psGain: { value: new THREE.Vector3(1, 1, 1) }, psRelief: { value: 1 } };
+const U = { psGain: { value: new THREE.Vector3(1, 1, 1) }, psRelief: { value: 1 }, psMask: { value: null } };
 for (let i = 0; i < SLOTS; i++) {
-  U['psTex' + i] = { value: null }; U['psMask' + i] = { value: null };
+  U['psTex' + i] = { value: null };
   U['psXf' + i] = { value: new THREE.Vector4() }; U['psWin' + i] = { value: new THREE.Vector4() };
 }
 U.psHt = { value: null }; U.psHtMask = { value: null }; U.psHXf = { value: new THREE.Vector4() }; U.psHWin = { value: new THREE.Vector4() };
-const DBG_TINT = ['vec3(0.2, 0.4, 1.0)', 'vec3(0.2, 1.0, 0.3)', 'vec3(1.0, 0.25, 0.2)'];
+const DBG_TINT = ['vec3(0.2, 0.4, 1.0)', 'vec3(0.2, 1.0, 0.3)', 'vec3(1.0, 0.25, 0.2)', 'vec3(1.0, 0.9, 0.2)'];
 
 function shaderExt() {
   let pars = `
 uniform vec3 psGain; uniform float psRelief;
-uniform sampler2D psHt, psHtMask; uniform vec4 psHXf, psHWin;
-// weight of a toroidal ring at uv from its mask: R = valid (hard 0/1, linear filtered), G = soft weight
+uniform sampler2D psHt, psHtMask, psMask; uniform vec4 psHXf, psHWin;
+// weight of the elevation ring at uv from its mask: R = valid (hard 0/1, linear filtered), G = soft weight
 float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return clamp((k.r - 0.75) * 4.0, 0.0, 1.0) * k.g; }
 `;
-  let albedo = '';
-  for (let i = 0; i < SLOTS; i++) {
-    pars += `uniform sampler2D psTex${i}, psMask${i}; uniform vec4 psXf${i}, psWin${i};\n`;
+  // rings finest -> coarsest into the terrain shader's extAcc / extRem (graphics.js ext.cover): same result as mixing them
+  // coarse -> fine over the baked photo, but a ring is only sampled while something is still uncovered (near the camera the
+  // finest ring covers everything: 1 anisotropic photo read instead of 4-6), and the baked photos are skipped there too
+  for (let i = 0; i < SLOTS; i++) pars += `uniform sampler2D psTex${i}; uniform vec4 psXf${i}, psWin${i};\n`;
+  let cover = '';
+  for (let i = SLOTS - 1; i >= 0; i--) {
     // xf: uv = world.xz * xf.xy + xf.zw (uv = tile / N, relative to a multiple of N); win: window origin uv, log2(size), on
-    albedo += `
-  if (psWin${i}.w > 0.0) {
+    cover += `
+  if (extRem > 0.002 && psWin${i}.w > 0.0) {
     vec2 uv = vW.xz * psXf${i}.xy + psXf${i}.zw, q = uv - psWin${i}.xy;
     if (min(q.x, q.y) > 0.0 && max(q.x, q.y) < 1.0) {
       vec2 gx = dWx.xz * psXf${i}.xy, gy = dWy.xz * psXf${i}.xy;
       float lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20)) + psWin${i}.z;
-      float w = psMaskW(psMask${i}, uv) * (1.0 - smoothstep(4.5, 5.5, lod));
+      float w = clamp((textureLod(psMask, uv, 0.0).${'rgba'[i]} - 0.5) * 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.5, 5.5, lod));
       if (w > 0.0) {
-        alb = mix(alb, textureGrad(psTex${i}, uv, gx, gy).rgb * psGain, w);
+        vec3 c = textureGrad(psTex${i}, uv, gx, gy).rgb * psGain;
         #ifdef PS_DEBUG
-        alb = mix(alb, ${DBG_TINT[i]} * dot(alb, vec3(0.33)) * 1.6, 0.45 * w);
+        c = mix(c, ${DBG_TINT[i]} * dot(c, vec3(0.33)) * 1.6, 0.45);
         #endif
+        extAcc += c * (w * extRem); extRem *= 1.0 - w;
       }
     }
   }`;
@@ -91,7 +100,7 @@ float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return cl
       }
     }
   }`;
-  return { pars, albedo, normal, uniforms: U, defines: DEBUG ? { PS_DEBUG: '' } : {} };
+  return { pars, cover, normal, uniforms: U, defines: DEBUG ? { PS_DEBUG: '' } : {} };
 }
 
 // ------------------------------------------------------------------------------------------------ tile geometry
@@ -111,8 +120,15 @@ const tmpTexProps = tex => ctx.renderer.properties.get(tex);
 // a THREE.Texture that three binds but never uploads (version stays 0): we own the GL texture
 function wrapGLTexture(glTex) { const t = new THREE.Texture(); tmpTexProps(t).__webglTexture = glTex; return t; }
 
+// N×N RGBA mask texture (linear, repeat): own one for the elevation ring, one shared by all photo rings of a level
+function makeMask(n) {
+  const data = new Uint8Array(n * n * 4), tex = new THREE.DataTexture(data, n, n, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.magFilter = tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.needsUpdate = true;
+  return { data, tex };
+}
 class Ring {
-  constructor(kind, z, n, slot) {
+  constructor(kind, z, n, slot, sharedMask = null) {
     this.kind = kind; this.z = z; this.n = n; this.slot = slot; this.size = n * TS; this.alive = true;
     this.xf = tileXf(z); this.tileM = 1 / this.xf.kx;
     const nn = n * n;
@@ -121,10 +137,8 @@ class Ring {
     this.state = new Uint8Array(nn);   // 0 empty · 1 loading · 2 queued for upload · 3 ready · 4 failed · 5 outside the map
     this.retry = new Float64Array(nn);
     this.valid = new Uint8Array(nn); this.gCur = new Float32Array(nn); this.gTgt = new Float32Array(nn);
-    this.maskData = new Uint8Array(nn * 4);
-    this.mask = new THREE.DataTexture(this.maskData, n, n, THREE.RGBAFormat, THREE.UnsignedByteType);
-    this.mask.magFilter = this.mask.minFilter = THREE.LinearFilter; this.mask.generateMipmaps = false;
-    this.mask.wrapS = this.mask.wrapT = THREE.RepeatWrapping; this.mask.needsUpdate = true;
+    const mk = sharedMask || makeMask(n);   // photo rings: channel `slot` of the shared mask (same n for all of them)
+    this.ownMask = !sharedMask; this.maskData = mk.data; this.mask = mk.tex;
     this.ox = null; this.oy = null; this.dirty = true; this.ready = 0;
     this.uXf = new THREE.Vector4(); this.uWin = new THREE.Vector4();
     // GPU texture
@@ -164,12 +178,12 @@ class Ring {
   bind() {
     if (this.kind === 'photo') {
       const i = this.slot;
-      U['psTex' + i].value = this.tex; U['psMask' + i].value = this.mask; U['psXf' + i].value = this.uXf; U['psWin' + i].value = this.uWin;
+      U['psTex' + i].value = this.tex; U.psMask.value = this.mask; U['psXf' + i].value = this.uXf; U['psWin' + i].value = this.uWin;
     } else { U.psHt.value = this.tex; U.psHtMask.value = this.mask; U.psHXf.value = this.uXf; U.psHWin.value = this.uWin; }
   }
   dispose() {
     this.alive = false;
-    gl.deleteTexture(this.glTex); this.mask.dispose();
+    gl.deleteTexture(this.glTex); if (this.ownMask) this.mask.dispose();
     tmpTexProps(this.tex).__webglTexture = undefined;
   }
   wantX(s) { return this.ox + mod(s % this.n - this.ox, this.n); }
@@ -214,7 +228,8 @@ class Ring {
     for (let s = 0; s < this.n * this.n; s++) {
       let g = this.gCur[s]; const t = this.gTgt[s];
       if (g !== t) { g = g < t ? Math.min(t, g + step) : Math.max(t, g - step); this.gCur[s] = g; if (g !== t) still = true; }
-      M[4 * s] = this.valid[s] ? 255 : 0; M[4 * s + 1] = Math.round(g * 255);
+      if (this.ownMask) { M[4 * s] = this.valid[s] ? 255 : 0; M[4 * s + 1] = Math.round(g * 255); }
+      else M[4 * s + this.slot] = this.valid[s] ? 128 + Math.round(g * 127) : 0;   // shared: 0.5 + 0.5 x weight
     }
     this.mask.needsUpdate = true; this.dirty = still;
   }
@@ -246,17 +261,32 @@ function fetchElev(url) {
     worker.postMessage({ id, url });
   });
 }
-async function fetchPhoto(url) {
+// basemap.at covers Austria only: outside (Bavaria, the NW corner of the map: Mittenwald / northern Karwendel) its tiles are
+// white. Tiles near that border are checked: one with > 1 % no-data white is rejected for good (coarser ring / the baked
+// photo, which is filled with the Bavarian DOP there, shows instead).
+const nearBorder = (z, tx, ty) => { const n = 2 ** z, lon = (tx + 0.5) / n * 360 - 180, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty + 0.5) / n))) / DEG; return lon < 11.47 && lat > 47.36; };
+let _wc = null;
+function mostlyData(bmp) {
+  const S = 64;
+  _wc ??= new OffscreenCanvas(S, S).getContext('2d', { willReadFrequently: true });
+  _wc.drawImage(bmp, 0, 0, S, S);
+  const d = _wc.getImageData(0, 0, S, S).data;
+  let w = 0;
+  for (let k = 0; k < d.length; k += 4) if (d[k] > 251 && d[k + 1] > 251 && d[k + 2] > 251) w++;
+  return w < S * S * 0.01;
+}
+async function fetchPhoto(url, check = false) {
   const r = await fetch(url, { mode: 'cors' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const blob = await r.blob();
   const bmp = await createImageBitmap(blob);
   stats.bytes += blob.size;
+  if (check && !mostlyData(bmp)) { bmp.close(); throw new Error('no data (outside Austria)'); }
   return bmp;
 }
 
 // ------------------------------------------------------------------------------------------------ state
-let cfg = null, level = null, photoRings = [], elevRing = null, allRings = [], active = false;
+let cfg = null, level = null, photoRings = [], elevRing = null, allRings = [], active = false, sharedMask = null;
 let inflight = 0, inflightElev = 0;
 const uploads = [];                 // {ring, s, tx, ty, data}
 const lru = new Map();              // key -> ImageBitmap | Float32Array (insertion order = age)
@@ -280,7 +310,9 @@ function build(lv) {
   for (const [, v] of lru) if (v && v.close) v.close();
   lru.clear(); uploads.length = 0;
   level = lv; cfg = CONFIG[lv] || CONFIG.medium;
-  photoRings = cfg.photo.map((c, k) => new Ring('photo', c.z, c.n, SLOTS - cfg.photo.length + k));
+  sharedMask?.tex.dispose();
+  sharedMask = makeMask(cfg.photo[0].n);   // (all photo rings of a level have the same n)
+  photoRings = cfg.photo.map((c, k) => new Ring('photo', c.z, cfg.photo[0].n, SLOTS - cfg.photo.length + k, sharedMask));
   elevRing = floatLinear && worker ? new Ring('elev', cfg.elev.z, cfg.elev.n, 0) : null;
   allRings = elevRing ? [...photoRings, elevRing] : photoRings.slice();
   for (let i = 0; i < SLOTS; i++) U['psWin' + i].value = new THREE.Vector4();   // disabled unless a ring binds it
@@ -325,7 +357,7 @@ function schedule() {
     r.state[s] = 1; inflight++;
     const isElev = r.kind === 'elev';
     if (isElev) inflightElev++;
-    const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(PHOTO_URL(r.z, tx, ty));
+    const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(PHOTO_URL(r.z, tx, ty), nearBorder(r.z, tx, ty));
     p.then(data => {
       inflight--; if (isElev) inflightElev--;
       stats.loaded++;
@@ -337,7 +369,7 @@ function schedule() {
       inflight--; if (isElev) inflightElev--;
       stats.failed++;
       if (DEBUG) console.warn('[ps] tile failed', key, String(err));
-      if (r.alive && r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + RETRY_S; }
+      if (r.alive && r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + (/no data/.test(err) ? 1e6 : RETRY_S); }
     });
   }
 }
@@ -393,9 +425,9 @@ function processUploads() {
 
 // ------------------------------------------------------------------------------------------------ debug
 function drawMini(mx, toMini) {
-  const colors = ['rgba(80,120,255,', 'rgba(60,220,90,', 'rgba(255,80,60,', 'rgba(255,220,80,'];
+  const colors = ['rgba(80,120,255,', 'rgba(60,220,90,', 'rgba(255,80,60,', 'rgba(255,220,80,', 'rgba(220,220,220,'];
   for (const r of allRings) {
-    const X = r.xf, c = r.kind === 'elev' ? colors[3] : colors[r.slot];
+    const X = r.xf, c = r.kind === 'elev' ? colors[4] : colors[r.slot];
     const w2 = (tx, ty) => toMini({ x: (tx - X.bx) / X.kx, z: (ty - X.bz) / X.kz });
     for (let s = 0; s < r.n * r.n; s++) {
       const tx = r.wantX(s), ty = r.wantY(s), st = r.state[s];

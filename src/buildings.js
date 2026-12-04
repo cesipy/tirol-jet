@@ -686,7 +686,7 @@ function* cellJob(t, c, variant) {
   nv = ni = 0; OX = c.cx; OZ = c.cz; cur = {};
   for (let i = 0; i < bs.length; i++) {
     const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh; emitBuilding(b, variant === 'far');
-    if ((i & 15) === 15) { yield; OX = c.cx; OZ = c.cz; }
+    if ((i & 3) === 3) { yield; OX = c.cx; OZ = c.cz; }
   }
   if (ni && t.state === 3) { c.mesh[variant] = writerMesh(variant, c.half ?? RTILE / 4); REG.stats.cells++; REG.stats.tris += ni / 3; REG.stats.resident++; }
   else c.mesh[variant] = 'empty';
@@ -739,7 +739,7 @@ function regionUpdate(dt, farR, nearR, sinkR) {
     if (!REG.job) for (const t of REG.list) if (t.state === 2 && t.raw) { REG.job = { t, it: prepareTileJob(t, t.raw) }; t.raw = null; break; }
   }
   if (!REG.job || !coreDone) return;
-  const t0 = performance.now(), urgent = (REG.job.c?.d ?? REG.job.t.d) < nearR ? 2 : 1;
+  const t0 = performance.now(), urgent = 1;
   while (REG.job && performance.now() - t0 < REG.budget * urgent) {
     if (REG.job.it.next().done) { REG.job = null; REG.scanT = 0; }
   }

@@ -153,7 +153,7 @@ const partQ = () => { const p = ctx.quality?.particles; return typeof p === 'num
 // exact height of the rendered terrain triangle (same as bombs.js): vehicles sit on the surface
 function triHeight(x, z) {
   const w = ctx.world, W = w.W, H = w.H, hts = w.hts;
-  let fi = (x + w.WM / 2) / w.cell - 0.5, fj = (z + w.DM / 2) / w.cell - 0.5;
+  let fi = (x - w.X0) / w.cell - 0.5, fj = (z - w.Z0) / w.cell - 0.5;
   fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
   const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
   const h00 = hts[k], h10 = hts[k + 1], h01 = hts[k + W], h11 = hts[k + W + 1];
@@ -956,9 +956,9 @@ function flyStep(u, des, nMax, thr, dt) {
   const agl = u.pos.y - h(u.pos.x, u.pos.z);
   if (need > 0) { des.y = Math.max(des.y, clamp(need / 300, 0.25, 0.9)); nMax = Math.max(nMax, 5) + 1; }
   if (agl < 160) { des.y = Math.max(des.y, 0.7); nMax += 1; }
-  const m = 2800, hx = w.WM / 2 - m, hz = w.DM / 2 - m;
-  if (u.pos.x > hx) des.x -= 1; if (u.pos.x < -hx) des.x += 1;
-  if (u.pos.z > hz) des.z -= 1; if (u.pos.z < -hz) des.z += 1;
+  const m = 2800;
+  if (u.pos.x > w.X1 - m) des.x -= 1; if (u.pos.x < w.X0 + m) des.x += 1;
+  if (u.pos.z > w.Z1 - m) des.z -= 1; if (u.pos.z < w.Z0 + m) des.z += 1;
   if (u.pos.y > 6500) des.y = Math.min(des.y, -0.2);
   des.normalize();
   const dot = clamp(u.fdir.dot(des), -1, 1), ang = Math.acos(dot), maxA = nMax * 9.81 / u.V * dt;
@@ -1047,7 +1047,7 @@ function bomberStep(u, dt) {
     }
     if (!last) u.legI++; else { bomberEscape(u); return; }
   }
-  if (last && (Math.abs(u.pos.x) > w.WM / 2 - 500 || Math.abs(u.pos.z) > w.DM / 2 - 500)) { bomberEscape(u); return; }
+  if (last && !w.inMap(u.pos.x, u.pos.z, -500)) { bomberEscape(u); return; }
   // heading: ≤ 2°/s turns towards the waypoint
   const yawNow = Math.atan2(u.fdir.x, -u.fdir.z), yawT = Math.atan2(dx, -dz);
   let dy = yawT - yawNow; dy = Math.atan2(Math.sin(dy), Math.cos(dy));

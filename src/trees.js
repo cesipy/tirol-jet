@@ -317,8 +317,8 @@ function tileOf(ti, tj) {
   if (!t) {
     const mi = tj * NTX + ti;
     t = {
-      key, ti, tj, x0: ti * TP * PX - world.WM / 2 - PX, z0: tj * TP * PZ - world.DM / 2 - PZ,
-      x1: (ti + 1) * TP * PX - world.WM / 2 + PX, z1: (tj + 1) * TP * PZ - world.DM / 2 + PZ, y0: meta.y0[mi], y1: meta.y1[mi],
+      key, ti, tj, x0: ti * TP * PX + world.X0 - PX, z0: tj * TP * PZ + world.Z0 - PZ,
+      x1: (ti + 1) * TP * PX + world.X0 + PX, z1: (tj + 1) * TP * PZ + world.Z0 + PZ, y0: meta.y0[mi], y1: meta.y1[mi],
       cx: 0, cy: 0, cz: 0, rx: 0, ry: 0, rz: 0, segs: [[], []], cnt: [0, 0], pending: false, bver: -1, prio: 0, force: false, retry: 0,
     };
     tiles.set(key, t);
@@ -426,8 +426,8 @@ function scan(cam, dt) {
   const mx = cam.x + vX * fm, my = cam.y + vY * fm, mz = cam.z + vZ * fm;          // request centre
   const bx = cam.x + vX * fl, by = cam.y + vY * fl, bz = cam.z + vZ * fl;          // re-evaluation check point
   const R = qR, reach = R + HYST + 600 + 600, now = performance.now(), lim2 = (REQ_FRAC * HYST) ** 2, over2 = (0.95 * HYST) ** 2;
-  const ti0 = Math.max(0, Math.floor((cam.x - reach + world.WM / 2) / (PX * TP))), ti1 = Math.min(NTX - 1, Math.floor((cam.x + reach + world.WM / 2) / (PX * TP)));
-  const tj0 = Math.max(0, Math.floor((cam.z - reach + world.DM / 2) / (PZ * TP))), tj1 = Math.min(NTY - 1, Math.floor((cam.z + reach + world.DM / 2) / (PZ * TP)));
+  const ti0 = Math.max(0, Math.floor((cam.x - reach - world.X0) / (PX * TP))), ti1 = Math.min(NTX - 1, Math.floor((cam.x + reach - world.X0) / (PX * TP)));
+  const tj0 = Math.max(0, Math.floor((cam.z - reach - world.Z0) / (PZ * TP))), tj1 = Math.min(NTY - 1, Math.floor((cam.z + reach - world.Z0) / (PZ * TP)));
   cand.length = 0;
   for (let tj = tj0; tj <= tj1; tj++) for (let ti = ti0; ti <= ti1; ti++) {
     if (!meta.cnt[tj * NTX + ti]) continue;   // no forest
@@ -507,7 +507,9 @@ function startWorker(initMsg) {
     worker = new Worker(new URL('./trees.worker.js', import.meta.url), { type: 'module' });
     worker.onmessage = e => onMsg(e.data);
     worker.onerror = e => { console.warn('trees: worker failed, generating on the main thread', e.message || e); fallback(initMsg); };
-    worker.postMessage(initMsg);
+    // the photo copy goes to the worker (transferred: ~20 MB less on the main thread; a main-thread fallback has no tints)
+    worker.postMessage(initMsg, initMsg.photo ? [initMsg.photo.buffer] : []);
+    if (initMsg.photo) { initMsg.photo = null; photo = null; }
   } catch (e) { console.warn('trees: no module worker', e); fallback(initMsg); }
 }
 function fallback(initMsg) {
@@ -522,9 +524,8 @@ function fallback(initMsg) {
 
 export async function init() {
   world = ctx.world;
-  const F = window.FOREST; if (!F) return;
-  const bin = atob(F.data); FM = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) FM[i] = bin.charCodeAt(i);
-  FW = F.w; FH = F.h; PX = world.WM / FW; PZ = world.DM / FH;
+  const F = await world.loadForest?.(); if (!F?.bits) return;
+  FM = F.bits; FW = F.w; FH = F.h; PX = world.WM / FW; PZ = world.DM / FH;
   try {   // low-res copy of the photo for local tree tints
     const img = ctx.orthoImg;
     if (img?.width && typeof document !== 'undefined') {
@@ -549,7 +550,7 @@ export async function init() {
   let rw = null;
   if (R) { const d = R.b.clone().sub(R.a).normalize(); rw = { ax: R.a.x, az: R.a.z, dx: d.x, dz: d.z, len: R.length }; }
   // the worker gets copies (FM / photo stay here for the main-thread fallback)
-  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, rw, photo, photoW, photoH };
+  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, X0: world.X0, Z0: world.Z0, rw, photo, photoW, photoH };
   startWorker(initMsg);
 }
 

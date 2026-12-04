@@ -151,7 +151,7 @@ function buildScene() {
     if (!ch.isMesh) continue;
     let g = ch.geometry;
     const L = ch.userData?.lods;
-    if (L) { ch.geometry.boundingSphere || ch.geometry.computeBoundingSphere(); const d = ch.geometry.boundingSphere.center.distanceTo(c); g = L[d < 4000 ? 1 : 2] || L[L.length - 1]; }
+    if (L) g = L[2] || L[L.length - 1];   // the coarse LOD: always resident (world.js streams / disposes the fine ones)
     const m = new THREE.Mesh(g, ch.material); m.matrixAutoUpdate = false; ch.updateMatrixWorld(); m.matrix.copy(ch.matrixWorld); m.frustumCulled = ch.frustumCulled;
     scene.add(m);
   }

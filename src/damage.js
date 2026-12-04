@@ -31,7 +31,7 @@ let mats = [], group;
 // exact height of the rendered terrain triangles (same as bombs.js)
 function triHeight(x, z) {
   const w = ctx.world, W = w.W, H = w.H, hts = w.hts;
-  let fi = (x + w.WM / 2) / w.cell - 0.5, fj = (z + w.DM / 2) / w.cell - 0.5;
+  let fi = (x - w.X0) / w.cell - 0.5, fj = (z - w.Z0) / w.cell - 0.5;
   fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
   const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
   const h00 = hts[k], h10 = hts[k + 1], h01 = hts[k + W], h11 = hts[k + W + 1];
@@ -134,8 +134,8 @@ function decalMaterial(map) {
 let FM = null, FW = 0, FH = 0, photo = null, PW = 0, PH = 0, vegInit = false;
 function initVeg() {
   vegInit = true;
-  const F = window.FOREST;
-  if (F) { const bin = atob(F.data); FM = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) FM[i] = bin.charCodeAt(i); FW = F.w; FH = F.h; }
+  const F = ctx.world.forest;
+  if (F?.bits) { FM = F.bits; FW = F.w; FH = F.h; } else ctx.world.loadForest?.()?.then(f => { if (f?.bits) { FM = f.bits; FW = f.w; FH = f.h; } });
   try {
     const img = ctx.orthoImg;
     if (img?.width) {
@@ -149,7 +149,7 @@ function initVeg() {
 // 0 = nothing to burn (rock, water, road, roof), 1 = meadow / field, 2 = forest
 function vegetation(x, z) {
   if (!vegInit) initVeg();
-  const w = ctx.world, u = (x + w.WM / 2) / w.WM, v = (z + w.DM / 2) / w.DM;
+  const w = ctx.world, u = (x - w.X0) / w.WM, v = (z - w.Z0) / w.DM;
   if (u < 0 || u >= 1 || v < 0 || v >= 1) return 0;
   if (ctx.buildingTopAt && ctx.buildingTopAt(x, z) > -Infinity) return 0;
   if (triHeight(x, z) > 2350) return 0;

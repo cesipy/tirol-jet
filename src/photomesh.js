@@ -45,13 +45,13 @@ function workerMain() {
   const WCS = 'https://gis.tirol.gv.at/arcgis/services/Service_Public/terrain/MapServer/WCSServer?service=WCS&version=1.0.0' +
     '&request=GetCoverage&CRS=EPSG:4326&RESPONSE_CRS=EPSG:4326&FORMAT=GeoTIFF';
   const PHOTO = (z, x, y) => `https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/${z}/${y}/${x}.jpeg`;
-  let W, H, cell, WM, DM, hts, B, MN, MS, wm = null, wmW = 0, wmH = 0;
+  let W, H, cell, WM, DM, X0 = 0, Z0 = 0, hts, B, MN, MS, wm = null, wmW = 0, wmH = 0;
   const mercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * DEG / 2));
-  const lonToX = lon => ((lon - B.west) / (B.east - B.west) - 0.5) * WM;
-  const latToZ = lat => ((MN - mercY(lat)) / (MN - MS) - 0.5) * DM;
+  const lonToX = lon => X0 + (lon - B.west) / (B.east - B.west) * WM;
+  const latToZ = lat => Z0 + (MN - mercY(lat)) / (MN - MS) * DM;
   // exact height of the rendered terrain triangle mesh (same diagonal split as world.buildTerrain / buildings.js)
   function baseTri(x, z) {
-    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
     fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
     const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
     if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
@@ -59,7 +59,7 @@ function workerMain() {
   }
   const isWater = (x, z) => {
     if (!wm) return false;
-    const i = Math.floor((x + WM / 2) / WM * wmW), j = Math.floor((z + DM / 2) / DM * wmH);
+    const i = Math.floor((x - X0) / WM * wmW), j = Math.floor((z - Z0) / DM * wmH);
     return i >= 0 && j >= 0 && i < wmW && j < wmH && wm[j * wmW + i] > 127;
   };
 
@@ -391,7 +391,7 @@ function workerMain() {
   self.onmessage = async e => {
     const m = e.data;
     if (m.type === 'init') {
-      ({ W, H, cell, WM, DM, hts, bounds: B, TW, TH } = m);
+      ({ W, H, cell, WM, DM, hts, bounds: B, TW, TH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
       MN = mercY(B.north); MS = mercY(B.south);
       return;
     }
@@ -568,8 +568,8 @@ function setupGrid() {
   const MN = mercY(B.north), MS = mercY(B.south);
   const c0 = Math.floor(B.west / TW), c1 = Math.floor(B.east / TW), r0 = Math.floor(B.south / TH), r1 = Math.floor(B.north / TH);
   const NC = c1 - c0 + 1, NR = r1 - r0 + 1;   // rows counted from the north: row k = tile row r1 - k
-  const lonToX = lon => ((lon - B.west) / (B.east - B.west) - 0.5) * w.WM;
-  const latToZ = lat => ((MN - mercY(lat)) / (MN - MS) - 0.5) * w.DM;
+  const lonToX = lon => w.X0 + (lon - B.west) / (B.east - B.west) * w.WM;
+  const latToZ = lat => w.Z0 + (MN - mercY(lat)) / (MN - MS) * w.DM;
   const rowZ = new Float32Array(NR + 1);
   for (let k = 0; k <= NR; k++) rowZ[k] = latToZ((r1 - k + 1) * TH);
   const rz = new THREE.DataTexture(rowZ, NR + 1, 1, THREE.RedFormat, THREE.FloatType);
@@ -580,8 +580,8 @@ function setupGrid() {
   PM_U.pmCov.value = covTex; PM_U.pmRowZ.value = rz;
   PM_U.pmXf.value.set(lonToX(c0 * TW), 1 / (lonToX((c0 + 1) * TW) - lonToX(c0 * TW)), rowZ[0], NR / (rowZ[NR] - rowZ[0]));
   PM_U.pmGrid.value.set(NC, NR);
-  const xToLon = x => B.west + (x / w.WM + 0.5) * (B.east - B.west);
-  const zToLat = z => { const m = MN - (z / w.DM + 0.5) * (MN - MS); return (2 * Math.atan(Math.exp(m)) - Math.PI / 2) / DEG; };
+  const xToLon = x => B.west + (x - w.X0) / w.WM * (B.east - B.west);
+  const zToLat = z => { const m = MN - (z - w.Z0) / w.DM * (MN - MS); return (2 * Math.atan(Math.exp(m)) - Math.PI / 2) / DEG; };
   grid = { c0, c1, r0, r1, NC, NR, lonToX, latToZ, xToLon, zToLat };
 }
 const tileKey = (tx, ty) => tx + ',' + ty;
@@ -796,7 +796,7 @@ function startWorkers() {
     const wk = new Worker(url);
     wk.onmessage = onResult;
     wk.onerror = e => { console.error('photomesh worker', e.message); stats.lastErr = e.message; };
-    wk.postMessage({ type: 'init', W: w.W, H: w.H, cell: w.cell, WM: w.WM, DM: w.DM, hts: w.hts, bounds: { west: w.bounds.west, east: w.bounds.east, north: w.bounds.north, south: w.bounds.south }, TW, TH });
+    wk.postMessage({ type: 'init', W: w.W, H: w.H, cell: w.cell, WM: w.WM, DM: w.DM, X0: w.X0, Z0: w.Z0, hts: w.hts, bounds: { west: w.bounds.west, east: w.bounds.east, north: w.bounds.north, south: w.bounds.south }, TW, TH });
     workers.push(wk);
   }
   sendWater();

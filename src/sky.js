@@ -340,10 +340,10 @@ function shadowBegin() {
       const half = new Uint16Array(W * H), tex = new THREE.DataTexture(half, W, H, THREE.RedFormat, THREE.HalfFloatType);
       tex.magFilter = tex.minFilter = THREE.LinearFilter; tex.generateMipmaps = false;
       tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
-      shadowBufs.push({ S: new Float32Array(W * H), half, tex });
+      shadowBufs.push({ half, tex });   // (no Float32 twin: 8.7 M cells; sunVisibility decodes the halves)
     }
     shadowRowA = new Float32Array(Math.max(W, H)); shadowRowB = new Float32Array(Math.max(W, H));
-    ATM_UNIFORMS.atmShadowXf.value.set(1 / w.WM, 1 / w.DM, 0.5, 0.5);
+    ATM_UNIFORMS.atmShadowXf.value.set(1 / w.WM, 1 / w.DM, -w.X0 / w.WM, -w.Z0 / w.DM);
   }
   const bi = shadowFront === 0 ? 1 : 0, job = { bi, buf: shadowBufs[bi], sun: sun.clone(), fill: null, t: 0 };
   if (sun.y <= 0.002 || hx < 1e-4) job.fill = sun.y <= 0.002 ? 9000 : SHADOW_NONE;   // sun set: all shadow; straight overhead: none
@@ -360,8 +360,8 @@ function shadowBegin() {
 }
 // advance the running sweep by ~budgetMs (Infinity = to the end); swaps the buffers when it is complete
 function shadowStep(budgetMs) {
-  const job = shadowJob, { S, half } = job.buf, toHalf = THREE.DataUtils.toHalfFloat;
-  if (job.fill !== null) { S.fill(job.fill); half.fill(toHalf(job.fill)); return shadowSwap(); }
+  const job = shadowJob, { half } = job.buf, toHalf = THREE.DataUtils.toHalfFloat;
+  if (job.fill !== null) { half.fill(toHalf(job.fill)); return shadowSwap(); }
   const h = ctx.world.hts, { nMaj, nMin, sMaj, sMin, dMaj, io, fr, drop } = job, a0 = 1 - fr, NONE = SHADOW_NONE, hNone = toHalf(NONE);
   const lo = Math.max(0, -io), hi = Math.min(nMin - 1, nMin - 2 - io);   // cells whose two upstream samples both exist
   const t0 = performance.now();
@@ -370,7 +370,7 @@ function shadowStep(budgetMs) {
     const maj = dMaj > 0 ? nMaj - 1 - t : t, up = maj + dMaj, edge = up < 0 || up >= nMaj;
     for (let mi = 0, k = maj * sMaj; mi < nMin; mi++, k += sMin) {
       const s = Math.fround(edge || mi < lo || mi > hi ? NONE : prev[mi + io] * a0 + prev[mi + io + 1] * fr - drop);
-      S[k] = s; half[k] = s === NONE ? hNone : toHalf(s > 9000 ? 9000 : s < NONE ? NONE : s);
+      half[k] = s === NONE ? hNone : toHalf(s > 9000 ? 9000 : s < NONE ? NONE : s);
       const hk = h[k]; next[mi] = hk > s ? hk : s;   // max(terrain, shadow height) = what the next line sees
     }
     const sw = prev; prev = next; next = sw;
@@ -380,7 +380,7 @@ function shadowStep(budgetMs) {
 }
 function shadowSwap() {
   const job = shadowJob; shadowJob = null;
-  shadowFront = job.bi; shadowS = job.buf.S; shadowSun.copy(job.sun);
+  shadowFront = job.bi; shadowS = job.buf.half; shadowSun.copy(job.sun);
   job.buf.tex.needsUpdate = true;
   ATM_UNIFORMS.atmShadowTex.value = job.buf.tex;
 }
@@ -397,9 +397,9 @@ function shadowUpdate(settled) {
 // direct-sun visibility (0..1) of a world point, from the terrain shadow map (CPU twin of atmSunVis)
 export function sunVisibility(x, y, z) {
   if (!shadowS) return 1;
-  const w = ctx.world, fi = Math.max(0, Math.min(w.W - 1.001, (x + w.WM / 2) / w.cell - 0.5)), fj = Math.max(0, Math.min(w.H - 1.001, (z + w.DM / 2) / w.cell - 0.5));
-  const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * w.W + i, S = shadowS;
-  const s = (S[k] * (1 - a) + S[k + 1] * a) * (1 - b) + (S[k + w.W] * (1 - a) + S[k + w.W + 1] * a) * b;
+  const w = ctx.world, fi = Math.max(0, Math.min(w.W - 1.001, (x - w.X0) / w.cell - 0.5)), fj = Math.max(0, Math.min(w.H - 1.001, (z - w.Z0) / w.cell - 0.5));
+  const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * w.W + i, S = shadowS, f = THREE.DataUtils.fromHalfFloat;
+  const s = (f(S[k]) * (1 - a) + f(S[k + 1]) * a) * (1 - b) + (f(S[k + w.W]) * (1 - a) + f(S[k + w.W + 1]) * a) * b;
   const t = Math.max(0, Math.min(1, (y - s + 30) / 60));
   return 1 + (t * t * (3 - 2 * t) - 1) * ATM_UNIFORMS.atmParams.value.w;
 }

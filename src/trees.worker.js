@@ -22,14 +22,14 @@ const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.05
 const thash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return s - Math.floor(s); };
 
 export function createCore(post) {
-  let FM = null, FW = 0, FH = 0, PX = 1, PZ = 1, hts = null, W = 0, H = 0, cell = 1, WM = 0, DM = 0, rw = null;
+  let FM = null, FW = 0, FH = 0, PX = 1, PZ = 1, hts = null, W = 0, H = 0, cell = 1, WM = 0, DM = 0, X0 = 0, Z0 = 0, rw = null;
   let photo = null, photoW = 0, photoH = 0, S2L = null;
   let bld = null;            // { pts Float64Array, off Int32Array (n+1), box Float64Array 4n, grid Map }
   let areas = [], epoch = -1, seenId = 0, era = 0;
   const tiles = new Map();   // key -> { box:[x0,z0,x1,z1], k:[{n, xz:Float32Array, col0:Uint8Array, col:Uint8Array, dmg:Uint8Array}] x2, damaged }
 
   const heightAt = (x, z) => {   // world.js heightAt (bilinear)
-    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
     fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
     const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
     return (hts[k] * (1 - a) + hts[k + 1] * a) * (1 - b) + (hts[k + W] * (1 - a) + hts[k + W + 1] * a) * b;
@@ -123,7 +123,7 @@ export function createCore(post) {
     const i0 = ti * TP, j0 = tj * TP, i1 = Math.min(FW, i0 + TP), j1 = Math.min(FH, j0 + TP);
     let t = tiles.get(key);
     if (!t) {
-      t = { box: [i0 * PX - WM / 2 - PX, j0 * PZ - DM / 2 - PZ, i1 * PX - WM / 2 + PX, j1 * PZ - DM / 2 + PZ], k: [mkRec(), mkRec()], inc: new Uint8Array(NC), damaged: false };
+      t = { box: [i0 * PX + X0 - PX, j0 * PZ + Z0 - PZ, i1 * PX + X0 + PX, j1 * PZ + Z0 + PZ], k: [mkRec(), mkRec()], inc: new Uint8Array(NC), damaged: false };
       tiles.set(key, t);
     }
     // rebuild when many included trees are no longer needed (or forced: building footprints arrived)
@@ -145,12 +145,12 @@ export function createCore(post) {
     ensure(NC);
     tmp[0].n = tmp[1].n = 0;
     for (let j = j0; j < j1; j++) {
-      const z0 = (j + 0.5) * PZ - DM / 2;
+      const z0 = (j + 0.5) * PZ + Z0;
       if (Math.abs(z0 - cz) - PZ > Rr) continue;
       for (let i = i0; i < i1; i++) {
         const kk = j * FW + i;
         if (!((FM[kk >> 3] >> (kk & 7)) & 1)) continue;
-        const x0 = (i + 0.5) * PX - WM / 2;
+        const x0 = (i + 0.5) * PX + X0;
         for (let slot = 0; slot < 2; slot++) {
           const cid = ((j - j0) * TP + (i - i0)) * 2 + slot, was = inc[cid];
           if (was && !replace) continue;
@@ -160,7 +160,7 @@ export function createCore(post) {
           if (dl > 0 && (slot ? dl >= D2 : (dl >= R || r >= KU[Math.min(KN, dl | 0)]))) continue;   // cheap reject (horizontal <= 3D)
           let y;
           {
-            let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+            let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
             fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
             const tI = fi | 0, tJ = fj | 0, a = fi - tI, b = fj - tJ, tk = tJ * W + tI;
             y = a + b <= 1 ? hts[tk] + (hts[tk + 1] - hts[tk]) * a + (hts[tk + W] - hts[tk]) * b
@@ -183,7 +183,7 @@ export function createCore(post) {
           let c0, c1, c2;
           if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
           if (photo) {
-            const pi = Math.min(photoW - 1, Math.floor((x + WM / 2) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z + DM / 2) / DM * photoH)), q = 4 * (pj * photoW + pi);
+            const pi = Math.min(photoW - 1, Math.floor((x - X0) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z - Z0) / DM * photoH)), q = 4 * (pj * photoW + pi);
             const p0 = S2L[photo[q]], p1 = S2L[photo[q + 1]], p2 = S2L[photo[q + 2]], pl = (p0 + p1 + p2) / 3;
             const cl = (c0 + c1 + c2) / 3;
             c0 = Math.max(0.004, c0 + (p0 - pl) * 0.35 + (pl - cl) * 0.08);   // local hue (autumn larches...)
@@ -289,9 +289,9 @@ export function createCore(post) {
       for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) { const kk = j * FW + i; c += (FM[kk >> 3] >> (kk & 7)) & 1; }
       const t = tj * ntx + ti; cnt[t] = c;
       if (!c) continue;
-      const xa = i0 * PX - WM / 2 - PX, xb = i1 * PX - WM / 2 + PX, za = j0 * PZ - DM / 2 - PZ, zb = j1 * PZ - DM / 2 + PZ;
-      const ca = Math.max(0, Math.floor((xa + WM / 2) / cell - 0.5) - 1), cb = Math.min(W - 1, Math.ceil((xb + WM / 2) / cell - 0.5) + 1);
-      const ra = Math.max(0, Math.floor((za + DM / 2) / cell - 0.5) - 1), rb = Math.min(H - 1, Math.ceil((zb + DM / 2) / cell - 0.5) + 1);
+      const xa = i0 * PX + X0 - PX, xb = i1 * PX + X0 + PX, za = j0 * PZ + Z0 - PZ, zb = j1 * PZ + Z0 + PZ;
+      const ca = Math.max(0, Math.floor((xa - X0) / cell - 0.5) - 1), cb = Math.min(W - 1, Math.ceil((xb - X0) / cell - 0.5) + 1);
+      const ra = Math.max(0, Math.floor((za - Z0) / cell - 0.5) - 1), rb = Math.min(H - 1, Math.ceil((zb - Z0) / cell - 0.5) + 1);
       let lo = Infinity, hi = -Infinity;
       for (let r = ra; r <= rb; r++) for (let q = ca; q <= cb; q++) { const h = hts[r * W + q]; if (h < lo) lo = h; if (h > hi) hi = h; }
       y0[t] = lo - 0.5; y1[t] = hi;
@@ -301,7 +301,7 @@ export function createCore(post) {
   return function handle(m) {
     switch (m.t) {
       case 'init':
-        ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m);
+        ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
         PX = WM / FW; PZ = DM / FH;
         S2L = new Float64Array(256); for (let c = 0; c < 256; c++) S2L[c] = s2l(c);
         era = m.era || 0;

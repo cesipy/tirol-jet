@@ -46,6 +46,10 @@ for (cx, cy) in HIRES:
 json.dump([{"cx": cx - X0, "cy": cy - Y0, "src": f"data/img/hires_{cx}_{cy}.jpg"} for (cx, cy) in HIRES],
           open(os.path.join(OUT, "img", "hires.json"), "w"))
 
+# The rest (legacy buildings.js without heights + colour-threshold forest from data/ortho.js) is superseded by osm_region.py /
+# encode_buildings.py / encode_forest(_region).py and would overwrite their output: only with TJ_LEGACY=1.
+if not os.environ.get("TJ_LEGACY"): raise SystemExit(0)
+
 # ---------- buildings (OSM via Overpass)
 s, n = SOUTH, NORTH          # the whole map (until 2026-12: only tiles x 2176-2179, y 1435-1436)
 w, e = WEST, EAST

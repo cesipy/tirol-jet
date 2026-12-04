@@ -190,6 +190,7 @@ function heightTexture() {
   const t = new THREE.DataTexture(d, w.W, w.H, THREE.RedFormat, THREE.HalfFloatType);
   t.magFilter = t.minFilter = THREE.LinearFilter; t.generateMipmaps = false; t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
   t.needsUpdate = true;
+  t.onUpdate = () => { t.image.data = null; };   // static: no CPU copy once uploaded (17 MB on the Innsbruck -> Munich map)
   return t;
 }
 function makeFog() {

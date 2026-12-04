@@ -7,9 +7,10 @@ World frame identical to build_water.py / build_extras.py (ll2w: x east, z south
 
 Run: python3 tools/encode_roads.py   (Overpass result cached in tools/.cache/roads.json; delete it to refresh)
 
-roads.bin (little endian): "TJR1", u32 nchains, then per chain
+roads.bin (little endian): "TJR2", u32 nchains, then per chain
     u8 class, u8 flags (1 oneway, 2 link road, 4 reversed oneway already applied = 0), u8 lanes (0 unknown), u8 maxspeed/5,
-    u16 npts, u16 name index (0xffff none, into roads.json names), then npts x (i16 x, i16 z, u8 seg flags, i8 layer)
+    u16 npts, u16 name index (0xffff none, into roads.json names), then npts x (i32 x, i32 z, u8 seg flags, i8 layer)
+    (TJR1 = the same with i16 x, z: only for maps within +-32 km of the origin)
     seg flags of point i describe the segment i -> i+1: 1 bridge, 2 tunnel, 4 covered/embankment-free (unused).
 classes: 0 motorway 1 trunk 2 primary 3 secondary 4 tertiary 5 unclassified 6 residential 7 living_street
          10 rail 11 light_rail 12 tram 13 funicular 14 narrow_gauge   20 cable_car 21 gondola 22 chair_lift 23 mixed_lift
@@ -178,14 +179,15 @@ for i in order:
 print("chains (joined)", len(chains))
 
 # ---------------------------------------------------------------- world coords, clip to the map, simplify
-HX, HZ = WM / 2 + 150, DM / 2 + 150
+import mapframe as MF
+MUC = ll2w(48.1374, 11.5755)
 out = []
 for c in chains:
     P = [ll2w(*p) for p in c["pts"]]
     # split where the chain leaves the map
     runs, cur = [], []
     for k, p in enumerate(P):
-        inside = abs(p[0]) < HX and abs(p[1]) < HZ
+        inside = MF.in_map(p[0], p[1], 150)
         if inside: cur.append(k)
         elif cur: runs.append(cur); cur = []
     if cur: runs.append(cur)
@@ -195,13 +197,16 @@ for c in chains:
         L = sum(math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]) for k in range(len(pts) - 1))
         cls = c["cls"]
         if cls in (5, 6, 7) and L < 80: continue          # stubs: driveways, short connectors
+        # Bavarian rows: residential streets only in Munich (8 km around Marienplatz): they are most of the length and the
+        # traffic budget / path texture would be spread thin (the photo shows the streets anyway)
+        if cls in (6, 7) and pts[0][1] < MF.CORE_MZ0 and math.dist(pts[0], MUC) > 8000: continue
         if cls < 10 and L < 25: continue
         tol = TOL.get(cls, 1.5 if cls < 20 else 0.5)
         if cls >= 20: keep = list(range(len(pts)))        # aerialways: every node is a pylon / station
         else: keep = dp(pts, tol, lambda i: 0 < i < len(sf) and sf[i] != sf[i - 1])
         q, qs = [], []
         for k in keep:
-            x, z = pts[k]; qq = (max(-32767, min(32767, int(round(x)))), max(-32767, min(32767, int(round(z)))))
+            x, z = pts[k]; qq = (int(round(x)), int(round(z)))
             if q and q[-1] == qq: continue
             q.append(qq); qs.append(sf[k])
         if len(q) >= 2: out.append(dict(c, pts=q, sf=qs, L=L))
@@ -214,7 +219,7 @@ def name_id(n):
     if not n: return 0xFFFF
     if n not in nidx: nidx[n] = len(names); names.append(n)
     return nidx[n]
-b = bytearray(b"TJR1") + struct.pack("<I", 0)
+b = bytearray(b"TJR2") + struct.pack("<I", 0)
 cnt = 0
 for c in out:
     pts = c["pts"]
@@ -222,7 +227,7 @@ for c in out:
         ch, chs = pts[s:s + 65001], c["sf"][s:s + 65001]
         flags = (1 if c["oneway"] else 0) | (2 if c["link"] else 0)
         b += struct.pack("<BBBBHH", c["cls"], flags, c["lanes"], int(min(255, c["speed"] / 5)), len(ch), name_id(c["name"]))
-        for (x, z), (f, ly) in zip(ch, chs): b += struct.pack("<hhBb", x, z, f, ly)
+        for (x, z), (f, ly) in zip(ch, chs): b += struct.pack("<iiBb", x, z, f, ly)
         cnt += 1
 struct.pack_into("<I", b, 4, cnt)
 open(os.path.join(OUT, "roads.bin"), "wb").write(bytes(b))

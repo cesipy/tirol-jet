@@ -79,7 +79,7 @@ function thermalCell(ci, cj) {
   c = null;
   if (hash2(ci, cj, 1) < T.prob) {
     const x = (ci + 0.2 + 0.6 * hash2(ci, cj, 2)) * T.cell, z = (cj + 0.2 + 0.6 * hash2(ci, cj, 3)) * T.cell;
-    if (Math.abs(x) < world.WM / 2 && Math.abs(z) < world.DM / 2) {
+    if (world.inMap(x, z)) {
       const [gx, gz] = gradAt(x, z, 150);
       const nl = Math.hypot(gx, 1, gz), sun = (-gx * SUN_DIR.x + SUN_DIR.y - gz * SUN_DIR.z) / nl;  // n·sun
       const flatSun = SUN_DIR.y;   // value on flat ground
@@ -216,7 +216,8 @@ function buildBuildingGrid() {
   const n = dec.recs.length, px = dec.pts;
   const start = new Uint32Array(n), cnt = new Uint16Array(n), top = new Float32Array(n), base = new Float32Array(n);
   const minx = new Float32Array(n), maxx = new Float32Array(n), minz = new Float32Array(n), maxz = new Float32Array(n);
-  const gw = Math.ceil(world.WM / BCELL) + 1, gh = Math.ceil(world.DM / BCELL) + 1, ox = -world.WM / 2, oz = -world.DM / 2;
+  // core map only (data/buildings.js); the Bavarian rows' buildings are queried through ctx.buildings.region (buildings.js)
+  const ox = world.X0, oz = world.CORE_Z0, gw = Math.ceil(world.WM / BCELL) + 1, gh = Math.ceil((world.Z1 - oz) / BCELL) + 1;
   const counts = new Uint32Array(gw * gh + 1);
   const cellRange = (i) => [
     clamp(Math.floor((minx[i] - ox) / BCELL), 0, gw - 1), clamp(Math.floor((maxx[i] - ox) / BCELL), 0, gw - 1),
@@ -268,6 +269,7 @@ function distToPolyEdge(i, x, z) {
 }
 // index of the building containing (x, y, z) (with `pad` metres slack), or -1
 function buildingIndexAt(x, y, z, pad = 0) {
+  if (z < world.CORE_Z0) return ctx.buildings?.regionHit?.(x, y, z, pad) ? 1e9 : -1;   // Bavarian rows: streamed tiles (buildings.js)
   if (!B && !ensureB()) return -1;
   const ci = Math.floor((x - B.ox) / BCELL), cj = Math.floor((z - B.oz) / BCELL);
   if (ci < 0 || cj < 0 || ci >= B.gw || cj >= B.gh) return -1;
@@ -282,6 +284,7 @@ function buildingIndexAt(x, y, z, pad = 0) {
 }
 const buildingHit = (p, pad = 0) => buildingIndexAt(p.x, p.y, p.z, pad) >= 0;
 function buildingTopAt(x, z) {
+  if (z < world.CORE_Z0) return ctx.buildings?.regionTopAt?.(x, z) ?? -Infinity;
   if (!B && !ensureB()) return -Infinity;
   const ci = Math.floor((x - B.ox) / BCELL), cj = Math.floor((z - B.oz) / BCELL);
   if (ci < 0 || cj < 0 || ci >= B.gw || cj >= B.gh) return -Infinity;

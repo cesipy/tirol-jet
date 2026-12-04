@@ -580,7 +580,7 @@ export function stepPlane(dt) {
 
   // leaving the map: autopilot banks back towards the centre
   const lim = 1800;
-  plane.out = !plane.onGround && (Math.abs(plane.pos.x) > world.WM / 2 - lim || Math.abs(plane.pos.z) > world.DM / 2 - lim);
+  plane.out = !plane.onGround && !world.inMap(plane.pos.x, plane.pos.z, -lim);
   if (plane.out) {
     const want = headingTo(plane.pos, _t.set(0, 0, 0)), diff = ((want - headingOf(plane.fwd) + 540) % 360) - 180;
     const bank = Math.atan2(-plane.right.y, plane.up.y), tgt = clamp(diff, -1, 1) * Math.min(Math.abs(diff) * 2, 55) * DEG;

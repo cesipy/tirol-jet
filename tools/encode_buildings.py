@@ -28,6 +28,7 @@ OUTPUT FORMAT  window.BUILDINGS = {n, v: 2, data: '<base64>', ext: '<base64>'}
           [u8 r,g,b]         wall colour (sRGB) if bit2
 """
 import base64, json, math, os, struct, zlib
+REGION = "--region" in __import__("sys").argv
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
@@ -37,6 +38,7 @@ CACHE = os.path.join(HERE, ".cache")
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from mapframe import X0, Y0, NX, NY, WEST, EAST, NORTH, SOUTH, WM, DM, ll2w, tile2lon, tile2lat, merc   # extent + world frame (tools/mapframe.py)
+import mapframe as MF
 
 TYPES = {"house": 0, "detached": 0, "residential": 0, "semidetached_house": 0, "terrace": 0, "cabin": 0, "bungalow": 0,
          "farm": 3, "barn": 3, "farm_auxiliary": 3, "cowshed": 3, "stable": 3, "sty": 3,
@@ -92,7 +94,8 @@ def obb(pts):
 
 lp = os.path.join(CACHE, "laser_heights.json")
 LASER = json.load(open(lp)) if os.path.exists(lp) else {}
-els = json.load(open(os.path.join(CACHE, "buildings.json")))["elements"]
+els = json.load(open(os.path.join(CACHE, "region_buildings.json" if REGION else "buildings.json")))["elements"]
+if REGION: LASER = {}
 print("osm buildings", len(els), "laser entries", len(LASER))
 
 # separate tower polygons (to know which churches already have one)
@@ -113,7 +116,10 @@ for el in els:
     pts = [ll2w(p["lat"], p["lon"]) for p in g]
     if pts[0] == pts[-1] or math.dist(pts[0], pts[-1]) < 0.01: pts = pts[:-1]
     if len(pts) < 3 or len(pts) > 250: continue
-    if any(abs(x) > WM / 2 + 60 or abs(z) > DM / 2 + 60 for x, z in pts): continue   # outside the map (edge-straddling ok)
+    if REGION:   # Bavarian rows: centroid north of the core map, inside the map
+        cx_, cz_ = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+        if cz_ >= MF.CORE_MZ0 or not MF.in_map(cx_, cz_): continue
+    elif any(x < MF.MX0 - 60 or x > MF.MX1 + 60 or z < MF.CORE_MZ0 - 60 or z > MF.MZ1 + 60 for x, z in pts): continue   # outside the core map (edge-straddling ok)
     area = abs(sum(pts[k][0] * pts[(k + 1) % len(pts)][1] - pts[(k + 1) % len(pts)][0] * pts[k][1] for k in range(len(pts)))) / 2
     if area < 6: continue
     t = el.get("tags", {})
@@ -204,11 +210,17 @@ import io, re, glob
 def load_js_img(path):
     m = re.search(r"base64,([A-Za-z0-9+/=]+)", open(path).read())
     return Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGB")
-hires = {}
-for f in glob.glob(os.path.join(OUT, "hires_*.js")):
-    tx, ty = map(int, re.findall(r"hires_(\d+)_(\d+)", f)[0])
-    hires[(tx - X0, ty - Y0)] = load_js_img(f).load()
-ortho_img = load_js_img(os.path.join(OUT, "ortho.js")); OW, OH = ortho_img.size; ortho = ortho_img.load()
+# per-tile base photos (data/img/t, 768 px per z12 tile) + the 2048 px hi-res photos of the core where they exist
+tiles = {}
+def tile_px(tx, ty):
+    k = (tx, ty)
+    if k not in tiles:
+        hp = os.path.join(OUT, "img", f"hires_{tx}_{ty}.jpg")
+        p = hp if os.path.exists(hp) and not REGION else os.path.join(OUT, "img", "t", f"{tx}_{ty}.jpg")
+        im = Image.open(p).convert("RGB") if os.path.exists(p) else None
+        tiles[k] = (im.load(), im.size[0]) if im else (None, 0)
+        if len(tiles) > 24: tiles.pop(next(iter(tiles)))
+    return tiles[k]
 def inside(P, x, z):
     c = False; n = len(P)
     for i in range(n):
@@ -223,12 +235,13 @@ def edge_dist(P, x, z):
         t = max(0, min(1, ((x - ax) * dx + (z - az) * dz) / l2))
         m = min(m, math.hypot(x - ax - t * dx, z - az - t * dz))
     return m
+TILE_M = 360 / 4096 * MF.KX
 def pixel(x, z):
-    u, v = x / WM + 0.5, z / DM + 0.5
-    cx, cy = int(u * NX), int(v * NY)
-    img = hires.get((cx, cy))
-    if img: return img[min(2047, int((u * NX - cx) * 2048)), min(2047, int((v * NY - cy) * 2048))]
-    return ortho[min(OW - 1, int(u * OW)), min(OH - 1, int(v * OH))]
+    tx, ty = MF.FRAME_TX + x / TILE_M, MF.FRAME_TY + z / TILE_M
+    ix, iy = int(math.floor(tx)), int(math.floor(ty))
+    img, n = tile_px(ix, iy)
+    if img is None: return (128, 128, 128)
+    return img[min(n - 1, int((tx - ix) * n)), min(n - 1, int((ty - iy) * n))]
 sampled = []
 for r in recs:
     if r["rc"]: continue
@@ -263,6 +276,33 @@ if sampled:
         f = 0.8 * min(1.0, 0.6 / max(l, 1e-3))
         r["rc"] = tuple(int(round(255 * max(0.02, min(1.0, v * f)))) for v in s_)
 print("roof colours sampled from the photos:", len(sampled))
+
+if REGION:
+    # per-tile binary files data/bld/TX_TY.bin (src/buildings.js streams them in around the camera):
+    #   "TJB1", u32 n, f32 ox, f32 oz (tile centre, world m), then per building:
+    #   u8 npts, u8 type, u16 height_dm, u16 eave_dm, u8 roof, u8 flags, u8 levels, u8 0, [u8 rgb roof if flags&2],
+    #   [u8 rgb wall if flags&4], npts x (i16 x, i16 z) in 0.25 m units relative to (ox, oz)
+    by = {}
+    for r in recs:
+        cx_, cz_ = sum(p[0] for p in r["pts"]) / len(r["pts"]), sum(p[1] for p in r["pts"]) / len(r["pts"])
+        by.setdefault(MF.tile_of(cx_, cz_), []).append(r)
+    os.makedirs(os.path.join(OUT, "bld"), exist_ok=True)
+    index = {}
+    for (tx, ty), rs in sorted(by.items()):
+        ox, oz = MF.tile_centre(tx, ty)
+        b = bytearray(b"TJB1") + struct.pack("<Iff", len(rs), ox, oz)
+        for r in rs:
+            flags = r["flags"] | (2 if r["rc"] else 0) | (4 if r["wc"] else 0)
+            b += struct.pack("<BBHHBBBB", len(r["pts"]), r["typ"], int(round(r["h"] * 10)), int(round(r["eave"] * 10)), r["roof"], flags, int(min(255, r["levels"] or 0)), 0)
+            if r["rc"]: b += bytes(r["rc"])
+            if r["wc"]: b += bytes(r["wc"])
+            for x, z in r["pts"]: b += struct.pack("<hh", max(-32767, min(32767, int(round((x - ox) * 4)))), max(-32767, min(32767, int(round((z - oz) * 4)))))
+        open(os.path.join(OUT, "bld", f"{tx}_{ty}.bin"), "wb").write(bytes(b))
+        index[f"{tx}_{ty}"] = len(rs)
+    json.dump({"v": 1, "tiles": index}, open(os.path.join(OUT, "bld", "index.json"), "w"))
+    print("region buildings", len(recs), "in", len(index), "tiles,", sum(os.path.getsize(os.path.join(OUT, "bld", f"{k}.bin")) for k in index) // 1024, "KB",
+          "roofs", {["flat", "gabled", "hipped", "pyramidal", "dome", "skillion", "half-hipped"][k]: v for k, v in sorted(stats.items())})
+    raise SystemExit(0)
 
 for r in recs:
     flags = r["flags"] | (2 if r["rc"] else 0) | (4 if r["wc"] else 0)

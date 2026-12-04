@@ -1,0 +1,10 @@
+import puppeteer from 'puppeteer-core';
+const b = await puppeteer.launch({ executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: 'new', args: ['--use-angle=metal','--enable-gpu','--ignore-gpu-blocklist','--enable-precise-memory-info','--js-flags=--expose-gc'] });
+const p = await b.newPage(); await p.setCacheEnabled(false);
+p.on('console', async m => { if (m.type() !== 'error') return; const a = await Promise.all(m.args().map(x => x.evaluate(v => v instanceof Error ? v.stack : String(v)).catch(() => '?'))); console.log('ERR', a.join(' ').slice(0, 600)); });
+p.on('pageerror', e => console.log('pageerror', e.stack?.slice(0, 600)));
+await p.goto('http://127.0.0.1:8766/?q=medium&' + (process.argv[2] || ''), { waitUntil: 'load' });
+await p.waitForFunction(() => window.__tj?.deferredReady, { timeout: 120000 });
+await new Promise(r => setTimeout(r, +(process.argv[3] || 8000)));
+console.log(await p.evaluate(new Function('return (' + (process.argv[4] || '() => 0') + ')()')));
+await b.close();

@@ -110,7 +110,8 @@ function tileXf(z) {
   const w = ctx.world, T = w.bounds, n = 2 ** z;
   const tW = (T.west + 180) / 360 * n, tE = (T.east + 180) / 360 * n;
   const tN = (1 - mercY(T.north) / Math.PI) / 2 * n, tS = (1 - mercY(T.south) / Math.PI) / 2 * n;
-  return { kx: (tE - tW) / w.WM, bx: (tW + tE) / 2, kz: (tS - tN) / w.DM, bz: (tN + tS) / 2, tW, tE, tN, tS };
+  const kx = (tE - tW) / w.WM, kz = (tS - tN) / w.DM;   // tile = world * k + b
+  return { kx, bx: tW - w.X0 * kx, kz, bz: tN - w.Z0 * kz, tW, tE, tN, tS };
 }
 const mod = (a, n) => ((a % n) + n) % n;
 
@@ -261,10 +262,72 @@ function fetchElev(url) {
     worker.postMessage({ id, url });
   });
 }
-// basemap.at covers Austria only: outside (Bavaria, the NW corner of the map: Mittenwald / northern Karwendel) its tiles are
-// white. Tiles near that border are checked: one with > 1 % no-data white is rejected for good (coarser ring / the baked
-// photo, which is filled with the Bavarian DOP there, shows instead).
-const nearBorder = (z, tx, ty) => { const n = 2 ** z, lon = (tx + 0.5) / n * 360 - 180, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * (ty + 0.5) / n))) / DEG; return lon < 11.47 && lat > 47.36; };
+// ---- source per tile: basemap.at covers Austria only, the Bavarian DOP40 (WMS, geodaten.bayern.de, CC BY 4.0) Bavaria only;
+// both are white outside. data/img/bavaria.png (64 px per z12 tile, tools/build_map.py) says where the DOP has data: a tile
+// mostly in Bavaria is fetched from the DOP WMS, else from basemap.at; tiles near the border are checked and rejected when
+// > 1 % no-data white (the coarser ring / the baked photo, which is composited from both, shows there).
+// Live DOP tiles get the same colour correction as the baked photos (data/img/dopfix.png: desaturate by DOP_SAT, then a
+// per-channel low-frequency gain field towards Sentinel-2 / basemap.at tones, linear light), so they match.
+const DOP_SAT = 0.85;
+const DOP_URL = (z, x, y) => {
+  const m = t => t / 2 ** z * 2 * Math.PI * 6378137 - Math.PI * 6378137;
+  return `https://geoservices.bayern.de/od/wms/dop/v1/dop40?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=by_dop40c&STYLES=&SRS=EPSG:3857&WIDTH=256&HEIGHT=256&FORMAT=image/jpeg&BBOX=${m(x)},${-m(y + 1)},${m(x + 1)},${-m(y)}`;
+};
+const aux = { bav: null, bw: 0, bh: 0, fix: null, fw: 0, fh: 0, tx0: 0, ty0: 0 };
+async function loadAux() {
+  const T = ctx.world.bounds; aux.tx0 = T.tx0; aux.ty0 = T.ty0;
+  const px = async url => {
+    const b = await createImageBitmap(await (await fetch(url)).blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
+    const c = new OffscreenCanvas(b.width, b.height).getContext('2d', { willReadFrequently: true }); c.drawImage(b, 0, 0);
+    const d = c.getImageData(0, 0, b.width, b.height); b.close(); return d;
+  };
+  try { const d = await px('data/img/bavaria.png'); aux.bav = d.data; aux.bw = d.width; aux.bh = d.height; } catch (e) { console.warn('[ps] bavaria.png', e); }
+  try {
+    const d = await px('data/img/dopfix.png'), n = d.width * d.height, f = new Float32Array(3 * n);
+    for (let k = 0; k < n; k++) for (let c = 0; c < 3; c++) f[3 * k + c] = 2 ** ((d.data[4 * k + c] - 128) / 64);
+    aux.fix = f; aux.fw = d.width; aux.fh = d.height;
+  } catch (e) { console.warn('[ps] dopfix.png', e); }
+}
+// share of a tile that is in Bavaria (9 samples of the mask)
+function bavShare(z, tx, ty) {
+  if (!aux.bav) return 0;
+  const s = 2 ** (z - 12), P = aux.bw / ((ctx.world.W / ctx.world.CHUNK) | 0);   // mask px per z12 tile
+  let n = 0;
+  for (const a of [0.1, 0.5, 0.9]) for (const b of [0.1, 0.5, 0.9]) {
+    const i = Math.floor(((tx + a) / s - aux.tx0) * P), j = Math.floor(((ty + b) / s - aux.ty0) * P);
+    if (i >= 0 && j >= 0 && i < aux.bw && j < aux.bh && aux.bav[4 * (j * aux.bw + i)] > 127) n++;
+  }
+  return n / 9;
+}
+function photoSource(z, tx, ty) {
+  const b = bavShare(z, tx, ty);
+  return b >= 0.5 ? { url: DOP_URL(z, tx, ty), check: b < 1, dop: true } : { url: PHOTO_URL(z, tx, ty), check: b > 0 || !aux.bav, dop: false };
+}
+const S2L = new Float32Array(256).map((_, i) => Math.pow(i / 255, 2.2)), L2S = new Uint8Array(4096).map((_, i) => Math.round(255 * Math.pow(i / 4095, 1 / 2.2)));
+let _fc = null;
+function dopFix(bmp, z, tx, ty) {   // -> ImageData 256² (corrected like the baked photos)
+  _fc ??= new OffscreenCanvas(TS, TS).getContext('2d', { willReadFrequently: true });
+  _fc.drawImage(bmp, 0, 0); bmp.close();
+  const img = _fc.getImageData(0, 0, TS, TS), d = img.data, F = aux.fix;
+  if (!F) return img;
+  const s = 2 ** (z - 12), P = aux.fw / ((ctx.world.W / ctx.world.CHUNK) | 0), fw = aux.fw, fh = aux.fh;
+  for (let j = 0; j < TS; j++) {
+    const fy = Math.min(fh - 1.001, Math.max(0, ((ty + (j + 0.5) / TS) / s - aux.ty0) * P - 0.5)), y0 = fy | 0, b = fy - y0;
+    for (let i = 0; i < TS; i++) {
+      const fx = Math.min(fw - 1.001, Math.max(0, ((tx + (i + 0.5) / TS) / s - aux.tx0) * P - 0.5)), x0 = fx | 0, a = fx - x0;
+      const k00 = 3 * (y0 * fw + x0), k10 = k00 + 3, k01 = k00 + 3 * fw, k11 = k01 + 3, q = 4 * (j * TS + i);
+      const r = S2L[d[q]], g = S2L[d[q + 1]], bl = S2L[d[q + 2]], l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+      const w00 = (1 - a) * (1 - b), w10 = a * (1 - b), w01 = (1 - a) * b, w11 = a * b;
+      const c = [r, g, bl];
+      for (let ch = 0; ch < 3; ch++) {
+        const f = F[k00 + ch] * w00 + F[k10 + ch] * w10 + F[k01 + ch] * w01 + F[k11 + ch] * w11;
+        const v = (l + (c[ch] - l) * DOP_SAT) * f;
+        d[q + ch] = L2S[v >= 1 ? 4095 : v <= 0 ? 0 : (v * 4095) | 0];
+      }
+    }
+  }
+  return img;
+}
 let _wc = null;
 function mostlyData(bmp) {
   const S = 64;
@@ -275,13 +338,14 @@ function mostlyData(bmp) {
   for (let k = 0; k < d.length; k += 4) if (d[k] > 251 && d[k + 1] > 251 && d[k + 2] > 251) w++;
   return w < S * S * 0.01;
 }
-async function fetchPhoto(url, check = false) {
-  const r = await fetch(url, { mode: 'cors' });
+async function fetchPhoto(src, z, tx, ty) {
+  const r = await fetch(src.url, { mode: 'cors' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const blob = await r.blob();
   const bmp = await createImageBitmap(blob);
   stats.bytes += blob.size;
-  if (check && !mostlyData(bmp)) { bmp.close(); throw new Error('no data (outside Austria)'); }
+  if (src.check && !mostlyData(bmp)) { bmp.close(); throw new Error('no data (outside ' + (src.dop ? 'Bavaria)' : 'Austria)')); }
+  if (src.dop) { stats.dop++; return dopFix(bmp, z, tx, ty); }
   return bmp;
 }
 
@@ -290,7 +354,7 @@ let cfg = null, level = null, photoRings = [], elevRing = null, allRings = [], a
 let inflight = 0, inflightElev = 0;
 const uploads = [];                 // {ring, s, tx, ty, data}
 const lru = new Map();              // key -> ImageBitmap | Float32Array (insertion order = age)
-const stats = { loaded: 0, failed: 0, uploaded: 0, bytes: 0, bytesElev: 0, uploadMs: 0, uploadMsMax: 0, frames: 0, gpuMB: 0 };
+const stats = { dop: 0, loaded: 0, failed: 0, uploaded: 0, bytes: 0, bytesElev: 0, uploadMs: 0, uploadMsMax: 0, frames: 0, gpuMB: 0 };
 const _fwd = new THREE.Vector3();
 let camX = 0, camZ = 0, fwdX = 0, fwdZ = 0, aheadX = 0, aheadZ = 0;
 
@@ -357,7 +421,7 @@ function schedule() {
     r.state[s] = 1; inflight++;
     const isElev = r.kind === 'elev';
     if (isElev) inflightElev++;
-    const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(PHOTO_URL(r.z, tx, ty), nearBorder(r.z, tx, ty));
+    const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(photoSource(r.z, tx, ty), r.z, tx, ty);
     p.then(data => {
       inflight--; if (isElev) inflightElev--;
       stats.loaded++;
@@ -464,6 +528,7 @@ function sampleElev(x, z) {
 
 // ------------------------------------------------------------------------------------------------ init / update
 export async function init() {
+  loadAux();   // (async: until it is there every tile comes from basemap.at)
   if (Q.get('ps') === '0' || !ctx.terrainExt) return;
   const r = ctx.renderer;
   gl = r.getContext();

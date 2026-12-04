@@ -2,7 +2,8 @@
 Writes data/forest.js  ->  window.FOREST = {w, h, data}: 1-bit mask (LSB-first, row-major), same extent/size as ORTHO,
 1 = tree pixel. Pixel (i, j) -> world x = (i+0.5)/w*WM - WM/2, z = (j+0.5)/h*DM - DM/2.
 
-Inputs: data/ortho.js (basemap.at orthophoto, ~8 m/px) and data/terrain.js (elevation, for the tree line and slope).
+Inputs: data/img/t/ (core rows of the base photo, ~8.7 m/px) and data/terrain.bin (elevation, for the tree line and slope).
+Since 2026-12b this only classifies the core (Tyrol) rows -> tools/.cache/forest_core.js; run encode_forest_region.py after it.
 Classifier (sRGB 0..255; the photo is slightly hazy/bluish, forest canopy is only a few counts greener than rock):
   * colour: dark-ish (lum 14..108), green above red, not clearly bluer than green (shaded rock is blue-grey),
     deep shadow allowed to be a bit bluish if still greener than red
@@ -20,8 +21,11 @@ OUT = os.environ.get("TJ_DATA_OUT") or os.path.join(HERE, "..", "data")
 CACHE = os.path.join(HERE, ".cache")
 TREELINE, MAX_SLOPE = 1950.0, 47.0
 
-src = open(os.path.join(OUT, "ortho.js")).read().split(",", 1)[1].rstrip("';\n")
-im = Image.open(io.BytesIO(base64.b64decode(src))).convert("RGB")
+import sys as _s; _s.path.insert(0, HERE)
+import mapframe as _M
+# the core (Tyrol) rows of the base photo (data/img/t/), 768 px per tile; output -> tools/.cache/forest_core.js, the input
+# (TJ_OLD_FOREST) of tools/encode_forest_region.py, which writes the whole-map data/forest.bin
+im = _M.load_photo(768, rows=range(_M.CORE_Y0, _M.Y0 + _M.NY))
 MW, MH = im.size
 
 # ---- terrain: elevation + slope on the height grid, upsampled to the photo size
@@ -32,7 +36,10 @@ def field(name):
     return tj[k:e].strip().strip("'\"")
 TW, TH, TS = int(field("w")), int(field("h")), float(field("scale"))
 north, south, west, east = (float(field(n)) for n in ("north", "south", "west", "east"))
-raw = base64.b64decode(field("data"))
+# core rows only (terrain.bin covers the whole Innsbruck -> Munich map)
+r0 = (_M.CORE_Y0 - _M.Y0) * 256
+raw = open(os.path.join(OUT, "terrain.bin"), "rb").read()[2 * r0 * TW:]
+TH -= r0
 hts = [(raw[2 * k] | raw[2 * k + 1] << 8) / TS for k in range(TW * TH)]
 import sys
 sys.path.insert(0, HERE)
@@ -78,5 +85,5 @@ for k in range(MW * MH):
 mask.resize((1024, 1024 * MH // MW)).save(os.path.join(CACHE, "forest_preview.png"))
 tint = Image.new("RGB", (MW, MH), (255, 40, 200))
 Image.composite(Image.blend(im, tint, 0.45), im, mask).save(os.path.join(CACHE, "forest_overlay.png"))
-open(os.path.join(OUT, "forest.js"), "w").write("window.FOREST={w:%d,h:%d,data:'%s'};\n" % (MW, MH, base64.b64encode(bytes(bits)).decode()))
+open(os.path.join(CACHE, "forest_core.js"), "w").write("window.FOREST={w:%d,h:%d,data:'%s'};\n" % (MW, MH, base64.b64encode(bytes(bits)).decode()))
 print("forest mask", MW, MH, "tree pixels %.1f%%" % (100 * cnt / (MW * MH)))

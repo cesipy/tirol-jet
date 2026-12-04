@@ -537,9 +537,9 @@ function think(dt) {
     if (d < 140 && d > 1e-3) { des.addScaledVector(_a, (140 - d) / (40 * d)); nMax = N_MAX; }
   }
   // map limits + ceiling
-  const m = 2500, hx = w.WM / 2 - m, hz = w.DM / 2 - m;
-  if (W.pos.x > hx) des.x -= 1; if (W.pos.x < -hx) des.x += 1;
-  if (W.pos.z > hz) des.z -= 1; if (W.pos.z < -hz) des.z += 1;
+  const m = 2500, hx = w.WM / 2 - m, hz = w.DM / 2 - m, mx0 = (w.X0 + w.X1) / 2, mz0 = (w.Z0 + w.Z1) / 2;
+  if (W.pos.x - mx0 > hx) des.x -= 1; if (W.pos.x - mx0 < -hx) des.x += 1;
+  if (W.pos.z - mz0 > hz) des.z -= 1; if (W.pos.z - mz0 < -hz) des.z += 1;
   if (W.pos.y > 7000) des.y = Math.min(des.y, -0.2);
   if (des.lengthSq() < 1e-8) des.copy(W.fdir);
   stepFlight(W, des, nMax, Vd, dt, h, MIN_AGL);

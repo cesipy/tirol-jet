@@ -336,7 +336,7 @@
 <div id="msg"></div>
 <div id="warn"></div>
 <canvas id="minimap" width="432" height="432"></canvas>
-<div id="credits">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
+<div id="credits">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0), colour base: Sentinel-2 cloudless 2016 by EOX – s2maps.eu (CC BY 4.0, modified Copernicus Sentinel data) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
   <div class="home">
@@ -482,10 +482,12 @@
 <div id="photoFlash"></div>
 
 <script src="data/terrain.js"></script>
-<!-- aerial photos are plain JPEG files (fast, parallel, no base64 parsing); built by tools/build_map.py + build_extras.py -->
-<link rel="preload" href="data/img/ortho.jpg" as="image">
+<!-- aerial photos are plain JPEG files (fast, parallel, no base64 parsing); built by tools/build_map.py + build_extras.py.
+     ORTHO = whole-map overview (far terrain, minimap); the per-tile photos (data/img/t/) and HIRES stream in (graphics.js) -->
+<link rel="preload" href="data/img/overview.jpg" as="image">
+<link rel="preload" href="data/terrain.bin" as="fetch" crossorigin>
 <script>
-  window.ORTHO = 'data/img/ortho.jpg';
+  window.ORTHO = 'data/img/overview.jpg';
   // hi-res chunk photos per z12 tile (tx, ty); chunk index = tile - the terrain grid's first tile (TERRAIN.tx0 / ty0)
   window.HIRES = [[2176, 1435], [2176, 1436], [2177, 1435], [2177, 1436], [2178, 1435], [2178, 1436], [2179, 1435], [2179, 1436]]
     .map(([tx, ty]) => ({ cx: tx - (TERRAIN.tx0 ?? 2176), cy: ty - (TERRAIN.ty0 ?? 1434), img: `data/img/hires_${tx}_${ty}.jpg` }));

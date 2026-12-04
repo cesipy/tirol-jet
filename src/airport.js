@@ -44,9 +44,9 @@ let R, L, dir, nrm, FA, Fdir, Fn, TH, pave, lights, lightMat, fallbackDone = fal
 
 // ------------------------------------------------------------------------------------------------ helpers
 export function makeTH(w) {   // exact height of the rendered terrain triangles (same diagonal split as world.buildTerrain)
-  const { hts, W, H, cell, WM, DM } = w;
+  const { hts, W, H, cell, X0, Z0 } = w;
   return (x, z) => {
-    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
     fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
     const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
     if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;

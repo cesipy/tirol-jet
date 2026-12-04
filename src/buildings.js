@@ -20,6 +20,8 @@ const uniforms = { uNight: { value: 0 }, uSinkR: { value: 4500 },
   uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 } };
 const meshes = [];
 let records = [];
+const MAT = { big: null, small: null };
+let coreDone = false;
 
 // ---------------------------------------------------------------- decoding
 function b64(s) { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; }
@@ -51,9 +53,9 @@ const hash = n => { n = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); n ^= n >>> 13; n 
 const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 let TH;   // exact terrain height of the rendered triangle mesh (same diagonal split as world.buildTerrain)
 function makeTerrainFn(world) {
-  const { hts, W, H, cell, WM, DM } = world;
+  const { hts, W, H, cell, X0, Z0 } = world;
   return (x, z) => {
-    let fi = (x + WM / 2) / cell - 0.5, fj = (z + DM / 2) / cell - 0.5;
+    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
     fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
     const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
     if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
@@ -168,7 +170,7 @@ function prepare(b, world) {
   let gmin = 1e9, gsum = 0;
   for (let i = 0; i < n; i++) { const g = TH(R[2 * i], R[2 * i + 1]); gmin = Math.min(gmin, g); gsum += g; }
   const gc = TH(cx, cz); gmin = Math.min(gmin, gc);
-  b.cx = cx; b.cz = cz; b.loc = loc; b.n = n; b.area = Math.abs(A);
+  b.cx = cx; b.cz = cz; b.n = n; b.area = Math.abs(A);   // (b.loc = ring relative to the centroid: made when emitted, see locOf)
   b.obb = { ux, uz, hl, hw, ocx, ocz };
   b.g0 = (gsum + gc) / (n + 1); b.base = gmin - 1.0;
   b.world = R;
@@ -181,6 +183,14 @@ function prepare(b, world) {
   return true;
 }
 
+// ring relative to the centroid (only needed while emitting: not kept per record -> less memory with 100 k+ records)
+let _loc = new Float64Array(512);
+function locOf(b) {
+  const R = b.world, n = b.n;
+  if (_loc.length < 2 * n) _loc = new Float64Array(4 * n);
+  for (let i = 0; i < n; i++) { _loc[2 * i] = R[2 * i] - b.cx; _loc[2 * i + 1] = R[2 * i + 1] - b.cz; }
+  return _loc;
+}
 function roofSides(b, eaveY) {
   const { ux, uz, hl, hw, ocx, ocz } = b.obb, rh = Math.max(0, b.h - b.eave), S = [];
   if (b.roof === 0 || rh < 0.3) return S;
@@ -199,7 +209,7 @@ function roofSides(b, eaveY) {
 
 // simple = far LOD: flat box at mid-roof height, no roof planes / wall splits / overhang (~40 % of the triangles)
 function emitBuilding(b, simple = false) {
-  const n = b.n, L0 = b.loc, cx = b.cx, cz = b.cz;
+  const n = b.n, L0 = locOf(b), cx = b.cx, cz = b.cz;
   const g0 = b.g0, base = b.base, eaveY = g0 + b.eave, topY = g0 + (simple ? b.eave + 0.45 * (b.h - b.eave) : b.h);
   const S = simple ? [] : roofSides(b, eaveY), pitched = S.length > 0;
   const hf = (x, z) => {
@@ -558,6 +568,184 @@ function buildIndex(list) {
   return { list, grid, cellSize: G, query, topAt };
 }
 
+// ---------------------------------------------------------------- mesh from the geometry writer (P/NR/CL/AT/CD/IX, origin OX/OZ)
+// The CPU copies of the attributes are dropped once uploaded (perf.preupload uploads a cell ahead of its visibility range);
+// nothing reads building geometry back (collisions / queries use the footprints).
+const freeOnUpload = function () { this.array = null; };
+function writerMesh(variant, half) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(P.slice(0, 3 * nv), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(NR.slice(0, 3 * nv), 3, true));
+  g.setAttribute('color', new THREE.BufferAttribute(CL.slice(0, 3 * nv), 3, true));
+  g.setAttribute('bAttr', new THREE.BufferAttribute(AT.slice(0, 4 * nv), 4, false));
+  g.setAttribute('bCode', new THREE.BufferAttribute(CD.slice(0, 4 * nv), 4, false));
+  g.setIndex(new THREE.BufferAttribute(nv < 65536 ? new Uint16Array(IX.subarray(0, ni)) : IX.slice(0, ni), 1));
+  g.computeBoundingSphere();
+  for (const k in g.attributes) g.attributes[k].onUpload(freeOnUpload);
+  g.index.onUpload(freeOnUpload);
+  const mesh = new THREE.Mesh(g, variant === 'small' ? MAT.small : MAT.big);
+  mesh.position.set(OX, 0, OZ);
+  mesh.castShadow = mesh.receiveShadow = true;
+  mesh.userData.center = new THREE.Vector3(OX, 0, OZ); mesh.userData.variant = variant; mesh.userData.half = half;
+  mesh.userData.tris = ni / 3;
+  mesh.visible = false;   // update() decides
+  ctx.scene.add(mesh); meshes.push(mesh);
+  ctx.perf?.preupload?.(mesh);   // built just ahead of its range: to the GPU now (budgeted), then the CPU copy goes
+  return mesh;
+}
+
+// ---------------------------------------------------------------- Bavarian rows (north of the core map): streamed per z12 tile
+// data/bld/TX_TY.bin (tools/encode_buildings.py --region; index data/bld/index.json): a tile's footprints are fetched,
+// decoded and prepared (time-sliced) when the camera (or the look-ahead point, world.stream.ahead) comes within the far-LOD
+// range + 2.5 km; each tile = 2 x 2 cells (~3.3 km) whose geometry variants (far boxes / near / small) are built only inside
+// their own visibility range (+ margin) and disposed again past it (+ hysteresis); tiles out of range drop their records.
+// Work runs in update() with a per-frame budget (one job at a time: the geometry writer is shared with the core build,
+// which finishes first). Queries: ctx.buildings.query / topAt include loaded region tiles; regionTopAt / regionHit are used by
+// environment.js for collisions north of world.CORE_Z0.
+const REG = { tiles: new Map(), list: [], job: null, scanT: 0, budget: 3, stats: { loaded: 0, dropped: 0, cells: 0, cellsDropped: 0, resident: 0, tris: 0, ms: 0 } };   // stats.tris = resident building triangles (core + Bavaria)
+let RW = null, RTILE = 0;
+function regionInit(world) {
+  RW = world; RTILE = world.WM / world.NCX;
+  fetch('data/bld/index.json').then(r => r.ok ? r.json() : null).then(j => {
+    if (!j) return;
+    for (const [k, n] of Object.entries(j.tiles)) {
+      const [tx, ty] = k.split('_').map(Number), i = tx - world.bounds.tx0, jj = ty - world.bounds.ty0;
+      const x0 = world.X0 + i * RTILE, z0 = world.Z0 + jj * RTILE;
+      const t = { key: k, tx, ty, n, idx: i + jj * world.NCX, x0, z0, x1: x0 + RTILE, z1: z0 + RTILE, state: 0, list: null, index: null, cells: null, d: 1e9 };
+      REG.tiles.set(k, t); REG.list.push(t);
+    }
+  }).catch(e => console.warn('buildings region index', e));
+}
+const rectDist = (o, x, z) => Math.hypot(Math.max(o.x0 - x, 0, x - o.x1), Math.max(o.z0 - z, 0, z - o.z1));
+function tileAt(x, z) {
+  if (!RW || z >= RW.CORE_Z0) return null;
+  const i = Math.floor((x - RW.X0) / RTILE), j = Math.floor((z - RW.Z0) / RTILE);
+  const t = REG.tiles.get(`${RW.bounds.tx0 + i}_${RW.bounds.ty0 + j}`);
+  return t && t.state === 3 ? t : null;
+}
+// region query helpers (buildings straddle tile borders by a few metres: look at the neighbours too when close)
+function regionTiles(x, z, r) {
+  const out = [];
+  for (const t of REG.list) if (t.state === 3 && x + r + 60 >= t.x0 && x - r - 60 <= t.x1 && z + r + 60 >= t.z0 && z - r - 60 <= t.z1) out.push(t);
+  return out;
+}
+function regionTopAt(x, z) { let m = -Infinity; for (const t of regionTiles(x, z, 0)) m = Math.max(m, t.index.topAt(x, z)); return m; }
+function regionHit(x, y, z, pad = 0) {
+  for (const t of regionTiles(x, z, pad)) for (const b of t.index.query(x, z, pad)) {
+    if (y > b.top + pad || y < b.base - 30) continue;
+    if (inPoly(b.pts, x, z) || (pad > 0 && x >= b.x0 - pad && x <= b.x1 + pad && z >= b.z0 - pad && z <= b.z1 + pad)) return true;
+  }
+  return false;
+}
+function withRegion(core) {
+  return Object.assign(core, {
+    coreQuery: core.query, coreTopAt: core.topAt,
+    query(x, z, r = 0) { const a = core.coreQuery(x, z, r); if (z - r < RW.CORE_Z0) for (const t of regionTiles(x, z, r)) a.push(...t.index.query(x, z, r)); return a; },
+    topAt(x, z) { return z < RW.CORE_Z0 ? Math.max(core.coreTopAt(x, z), regionTopAt(x, z)) : core.coreTopAt(x, z); },
+    regionTopAt, regionHit, region: REG,
+  });
+}
+// decode a tile file -> raw records (same fields as decode())
+function decodeTile(t, buf) {
+  const dv = new DataView(buf), n = dv.getUint32(4, true), ox = dv.getFloat32(8, true), oz = dv.getFloat32(12, true), out = [];
+  let o = 16;
+  for (let k = 0; k < n; k++) {
+    const np = dv.getUint8(o), type = dv.getUint8(o + 1), h = dv.getUint16(o + 2, true) / 10, eave = dv.getUint16(o + 4, true) / 10;
+    const roof = dv.getUint8(o + 6), flags = dv.getUint8(o + 7), levels = dv.getUint8(o + 8); o += 10;
+    let rc = null, wc = null;
+    if (flags & 2) { rc = [dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2)]; o += 3; }
+    if (flags & 4) { wc = [dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2)]; o += 3; }
+    const pts = new Float64Array(2 * np);
+    for (let i = 0; i < np; i++, o += 4) { pts[2 * i] = ox + dv.getInt16(o, true) / 4; pts[2 * i + 1] = oz + dv.getInt16(o + 2, true) / 4; }
+    out.push({ pts, type, h, eave, roof, flags, levels, rc, wc, id: 3e6 + t.idx * 1e5 + k });
+  }
+  return out;
+}
+function* prepareTileJob(t, raw) {
+  const list = [];
+  for (let i = 0; i < raw.length; i++) { if (prepare(raw[i], RW)) list.push(raw[i]); if ((i & 63) === 63) yield; }
+  list.push(...synthTowers(list, RW)); yield;
+  styleAll(list); yield;
+  roofColours(list);
+  t.list = list; t.index = buildIndex(list); yield;
+  // 2 x 2 cells
+  const h = RTILE / 2;
+  t.cells = [];
+  for (let b = 0; b < 2; b++) for (let a = 0; a < 2; a++) {
+    const x0 = t.x0 + a * h, z0 = t.z0 + b * h;
+    t.cells.push({ x0, z0, x1: x0 + h, z1: z0 + h, cx: x0 + h / 2, cz: z0 + h / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9 });
+  }
+  for (const bd of list) {
+    const c = t.cells[(bd.cz >= t.z0 + h ? 2 : 0) + (bd.cx >= t.x0 + h ? 1 : 0)];
+    (bd.area < SMALL_AREA && bd.h < 13 && bd.type !== 4 ? c.small : c.big).push(bd);
+  }
+  t.state = 3; REG.stats.loaded++;
+}
+function* cellJob(t, c, variant) {
+  const bs = variant === 'small' ? c.small : c.big;
+  nv = ni = 0; OX = c.cx; OZ = c.cz; cur = {};
+  for (let i = 0; i < bs.length; i++) {
+    const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh; emitBuilding(b, variant === 'far');
+    if ((i & 15) === 15) { yield; OX = c.cx; OZ = c.cz; }
+  }
+  if (ni && t.state === 3) { c.mesh[variant] = writerMesh(variant, c.half ?? RTILE / 4); REG.stats.cells++; REG.stats.tris += ni / 3; REG.stats.resident++; }
+  else c.mesh[variant] = 'empty';
+}
+function dropCellMesh(c, v) {
+  const m = c.mesh[v]; c.mesh[v] = null;
+  if (!m || m === 'empty') return;
+  ctx.scene.remove(m); const i = meshes.indexOf(m); if (i >= 0) meshes.splice(i, 1);
+  REG.stats.tris -= m.userData.tris; m.geometry.dispose(); REG.stats.cellsDropped++; REG.stats.resident--;
+}
+function dropTile(t) {
+  if (t.cells) for (const c of t.cells) for (const v of ['near', 'small', 'far']) dropCellMesh(c, v);
+  t.cells = null; t.list = null; t.index = null; t.state = 0; REG.stats.dropped++;
+  if (REG.job?.t === t) REG.job = null;
+}
+const VARS = ['far', 'near', 'small'];
+const REGION_FAR = { low: 4500, medium: 6000, high: 9000 };
+const BUDGET_TRIS = { low: 1.5e6, medium: 3.5e6, high: 6e6 };
+function regionUpdate(dt, farR, nearR, sinkR) {
+  if (!RW || (!REG.list.length && !REG.core)) return;
+  const cam = ctx.camera.position, ah = RW.stream?.ahead || cam;
+  // Bavarian tiles (Munich: 30-40 k buildings per tile): far range capped (REGION_FAR) and a triangle budget for all built
+  // building geometry (BUDGET_TRIS by quality): over it, far cells beyond 4 km are neither built nor kept
+  const q = ctx.quality?.level || 'medium', budget = BUDGET_TRIS[q] || BUDGET_TRIS.medium, over = REG.stats.tris > budget * 0.85, overDrop = REG.stats.tris > budget;   // (hysteresis)
+  const Rc = { far: farR, near: nearR, small: sinkR }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR };
+  if ((REG.scanT -= dt) <= 0 && !REG.job) {
+    REG.scanT = 0.25;
+    let best = null, bestP = Infinity;
+    for (const t of REG.core ? [REG.core, ...REG.list] : REG.list) {
+      t.d = t.core ? 0 : Math.min(rectDist(t, cam.x, cam.z), rectDist(t, ah.x, ah.z));
+      const R = t.core ? Rc : Rr;
+      if (t.state === 0 && t.d < R.far + 1500 && t.d < bestP) { best = { t, kind: 'load' }; bestP = t.d; }
+      if (t.state === 3 && !t.core && t.d > R.far + 3500) { dropTile(t); continue; }
+      if (t.state !== 3) continue;
+      for (const c of t.cells) {
+        c.d = Math.min(rectDist(c, cam.x, cam.z), rectDist(c, ah.x, ah.z));
+        for (const v of VARS) {
+          const lim = v === 'far' && over ? 4000 : R[v];
+          if (!c.mesh[v] && c.d < lim + 1500 && !(v === 'far' && over && c.d > 4000)) { const p = c.d - (v === 'far' ? 0 : 2000); if (p < bestP) { bestP = p; best = { t, c, v, kind: 'cell' }; } }
+          else if (c.mesh[v] && c.d > (v === 'far' && overDrop ? 5500 : R[v] + 4500)) dropCellMesh(c, v);
+        }
+      }
+    }
+    if (best?.kind === 'load') {
+      const t = best.t; t.state = 1;
+      fetch(`data/bld/${t.key}.bin`).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+        .then(buf => { if (t.state !== 1) return; t.state = 2; t.raw = decodeTile(t, buf); })
+        .catch(e => { console.warn('buildings tile', t.key, e); t.state = 4; });
+    } else if (best) REG.job = { t: best.t, c: best.c, it: cellJob(best.t, best.c, best.v) };
+    if (!REG.job) for (const t of REG.list) if (t.state === 2 && t.raw) { REG.job = { t, it: prepareTileJob(t, t.raw) }; t.raw = null; break; }
+  }
+  if (!REG.job || !coreDone) return;
+  const t0 = performance.now(), urgent = (REG.job.c?.d ?? REG.job.t.d) < nearR ? 2 : 1;
+  while (REG.job && performance.now() - t0 < REG.budget * urgent) {
+    if (REG.job.it.next().done) { REG.job = null; REG.scanT = 0; }
+  }
+  REG.stats.ms = performance.now() - t0;
+}
+
 // ---------------------------------------------------------------- init: returns at once, the build streams in
 // idle slices (~8 ms of work, then yield), cells nearest to the camera (or the airport in the menu) first.
 let bcam = null;
@@ -567,7 +755,8 @@ export async function init() {
   TH = makeTerrainFn(world);
   const q = new URLSearchParams(location.search).get('bcam');
   if (q) { const a = q.split(',').map(Number); if (a.length >= 4 && a.every(Number.isFinite)) bcam = a; }
-  OLDCENTRES = [world.ll2world(47.2687, 11.3933), world.ll2world(47.2809, 11.5078)];
+  OLDCENTRES = [world.ll2world(47.2687, 11.3933), world.ll2world(47.2809, 11.5078), world.ll2world(48.1374, 11.5755)];   // Innsbruck, Hall, München
+  regionInit(world);
   const ready = buildStreamed(world).catch(e => console.error('buildings', e));
   ctx.buildingsReady = ready;
 }
@@ -586,7 +775,35 @@ async function buildStreamed(world) {
   await pause();
   const list = [];
   for (let i = 0; i < raw.length; i++) { if (prepare(raw[i], world)) list.push(raw[i]); if ((i & 127) === 0) await pause(); }
-  // ---- synthesised church towers (churches whose OSM polygon has no separate tower)
+  const extra = synthTowers(list, world);
+  list.push(...extra);
+  styleAll(list);
+  roofColours(list);
+  records = list;
+  ctx.buildings = withRegion(buildIndex(list));   // queries work before the geometry is finished
+  await pause();
+
+  // ---- cells (3 km; big buildings and small ones separately: the small set has a distance LOD). The geometry is NOT built
+  // here any more: like the Bavarian tiles, each cell's variants are built when the camera comes within their range and
+  // disposed past it (regionUpdate). The core is one always-loaded pseudo tile.
+  MAT.big = makeMaterial(); MAT.small = makeMaterial(true);
+  const cells = new Map();
+  for (const b of list) {
+    const i = Math.floor((b.cx - world.X0) / CELL), j = Math.floor((b.cz - world.Z0) / CELL), k = i + 10000 * j;
+    let c = cells.get(k);
+    if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9, half: CELL / 2 }); }
+    (b.area < SMALL_AREA && b.h < 13 && b.type !== 4 ? c.small : c.big).push(b);
+  }
+  REG.core = { key: 'core', core: true, state: 3, cells: [...cells.values()], x0: world.X0, x1: world.X1, z0: world.CORE_Z0, z1: world.Z1, d: 0 };
+  coreDone = true;
+  work += performance.now() - ts;
+  ctx.buildings.stats = { count: list.length, cells: cells.size, workMs: Math.round(work), wallMs: Math.round(performance.now() - t0) };
+  console.log(`buildings: ${list.length} (${extra.length} synth towers) in ${cells.size} cells (geometry streamed), ` +
+    `${Math.round(work)} ms work in ${SLICE_MS} ms slices (${Math.round(performance.now() - t0)} ms wall)`);
+}
+
+function synthTowers(list, world) {
+  // synthesised church towers (churches whose OSM polygon has no separate tower)
   const extra = [];
   for (const b of list) {
     if (!(b.flags & 32)) continue;
@@ -601,57 +818,7 @@ async function buildStreamed(world) {
     t.eave = t.h - spire;
     if (prepare(t, world)) { t.base = Math.min(t.base, b.base); t.g0 = b.g0; extra.push(t); }
   }
-  list.push(...extra);
-  styleAll(list);
-  roofColours(list);
-  records = list;
-  ctx.buildings = buildIndex(list);           // queries work before the geometry is finished
-  await pause();
-
-  // ---- geometry per cell (big buildings and small ones separately: the small set has a distance LOD)
-  const cells = new Map();
-  for (const b of list) {
-    const k = Math.floor((b.cx + world.WM / 2) / CELL) + 1000 * Math.floor((b.cz + world.DM / 2) / CELL);
-    let a = cells.get(k); if (!a) cells.set(k, a = []); a.push(b);
-  }
-  const ref = ctx.game?.mode || bcam ? ctx.camera.position.clone() : world.RUNWAY.a.clone().lerp(world.RUNWAY.b, 0.5);
-  const cellC = k => [((k % 1000) + 0.5) * CELL - world.WM / 2, (Math.floor(k / 1000) + 0.5) * CELL - world.DM / 2];
-  const order = [...cells.keys()].sort((a, b) => { const [ax, az] = cellC(a), [bx, bz] = cellC(b); return Math.hypot(ax - ref.x, az - ref.z) - Math.hypot(bx - ref.x, bz - ref.z); });
-  const mat = makeMaterial(), matSmall = makeMaterial(true);
-  let tris = 0, trisFar = 0;
-  cur = {};
-  for (const k of order) for (const variant of ['near', 'small', 'far']) {   // near/far: big buildings in two LODs
-    const small = variant === 'small';
-    const bs = cells.get(k).filter(b => (b.area < SMALL_AREA && b.h < 13 && b.type !== 4) === small);
-    nv = ni = 0;
-    [OX, OZ] = cellC(k);
-    for (let i = 0; i < bs.length; i++) {
-      const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh; emitBuilding(b, variant === 'far');
-      if ((i & 31) === 31) { const ox = OX, oz = OZ; await pause(); OX = ox; OZ = oz; }
-    }
-    if (!ni) continue;
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(P.slice(0, 3 * nv), 3));
-    g.setAttribute('normal', new THREE.BufferAttribute(NR.slice(0, 3 * nv), 3, true));
-    g.setAttribute('color', new THREE.BufferAttribute(CL.slice(0, 3 * nv), 3, true));
-    g.setAttribute('bAttr', new THREE.BufferAttribute(AT.slice(0, 4 * nv), 4, false));
-    g.setAttribute('bCode', new THREE.BufferAttribute(CD.slice(0, 4 * nv), 4, false));
-    g.setIndex(new THREE.BufferAttribute(nv < 65536 ? new Uint16Array(IX.subarray(0, ni)) : IX.slice(0, ni), 1));
-    g.computeBoundingSphere();
-    const mesh = new THREE.Mesh(g, small ? matSmall : mat);
-    mesh.position.set(OX, 0, OZ);
-    mesh.castShadow = mesh.receiveShadow = true;
-    mesh.userData.center = new THREE.Vector3(OX, 0, OZ); mesh.userData.variant = variant;
-    mesh.visible = false;   // update() decides
-    ctx.scene.add(mesh); meshes.push(mesh);
-    if (variant !== 'far') tris += ni / 3; else trisFar += ni / 3;
-    await pause();
-  }
-  P = NR = CL = AT = CD = IX = null; cap = icap = 0;
-  work += performance.now() - ts;
-  ctx.buildings.stats = { count: list.length, triangles: tris, meshes: meshes.length, workMs: Math.round(work), wallMs: Math.round(performance.now() - t0) };
-  console.log(`buildings: ${list.length} (${extra.length} synth towers), ${(tris / 1e6).toFixed(2)} M tris (far LOD ${(trisFar / 1e6).toFixed(2)} M), ${meshes.length} meshes, ` +
-    `${Math.round(work)} ms work in ${SLICE_MS} ms slices (${Math.round(performance.now() - t0)} ms wall)`);
+  return extra;
 }
 
 function styleAll(list) {
@@ -691,6 +858,7 @@ function roofColours(list) {
     if (b.flags & 8 && !(b.flags & 2)) c = hash(b.id) < 0.5 ? [92, 140, 118] : [62, 60, 64];   // copper / slate spires
     if (!c) c = b.roof === 0 ? [128, 126, 122] : [[120, 72, 58], [110, 108, 106], [140, 84, 62], [84, 80, 80]][Math.floor(hash(b.id * 3 + 2) * 4)];
     b.roofCol = c.map(v => Math.round(s2l(v) * 255));
+    b.rc = b.wc = null;   // (resolved into wallCol / roofCol: less memory per record)
   }
 }
 
@@ -714,6 +882,7 @@ export function update(dt, now) {
   const det = q?.buildingDetail ?? (lvl === 'low' ? 0 : lvl === 'medium' ? 1 : 2);
   const nearR = [1500, 3000, 4500][Math.max(0, Math.min(2, det | 0))];   // full roofs / overhangs inside, boxes outside
   uniforms.uSinkR.value = sinkR;
+  regionUpdate(dt, farR, nearR, sinkR);
   // blast damage circles (damage.js): newest first, near the camera only
   const Dm = ctx.damage; let nd = 0;
   if (Dm?.areas?.length) for (let i = Dm.areas.length - 1; i >= 0 && nd < MAX_DMG; i--) {
@@ -724,7 +893,8 @@ export function update(dt, now) {
   uniforms.uDmgN.value = nd; uniforms.uDmgNow.value = Dm?.now ?? 0;
   for (const m of meshes) {
     const c = m.userData.center;
-    const dx = Math.max(0, Math.abs(c.x - cam.position.x) - CELL / 2), dz = Math.max(0, Math.abs(c.z - cam.position.z) - CELL / 2);
+    const hs = m.userData.half;
+    const dx = Math.max(0, Math.abs(c.x - cam.position.x) - hs), dz = Math.max(0, Math.abs(c.z - cam.position.z) - hs);
     const d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
     const v = m.userData.variant;
     m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : d >= nearR && d < farR;

@@ -20,7 +20,7 @@ ctx.hudStyle = { font: FONT, amber: AMB, amberDim: AMB_DIM, red: RED, halo: HALO
 
 // orthophoto for the moving map, toned like an old litho print (warm, slightly darkened). Done once.
 export function setMiniImage(img) {
-  const W = Math.round(1600 * img.width / 4096);   // ~20 m/px (4096 px = the 5 x 4 tile map, 5376 = 7 x 6)
+  const W = img.width;   // the whole-map overview photo: 256 px per z12 tile (~26 m/px; the map shows an 8 km window)
   miniBase.width = W; miniBase.height = Math.round(W * img.height / img.width);
   const g = miniBase.getContext('2d');
   g.drawImage(img, 0, 0, miniBase.width, miniBase.height);
@@ -836,7 +836,7 @@ function drawMini(plane) {
   mx.beginPath(); mx.arc(MR, MR, MAP_R, 0, 7); mx.clip();
   mx.fillStyle = NIGHT; mx.fillRect(0, 0, MSZ, MSZ);
   const s = miniBase.width / world.WM;   // base px per metre
-  mx.drawImage(miniBase, (mcx + world.WM / 2 - RANGE) * s, (mcz + world.DM / 2 - RANGE) * s, 2 * RANGE * s, 2 * RANGE * s, MR - MAP_R, MR - MAP_R, 2 * MAP_R, 2 * MAP_R);
+  mx.drawImage(miniBase, (mcx - world.X0 - RANGE) * s, (mcz - world.Z0 - RANGE) * s, 2 * RANGE * s, 2 * RANGE * s, MR - MAP_R, MR - MAP_R, 2 * MAP_R, 2 * MAP_R);
   // range ring
   mx.beginPath(); mx.arc(MR, MR, MAP_R / 2, 0, 7); mx.setLineDash(DASH_RING); mx.lineWidth = 1; mx.strokeStyle = 'rgba(230,220,196,0.35)'; mx.stroke(); mx.setLineDash(DASH_NONE);
   // places

@@ -367,57 +367,104 @@ function buildWaterMask() {
   waterUniform.value = t;
 }
 
-// ---- hi-res chunk photos (skipped when !quality.hiresPhotos): decode off the main thread (createImageBitmap), match
-// colour to the base ortho, upload one per frame (dynamic resolution held over the upload hitch), fade in
-const hiQueue = [], hiTextures = [];
+// ---- per-chunk photos, STREAMED (2026-12b): every terrain chunk (= one z12 tile) has its own photo in the mapHi sampler:
+// the 2048² hi-res JPEG where one exists (window.HIRES, quality.hiresPhotos) else the 768² base tile data/img/t/TX_TY.jpg
+// (~8.7 m/px). The whole-map `map` sampler only holds the coarse overview (256 px per tile) for the far terrain. Photos are
+// fetched + decoded off the main thread (createImageBitmap) for chunks within TEX_R of the camera (or of the look-ahead
+// point, world.stream), uploaded one per frame (a 2048² one holds dynamic resolution), faded in, and dropped again past
+// TEX_R + TEX_HYST. Hi-res photos get a colour gain matched to the overview (same area).
+const hiTextures = new Set();
 const anisoOf = () => Math.min(ctx.quality?.anisotropy || 4, ctx.renderer.capabilities.getMaxAnisotropy());
-async function loadHires() {
-  if (ctx.quality && ctx.quality.hiresPhotos === false) return;
-  const list = window.HIRES || [], w = ctx.world, have = new Set(list.map(h => `${h.cx},${h.cy}`));
-  const oimg = ctx.orthoImg, S = 24;
-  const mean = (src, sx, sy, sw, sh) => {
-    const c = document.createElement('canvas'); c.width = c.height = S;
-    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(src, sx, sy, sw, sh, 0, 0, S, S);
-    const d = x.getImageData(0, 0, S, S).data, m = [0, 0, 0];
-    for (let k = 0; k < d.length; k += 4) for (let c3 = 0; c3 < 3; c3++) m[c3] += Math.pow(d[k + c3] / 255, 2.2);
-    return m.map(v => v / (S * S));
-  };
-  for (const h of list) {
-    try {
-      const blob = await (await fetch(h.img)).blob();
-      const img = await createImageBitmap(blob, { imageOrientation: 'flipY' });   // ImageBitmaps ignore texture.flipY
-      const tex = new THREE.Texture(img);
+const TEX_R = { low: 7000, medium: 12000, high: 18000 }, TEX_HYST = 6000, TEX_INFLIGHT = 3;
+const photo = { list: [], inflight: 0, queue: [], loaded: 0, dropped: 0, bytes: 0 };
+function chunkPhotoInit() {
+  const w = ctx.world, hires = new Map((window.HIRES || []).map(h => [`${h.cx},${h.cy}`, h.img]));
+  for (const m of w.chunks) {
+    const { cx, cy } = m.userData, tx = w.bounds.tx0 + cx, ty = w.bounds.ty0 + cy;
+    photo.list.push({ m, key: `${cx},${cy}`, tile: `data/img/t/${tx}_${ty}.jpg`, hires: hires.get(`${cx},${cy}`) || null, state: 0, tex: null, bmp: null, gen: 0 });
+  }
+}
+const overviewMean = (cx, cy) => {   // mean linear colour of a chunk in the overview photo (ctx.orthoImg)
+  const w = ctx.world, oimg = ctx.orthoImg, S = 24, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(oimg, cx * w.CHUNK / w.W * oimg.width, cy * w.CHUNK / w.H * oimg.height, w.CHUNK / w.W * oimg.width, w.CHUNK / w.H * oimg.height, 0, 0, S, S);
+  return meanOf(x, S);
+};
+function meanOf(x, S) {
+  const d = x.getImageData(0, 0, S, S).data, m = [0, 0, 0];
+  for (let k = 0; k < d.length; k += 4) for (let c3 = 0; c3 < 3; c3++) m[c3] += Math.pow(d[k + c3] / 255, 2.2);
+  return m.map(v => v / (S * S));
+}
+async function loadChunkPhoto(it, gen) {
+  const useHi = it.hires && ctx.quality?.hiresPhotos !== false;
+  const r = await fetch(useHi ? it.hires : it.tile);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const blob = await r.blob();
+  const bmp = await createImageBitmap(blob, { imageOrientation: 'flipY' });   // ImageBitmaps ignore texture.flipY
+  if (gen !== it.gen) { bmp.close(); return; }
+  let gain = [1, 1, 1];
+  if (useHi) {   // colour-match the hi-res photo to the base photo of the same area
+    const S = 24, c = document.createElement('canvas'); c.width = c.height = S;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(bmp, 0, 0, S, S);
+    const mh = meanOf(x, S), mo = overviewMean(it.m.userData.cx, it.m.userData.cy);
+    gain = mo.map((v, i) => Math.max(0.8, Math.min(1.25, v / Math.max(mh[i], 1e-4))));
+  }
+  photo.bytes += blob.size;
+  photo.queue.push({ it, bmp, gain, gen, hi: useHi });
+}
+function dropChunkPhoto(it) {
+  it.gen++;
+  const mat = terrainMats.get(it.key);
+  if (mat) { mat.uniforms.hiOn.value = 0; mat.uniforms.mapHi.value = black; }
+  if (it.tex) { it.tex.dispose(); hiTextures.delete(it.tex); it.tex = null; }
+  if (it.bmp) { it.bmp.close(); it.bmp = null; }
+  it.state = 0; photo.dropped++;
+}
+let photoScanT = 0;
+function pumpChunkPhotos(dt) {
+  const w = ctx.world, lvl = ctx.quality?.level || 'medium', R = TEX_R[lvl] || TEX_R.medium;
+  if ((photoScanT -= dt) <= 0) {
+    photoScanT = 0.2;
+    const ahead = w.stream?.ahead, cand = [];
+    for (const it of photo.list) {
+      const u = it.m.userData, b = u.box;
+      let d = u.d ?? 0;
+      if (ahead) { const dx = Math.max(b.x0 - ahead.x, 0, ahead.x - b.x1), dz = Math.max(b.z0 - ahead.z, 0, ahead.z - b.z1); d = Math.min(d, Math.hypot(dx, dz)); }
+      if (it.state === 0 && d < R) cand.push([d, it]);
+      else if (it.state === 3 && d > R + TEX_HYST) dropChunkPhoto(it);
+    }
+    cand.sort((a, b) => a[0] - b[0]);
+    for (const [, it] of cand) {
+      if (photo.inflight >= TEX_INFLIGHT) break;
+      it.state = 1; photo.inflight++;
+      const gen = ++it.gen;
+      loadChunkPhoto(it, gen).catch(e => { console.warn('chunk photo', it.key, e); if (gen === it.gen) it.state = 4; })
+        .finally(() => { photo.inflight--; });
+    }
+  }
+  const q = photo.queue.shift();   // one upload per frame
+  if (q) {
+    const { it, bmp, gain, gen, hi } = q, mat = terrainMats.get(it.key);
+    if (gen !== it.gen || !mat) bmp.close();
+    else {
+      const tex = new THREE.Texture(bmp);
       tex.flipY = false; tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = anisoOf();
       tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping; tex.minFilter = THREE.LinearMipmapLinearFilter; tex.generateMipmaps = true;
       tex.needsUpdate = true;
-      const u0 = h.cx * w.CHUNK / w.W, v0 = h.cy * w.CHUNK / w.H;
-      const mo = mean(oimg, u0 * oimg.width, v0 * oimg.height, w.CHUNK / w.W * oimg.width, w.CHUNK / w.H * oimg.height);
-      const mh = mean(img, 0, 0, img.width, img.height);
-      const gain = mo.map((v, i) => Math.max(0.8, Math.min(1.25, v / Math.max(mh[i], 1e-4))));
-      const edge = [!have.has(`${h.cx - 1},${h.cy}`), !have.has(`${h.cx + 1},${h.cy}`), !have.has(`${h.cx},${h.cy - 1}`), !have.has(`${h.cx},${h.cy + 1}`)].map(Number);
-      hiQueue.push({ key: `${h.cx},${h.cy}`, tex, gain, edge });
-    } catch (e) { console.warn('hires', h.cx, h.cy, e); }
-    await new Promise(r => setTimeout(r, 0));
-  }
-}
-const fading = [];
-function pumpHires(dt) {
-  const item = hiQueue.shift();
-  if (item) {
-    const m = terrainMats.get(item.key);
-    if (m) {
-      ctx.perf?.holdDynRes?.(1);   // 2048² upload + mip generation: don't let dynamic resolution react to this frame
-      ctx.renderer.initTexture(item.tex);
-      hiTextures.push(item.tex);
-      m.uniforms.mapHi.value = item.tex; m.uniforms.hiGain.value.fromArray(item.gain); m.uniforms.hiEdge.value.fromArray(item.edge);
-      fading.push(m);
+      if (hi) ctx.perf?.holdDynRes?.(1);   // 2048² upload + mip generation: don't let dynamic resolution react to this frame
+      ctx.renderer.initTexture(tex);
+      bmp.close(); tex.image = null;   // uploaded: no CPU copy (a quality change reloads the photos instead of re-uploading)
+      hiTextures.add(tex); it.tex = tex; it.state = 3; photo.loaded++;
+      mat.uniforms.mapHi.value = tex; mat.uniforms.hiGain.value.fromArray(gain); mat.uniforms.hiEdge.value.set(0, 0, 0, 0);
+      if (!fading.includes(mat)) fading.push(mat);
     }
   }
   for (let i = fading.length - 1; i >= 0; i--) {
     const u = fading[i].uniforms.hiOn; u.value = Math.min(1, u.value + dt * 1.5);
-    if (u.value >= 1) fading.splice(i, 1);
+    if (u.value >= 1 || fading[i].uniforms.mapHi.value === black) fading.splice(i, 1);
   }
 }
+const fading = [];
 
 
 // ------------------------------------------------------------------------------------------------ overcast layer
@@ -537,7 +584,7 @@ class CloudPass extends Pass {
 // CPU twin of the cumulus density (no detail) – transmittance along a ray, for sun-glare occlusion
 function heightLoAt(x, z) {
   const w = ctx.world, H = HEIGHT_LO; if (!H.data) return 0;
-  const fx = Math.max(0, Math.min(H.W - 1.001, ((x / w.WM) + 0.5) * H.W - 0.5)), fz = Math.max(0, Math.min(H.H - 1.001, ((z / w.DM) + 0.5) * H.H - 0.5));
+  const fx = Math.max(0, Math.min(H.W - 1.001, (x - w.X0) / w.WM * H.W - 0.5)), fz = Math.max(0, Math.min(H.H - 1.001, (z - w.Z0) / w.DM * H.H - 0.5));
   const i = fx | 0, j = fz | 0, a = fx - i, b = fz - j, d = H.data, k = j * H.W + i;
   return ((d[k] * (1 - a) + d[k + 1] * a) * (1 - b) + (d[k + H.W] * (1 - a) + d[k + H.W + 1] * a) * b) / 255 * 3000 + 400;
 }
@@ -886,11 +933,12 @@ export async function init() {
   // the OSM water module (water.js, window.WATER) draws the Inn as a mesh: then no colour-based mask (waterMap stays black -> the
   // shader's water branch is never taken, no double glint)
   setTimeout(() => { try { if (!window.WATER) buildWaterMask(); } catch (e) { console.warn('water mask', e); } }, 50);
-  setTimeout(() => loadHires(), 200);
+  chunkPhotoInit();
+  ctx.chunkPhotos = photo;
   setTimeout(() => { try { makeDetailTextures(); } catch (e) { console.warn("detail textures", e); } }, 120);
   ctx.onQualityChange?.push(() => {
     const a = anisoOf();
-    for (const t of hiTextures) if (t.anisotropy !== a) { t.anisotropy = a; t.needsUpdate = true; ctx.perf?.holdDynRes?.(1); }
+    if ([...hiTextures].some(t => t.anisotropy !== a)) for (const it of photo.list) if (it.state) dropChunkPhoto(it);   // reload (no CPU copies)
   });
 
   makeCumulus();
@@ -917,7 +965,7 @@ export function update(dt, now) {
     camera.rotation.set(dbgCam.pitch * DEG, -dbgCam.hdg * DEG, 0, 'YXZ');
     camera.updateMatrixWorld();
   }
-  pumpHires(dt);
+  pumpChunkPhotos(dt);
   updateShadows(dt);
   // environment map after time-of-day changes (throttled)
   envT -= dt;

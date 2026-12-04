@@ -16,13 +16,13 @@ function hav(lat1, lon1, lat2, lon2) {
   return 2 * R * Math.asin(Math.sqrt(a));
 }
 
-test('world map extent ≈ 46.5 × 39.8 km (z12 tiles x 2175-2181, y 1433-1438), centred on 0,0', { skip }, () => {
-  near(world.WM, 46464, 300, 'width'); near(world.DM, 39826, 300, 'depth');
-  near(world.X0, -world.WM / 2, 0.01, 'west edge'); near(world.Z0, -world.DM / 2, 0.01, 'north edge');
-  const c = world.ll2world((world.bounds.north + world.bounds.south) / 2, (world.bounds.east + world.bounds.west) / 2);
-  near(c.x, 0, 1, 'centre x');
-  // Mercator: the latitude midpoint is NOT exactly at z=0, but close
-  near(c.z, 0, 150, 'centre z');
+test('world map extent ≈ 46.5 × 126 km (z12 tiles x 2175-2181, y 1420-1438: Innsbruck -> Munich), fixed frame', { skip }, () => {
+  near(world.WM, 46464, 300, 'width'); near(world.DM, 126117, 300, 'depth');
+  near(world.X0, -world.WM / 2, 0.01, 'west edge (x is still symmetric)');
+  near(world.Z0, -106203.6, 1, 'north edge (48.2247 N)'); near(world.Z1, 19913.2, 1, 'south edge (unchanged)');
+  near(world.CORE_Z0, -19913.2, 1, 'north edge of the core (Tyrol) map');
+  const m = world.ll2world(48.1374, 11.5755); assert.ok(world.inMap(m.x, m.z), 'Marienplatz on the map');
+  const a = world.ll2world(48.2188, 11.6247); assert.ok(world.inMap(a.x, a.z), 'Allianz Arena on the map');
 });
 
 test('world frame is fixed (independent of the baked extent): known points keep their coordinates', { skip }, () => {
@@ -70,8 +70,8 @@ test('heightAt is continuous (bilinear): no jumps > slope bound between 1 m step
   // max real slope ~ 60° on a 26 m grid → |Δh| per metre ≤ ~2 m. Probe chunk boundaries specially.
   let worst = 0, where = '';
   const xs = [], step = 1;
-  for (let cx = 1; cx < world.NCX; cx++) xs.push(cx * world.CHUNK * world.cell - world.WM / 2);
-  for (const x0 of xs) for (let z = -world.DM / 2 + 500; z < world.DM / 2 - 500; z += 397) {
+  for (let cx = 1; cx < world.NCX; cx++) xs.push(cx * world.CHUNK * world.cell + world.X0);
+  for (const x0 of xs) for (let z = world.Z0 + 500; z < world.Z1 - 500; z += 397) {
     for (let dx = -40; dx < 40; dx += step) {
       const d = Math.abs(world.heightAt(x0 + dx + step, z) - world.heightAt(x0 + dx, z));
       if (d > worst) { worst = d; where = `x=${(x0 + dx).toFixed(0)} z=${z.toFixed(0)}`; }
@@ -87,20 +87,21 @@ test('heightAt is continuous (bilinear): no jumps > slope bound between 1 m step
 });
 
 test('heightAt matches the terrain mesh vertices (photo/mesh/physics share one grid)', { skip }, () => {
-  // vertex (i,j) sits at ((i+.5)*cell - WM/2, (j+.5)*cell - DM/2) with height hts[j*W+i]
-  for (const [i, j] of [[10, 10], [640, 512], [255, 256], [256, 255], [1000, 900]]) {
-    const x = (i + 0.5) * world.cell - world.WM / 2, z = (j + 0.5) * world.cell - world.DM / 2;
+  // vertex (i,j) sits at ((i+.5)*cell + X0, (j+.5)*cell + Z0) with height hts[j*W+i]
+  for (const [i, j] of [[10, 10], [640, 512], [255, 256], [256, 255], [1000, 900], [900, 4000]]) {
+    const x = (i + 0.5) * world.cell + world.X0, z = (j + 0.5) * world.cell + world.Z0;
     near(world.heightAt(x, z), world.hts[j * world.W + i], 0.01, `vertex ${i},${j}`);
   }
 });
 
 test('named places sit on the map and above ground; peak labels carry elevation', { skip }, () => {
   for (const p of world.places) {
-    assert.ok(Math.abs(p.p.x) < world.WM / 2 && Math.abs(p.p.z) < world.DM / 2, `${p.n} inside map`);
+    assert.ok(world.inMap(p.p.x, p.p.z), `${p.n} inside map`);
     assert.ok(p.p.y > world.heightAt(p.p.x, p.p.z), `${p.n} label above ground`);
     if (p.cls === 'peak') assert.match(p.n, /\d{4} m$/, `${p.n} has elevation`);
   }
   assert.ok(world.place('Innsbruck') && world.place('Absam') && world.place('Gnadenwald'), 'key towns exist');
+  assert.ok(world.place('München') && world.place('Starnberg') && world.place('Mittenwald') && world.place('Benediktenwand'), 'Bavarian places exist');
 });
 
 test('default spawn / airport label are near the real airport', { skip }, () => {
@@ -110,24 +111,37 @@ test('default spawn / airport label are near the real airport', { skip }, () => 
 
 await assertImports(test);
 
-test('terrain mesh: every chunk / LOD has valid indices, finite positions, sane skirts', { skip }, async () => {
+test('terrain mesh (streamed): coarse LODs everywhere, full LODs built around the camera, valid indices, sane skirts', { skip }, async () => {
   const THREE = await import('three');
-  const grp = world.chunks.length ? null : world.buildTerrain(new THREE.Texture());
+  if (!world.chunks.length) world.buildTerrain(new THREE.Texture());
   assert.equal(world.chunks.length, world.NCX * world.NCY, 'chunk count');
-  let tris = [0, 0, 0];
-  for (const m of world.chunks) {
-    const lods = m.userData.lods || [m.geometry];
-    const n = lods[0].attributes.position.count, P = lods[0].attributes.position.array;
+  const check = (m, g, l) => {
+    const P = g.attributes.position.array, ix = g.index.array; let mx = 0;
     for (let i = 0; i < P.length; i++) if (!Number.isFinite(P[i])) assert.fail(`NaN position in chunk ${m.userData.cx},${m.userData.cy}`);
-    lods.forEach((g, l) => {
-      const ix = g.index.array; let mx = 0; for (let i = 0; i < ix.length; i++) if (ix[i] > mx) mx = ix[i];
-      assert.ok(mx < g.attributes.position.count, `chunk ${m.userData.cx},${m.userData.cy} LOD${l}: index ${mx} ≥ vertex count ${g.attributes.position.count}`);
-      assert.equal(ix.length % 3, 0); tris[l] = (tris[l] || 0) + ix.length / 3;
-    });
-    if (m.userData.skirt !== undefined) assert.ok(m.userData.skirt >= 0 && m.userData.skirt < 400, `skirt depth ${m.userData.skirt}`);
-    void n;
+    for (let i = 0; i < ix.length; i++) if (ix[i] > mx) mx = ix[i];
+    assert.ok(mx < g.attributes.position.count, `chunk ${m.userData.cx},${m.userData.cy} LOD${l}: index ${mx} ≥ vertex count`);
+    assert.equal(ix.length % 3, 0);
+    return ix.length / 3;
+  };
+  const tris = [0, 0, 0, 0];
+  for (const m of world.chunks) {
+    const L = m.userData.lods;
+    assert.ok(L[2] && L[3], 'coarse LODs always present');
+    tris[2] += check(m, L[2], 2); tris[3] += check(m, L[3], 3);
+    assert.ok(m.userData.skirt >= 0 && m.userData.skirt < 600, `skirt depth ${m.userData.skirt}`);
   }
-  console.log(`  terrain triangles per LOD (all chunks): ${tris.map(t => (t / 1e6).toFixed(2) + ' M').join(' / ')}`);
-  if (tris.length > 1 && tris[1]) assert.ok(tris[1] < tris[0] * 0.4, 'LOD1 should have < 40 % of LOD0 triangles');
-  void grp;
+  assert.ok(tris[3] < tris[2] * 0.4, 'LOD3 < 40 % of LOD2');
+  // stream around Munich: the nearest chunks get their full buffers (stride 1 / 2), far ones stay coarse
+  const p = world.ll2world(48.1374, 11.5755).setY(1200);
+  world.updateTerrainLod(p, 1, Infinity); world.updateTerrainLod(p, 1, Infinity);   // (2nd call: LOD switch once built)
+  const full = world.chunks.filter(m => m.userData.full);
+  assert.ok(full.length >= 4 && full.length < 40, `${full.length} full chunks around Munich`);
+  for (const m of full) { tris[0] += check(m, m.userData.lods[0], 0); tris[1] += check(m, m.userData.lods[1], 1); }
+  assert.ok(tris[1] < tris[0] * 0.4, 'LOD1 < 40 % of LOD0');
+  const here = world.chunks.find(m => { const b = m.userData.box; return p.x >= b.x0 && p.x <= b.x1 && p.z >= b.z0 && p.z <= b.z1; });
+  assert.ok(here?.userData.full && here.userData.lod === 0, 'chunk under the camera is at full detail');
+  // moving far away drops them again (hysteresis)
+  world.updateTerrainLod(world.ll2world(47.15, 11.3).setY(1500), 1, Infinity);
+  assert.ok(!here.userData.full && here.userData.lods[0] === null, 'far chunk disposed its full buffer');
+  console.log(`  terrain triangles: coarse ${(tris[2] / 1e6).toFixed(2)} M / ${(tris[3] / 1e6).toFixed(2)} M, full (around Munich) ${(tris[0] / 1e6).toFixed(2)} M`);
 });

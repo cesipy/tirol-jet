@@ -9,7 +9,7 @@ Run: python3 tools/build_water.py     (Overpass result cached in tools/.cache/wa
 
 Output layout (all base64, little endian):
   WATER.polys: per area   u8 kind (0 river, 1 lake/reservoir, 2 pond/basin, 3 stream/canal area), u8 nrings,
-                          per ring u16 npts, npts x (i16 x, i16 z) world metres (ring 0 = outer CCW-agnostic, others holes)
+                          per ring u16 npts, npts x (i32 x, i32 z) world metres (v:2; v:1 had i16) (ring 0 = outer CCW-agnostic, others holes)
   WATER.lines: per line   u8 kind (0 river, 1 stream, 2 canal/ditch), u8 width_m (0 = unknown), u16 npts,
                           npts x (i16 x, i16 z) in flow (downstream) order
   WATER.bridges: per deck u8 kind (0 road, 1 rail, 2 path), u8 width_m, u8 layer, u8 0, u16 npts, npts x (i16 x, i16 z)
@@ -92,10 +92,10 @@ def simplify_ring(r, tol):
     return out
 
 def quant(pts):
-    """round to whole metres, drop consecutive duplicates, clamp to int16"""
+    """round to whole metres, drop consecutive duplicates"""
     out = []
     for x, z in pts:
-        q = (max(-32767, min(32767, int(round(x)))), max(-32767, min(32767, int(round(z)))))
+        q = (int(round(x)), int(round(z)))
         if not out or out[-1] != q: out.append(q)
     if len(out) > 1 and out[0] == out[-1]: out.pop()
     return out
@@ -175,7 +175,8 @@ for el in els:
 
 # clip to the map rectangle (drop areas entirely outside, keep partial ones - the GPU clips nothing, so cut the ring by
 # the rectangle with Sutherland-Hodgman: fine for the outer rings of river polygons crossing the map edge)
-HX, HZ = WM / 2, DM / 2
+import mapframe as MF
+XA, XB, ZA, ZB = MF.MX0, MF.MX1, MF.MZ0, MF.MZ1   # map rectangle (not centred on the origin)
 def clip_rect(r):
     def clip(pts, inside, inter):
         out = []
@@ -190,22 +191,21 @@ def clip_rect(r):
         return lambda p, q: (xc, p[1] + (q[1] - p[1]) * (xc - p[0]) / (q[0] - p[0]))
     def iz(zc):
         return lambda p, q: (p[0] + (q[0] - p[0]) * (zc - p[1]) / (q[1] - p[1]), zc)
-    r = clip(r, lambda p: p[0] >= -HX, ix(-HX))
-    if r: r = clip(r, lambda p: p[0] <= HX, ix(HX))
-    if r: r = clip(r, lambda p: p[1] >= -HZ, iz(-HZ))
-    if r: r = clip(r, lambda p: p[1] <= HZ, iz(HZ))
+    r = clip(r, lambda p: p[0] >= XA, ix(XA))
+    if r: r = clip(r, lambda p: p[0] <= XB, ix(XB))
+    if r: r = clip(r, lambda p: p[1] >= ZA, iz(ZA))
+    if r: r = clip(r, lambda p: p[1] <= ZB, iz(ZB))
     return r
 
 polys = []
 seen = set()
 for kind, rings in areas:
     o = rings[0]
-    if all(abs(x) > HX for x, _ in o) or all(abs(z) > HZ for _, z in o):
-        xs, zs = [p[0] for p in o], [p[1] for p in o]
-        if max(xs) < -HX or min(xs) > HX or max(zs) < -HZ or min(zs) > HZ: continue
+    xs, zs = [p[0] for p in o], [p[1] for p in o]
+    if max(xs) < XA or min(xs) > XB or max(zs) < ZA or min(zs) > ZB: continue
     out = []
     for i, r in enumerate(rings):
-        if any(abs(x) > HX or abs(z) > HZ for x, z in r): r = clip_rect(r)
+        if any(not MF.in_map(x, z) for x, z in r): r = clip_rect(r)
         r = quant(simplify_ring(r, 2.0)) if len(r) >= 3 else []
         if len(r) < 3 or len(r) > 65535 or abs(area(r)) < (4 if i else 60):   # skip tiny ponds (< 60 m²) and slivers
             if i == 0: break
@@ -235,7 +235,7 @@ while lines:
     chains.append((k, wd, pts))
 LINES = []
 for k, wd, pts in chains:
-    pts = [p for p in pts if abs(p[0]) < HX + 200 and abs(p[1]) < HZ + 200]
+    pts = [p for p in pts if MF.in_map(p[0], p[1], 200)]
     if len(pts) < 2: continue
     pts = quant(dp(pts, 2.0))
     if len(pts) >= 2: LINES.append((k, wd, pts))
@@ -268,7 +268,7 @@ for t, pts in bridges_raw:
     BR.append((kind, int(min(60, max(2, round(wd)))), max(0, min(9, layer)), pts))
 
 # ---------------------------------------------------------------- encode
-def pack_pts(pts): return b"".join(struct.pack("<hh", x, z) for x, z in pts)
+def pack_pts(pts): return b"".join(struct.pack("<ii", x, z) for x, z in pts)
 bp = bytearray()
 for k, rings in polys:
     rings = rings[:255]
@@ -285,7 +285,7 @@ b64 = lambda b: base64.b64encode(bytes(b)).decode()
 nv = sum(len(r) for _, rs in polys for r in rs)
 open(os.path.join(OUT, "water.js"), "w").write(
     "// OSM water areas, river centrelines, bridges (tools/build_water.py). © OpenStreetMap contributors (ODbL)\n"
-    "window.WATER={v:1,np:%d,nl:%d,nb:%d,polys:'%s',lines:'%s',bridges:'%s'};\n"
+    "window.WATER={v:2,np:%d,nl:%d,nb:%d,polys:'%s',lines:'%s',bridges:'%s'};\n"
     % (len(polys), len(LINES), len(BR), b64(bp), b64(bl), b64(bb)))
 kinds = [sum(1 for k, _ in polys if k == i) for i in range(4)]
 print(f"areas {len(polys)} (river {kinds[0]}, lake {kinds[1]}, pond {kinds[2]}, stream {kinds[3]}), {nv} vertices; "

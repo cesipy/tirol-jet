@@ -31,24 +31,25 @@ const srgb = hex => new THREE.Color(hex);     // THREE.Color(hex) converts sRGB 
 // ------------------------------------------------------------------------------------------------ decode
 function decode() {
   const bin = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return new DataView(u.buffer); };
-  const pts = (dv, o, n) => { const a = []; for (let i = 0; i < n; i++) a.push([dv.getInt16(o + 4 * i, true), dv.getInt16(o + 4 * i + 2, true)]); return a; };
+  const P = (D.v || 1) >= 2 ? 8 : 4;   // bytes per point: v2 = i32 x, z (map > +-32 km), v1 = i16
+  const pts = (dv, o, n) => { const a = []; for (let i = 0; i < n; i++) a.push(P === 8 ? [dv.getInt32(o + 8 * i, true), dv.getInt32(o + 8 * i + 4, true)] : [dv.getInt16(o + 4 * i, true), dv.getInt16(o + 4 * i + 2, true)]); return a; };
   const polys = [], lines = [], bridges = [];
   let dv = bin(D.polys), o = 0;
   while (o < dv.byteLength) {
     const kind = dv.getUint8(o), nr = dv.getUint8(o + 1); o += 2;
     const rings = [];
-    for (let r = 0; r < nr; r++) { const n = dv.getUint16(o, true); o += 2; rings.push(pts(dv, o, n)); o += 4 * n; }
+    for (let r = 0; r < nr; r++) { const n = dv.getUint16(o, true); o += 2; rings.push(pts(dv, o, n)); o += P * n; }
     polys.push({ kind, rings });
   }
   dv = bin(D.lines); o = 0;
   while (o < dv.byteLength) {
     const kind = dv.getUint8(o), width = dv.getUint8(o + 1), n = dv.getUint16(o + 2, true); o += 4;
-    lines.push({ kind, width, pts: pts(dv, o, n) }); o += 4 * n;
+    lines.push({ kind, width, pts: pts(dv, o, n) }); o += P * n;
   }
   dv = bin(D.bridges); o = 0;
   while (o < dv.byteLength) {
     const kind = dv.getUint8(o), width = dv.getUint8(o + 1), layer = dv.getUint8(o + 2), n = dv.getUint16(o + 4, true); o += 6;
-    bridges.push({ kind, width, layer, pts: pts(dv, o, n) }); o += 4 * n;
+    bridges.push({ kind, width, layer, pts: pts(dv, o, n) }); o += P * n;
   }
   return { polys, lines, bridges };
 }
@@ -209,7 +210,7 @@ function updateHorizon(px, pz) {
     let best = -0.2, bd = 30000, bh = 600, t = 60;
     for (let s = 0; s < 70 && t < 32000; s++) {
       const x = px + dx * t, z = pz + dz * t;
-      if (Math.abs(x) > w.WM / 2 || Math.abs(z) > w.DM / 2) break;
+      if (!w.inMap(x, z)) break;
       const h = w.heightAt(x, z), e = (h - y0) / t;
       if (e > best) { best = e; bd = t; bh = h; }
       t = t * 1.07 + 25;
@@ -348,7 +349,7 @@ function buildMask(polys) {
   const sx = MW / w.WM, sz = MH / w.DM;
   for (const p of polys) {
     g.beginPath();
-    for (const r of p.rings) { r.forEach(([x, z], i) => (i ? g.lineTo : g.moveTo).call(g, (x + w.WM / 2) * sx, (z + w.DM / 2) * sz)); g.closePath(); }
+    for (const r of p.rings) { r.forEach(([x, z], i) => (i ? g.lineTo : g.moveTo).call(g, (x - w.X0) * sx, (z - w.Z0) * sz)); g.closePath(); }
     g.fill('evenodd');
   }
   const px = g.getImageData(0, 0, MW, MH).data, d = new Uint8Array(MW * MH);
@@ -357,7 +358,7 @@ function buildMask(polys) {
   t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true; t.needsUpdate = true;
   Object.assign(water, { mask: t, maskW: MW, maskH: MH });
   water.isWater = (x, z) => {
-    const i = Math.floor((x + w.WM / 2) * sx), j = Math.floor((z + w.DM / 2) * sz);
+    const i = Math.floor((x - w.X0) * sx), j = Math.floor((z - w.Z0) * sz);
     return i >= 0 && j >= 0 && i < MW && j < MH && d[j * MW + i] > 127;
   };
 }
@@ -494,7 +495,7 @@ function buildBridges(raw, polys, st) {
 
 async function build() {
   const t0 = performance.now(), w = ctx.world, hAt = w.heightAt, perf = ctx.perf;
-  const yieldMaybe = async () => { if (perf?.shouldYield?.(10)) await perf.yield(); };
+  const yieldMaybe = async () => { if (perf?.shouldYield?.(5)) await perf.yield(); };
   const { polys, lines, bridges: rawBridges } = decode();
   for (const p of polys) {
     let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
@@ -515,10 +516,10 @@ async function build() {
   const polyGrid = new Grid(400);
   polys.forEach(p => polyGrid.add(p.x0, p.z0, p.x1, p.z1, p));
   const waterAt = (x, z, self) => { let r = false; polyGrid.near(x, z, 0, p => { if (!r && p !== self && inPoly(x, z, p)) r = true; }); return r; };
-  const bank = new Grid(40), HX = w.WM / 2 - 3, HZ = w.DM / 2 - 3;
+  const bank = new Grid(40), ex0 = w.X0 + 3, ex1 = w.X1 - 3, ez0 = w.Z0 + 3, ez1 = w.Z1 - 3;
   for (const p of polys) for (const r of p.rings) for (let i = 0; i < r.length; i++) {
     const [ax, az] = r[i], [bx, bz] = r[(i + 1) % r.length];
-    if ((Math.abs(ax) > HX && Math.abs(bx) > HX && Math.sign(ax) === Math.sign(bx)) || (Math.abs(az) > HZ && Math.abs(bz) > HZ && Math.sign(az) === Math.sign(bz))) continue;
+    if ((ax < ex0 && bx < ex0) || (ax > ex1 && bx > ex1) || (az < ez0 && bz < ez0) || (az > ez1 && bz > ez1)) continue;   // map edge: no bank
     const L = Math.hypot(bx - ax, bz - az) || 1, nx = -(bz - az) / L * 1.5, nz = (bx - ax) / L * 1.5, mx = (ax + bx) / 2, mz = (az + bz) / 2;
     if (waterAt(mx + nx, mz + nz, p) || waterAt(mx - nx, mz - nz, p)) continue;   // seam
     bank.add(Math.min(ax, bx), Math.min(az, bz), Math.max(ax, bx), Math.max(az, bz), [ax, az, bx, bz]);
@@ -530,7 +531,8 @@ async function build() {
   let nTri = 0;
   for (const p of polys) {
     const river = p.kind === 0 || p.kind === 3;
-    const { vx, vz, tris } = meshPoly(p, (river ? CELL_RIVER : CELL_LAKE) * (ctx.quality?.level === 'low' ? 1.5 : 1));
+    const big = !river && (p.x1 - p.x0) * (p.z1 - p.z0) > 4e6;   // big lakes (Starnberger See, Walchensee): coarser grid
+    const { vx, vz, tris } = meshPoly(p, (river ? CELL_RIVER : CELL_LAKE * (big ? 2 : 1)) * (ctx.quality?.level === 'low' ? 1.5 : 1));
     if (!tris.length) continue;
     const n = vx.length, ys = new Float32Array(n), hs = new Float32Array(n), attr = new Float32Array(n * 4), pier = new Float32Array(n * 2);
     for (let i = 0; i < n; i++) {
@@ -567,16 +569,14 @@ async function build() {
     nTri += tris.length / 3;
     await yieldMaybe();
   }
-  // split into blocks (by triangle centroid) -> frustum culling at block granularity; each block has its own compact vertex
-  // buffer. Blocks are 6 km bands across the valley (x = east, along the Inn) split at the map's centre line z = 0 (~13 km
-  // deep): 12 blocks in all, <= ~9 drawn in the runway view looking down the valley (1.5 km tiles: 156 blocks, 113 draws). The
-  // whole water is only ~40k vertices, so the vertex cost of a block that is partly outside the view is negligible.
+  // split into 6 x 6 km blocks (by triangle centroid) -> frustum culling at block granularity; each block has its own compact
+  // vertex buffer.
   mat = makeMaterial(ctx.quality?.level === 'low');
   mesh = new THREE.Group(); mesh.name = 'water';
   const TILE_X = 6000, tiles = new Map();
   for (let t = 0; t < IDX.length; t += 3) {
     const a = IDX[t], b = IDX[t + 1], c = IDX[t + 2];
-    const k = Math.floor((P[3 * a] + P[3 * b] + P[3 * c]) / 3 / TILE_X) * 2 + ((P[3 * a + 2] + P[3 * b + 2] + P[3 * c + 2]) >= 0 ? 1 : 0);
+    const k = Math.floor((P[3 * a] + P[3 * b] + P[3 * c]) / 3 / TILE_X) * 1000 + Math.floor((P[3 * a + 2] + P[3 * b + 2] + P[3 * c + 2]) / 3 / TILE_X);   // 6 km blocks
     let l = tiles.get(k); if (!l) tiles.set(k, l = []); l.push(a, b, c);
   }
   for (const idx of tiles.values()) {
@@ -647,7 +647,9 @@ water.bridgeHit = bridgeHit;
 export async function init() {
   if (!D || !ctx.world) return;
   ctx.water = water;
-  setTimeout(() => build().catch(e => console.error('water', e)), 30);
+  // built in idle slices once the menu is up (the whole map's water is ~0.5 M triangles: Starnberger See, Walchensee, ...)
+  const start = () => (ctx.deferredReady ? build().catch(e => console.error('water', e)) : setTimeout(start, 100));
+  setTimeout(start, 30);
   ctx.onQualityChange?.push(q => {
     if (!mat) return;
     const low = q.level === 'low';

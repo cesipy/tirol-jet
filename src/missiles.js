@@ -734,9 +734,9 @@ function dfMove(d, dt) {
   const hl = Math.hypot(_des.x, _des.z), maxClimb = THREE.MathUtils.clamp((d.V - DF_VMIN) / 60, 0.1, 0.9);
   if (!climbOk && hl > 1e-3 && _des.y > maxClimb) { _des.y = maxClimb; _des.normalize(); }
   // map limits: steer back towards the centre
-  const lx = world.WM / 2 - 2500, lz = world.DM / 2 - 2500;
-  if (Math.abs(d.pos.x) > lx) _des.x -= Math.sign(d.pos.x) * (Math.abs(d.pos.x) - lx) / 600;
-  if (Math.abs(d.pos.z) > lz) _des.z -= Math.sign(d.pos.z) * (Math.abs(d.pos.z) - lz) / 600;
+  const lx = world.WM / 2 - 2500, lz = world.DM / 2 - 2500, rx = d.pos.x - (world.X0 + world.X1) / 2, rz = d.pos.z - (world.Z0 + world.Z1) / 2;
+  if (Math.abs(rx) > lx) _des.x -= Math.sign(rx) * (Math.abs(rx) - lx) / 600;
+  if (Math.abs(rz) > lz) _des.z -= Math.sign(rz) * (Math.abs(rz) - lz) / 600;
   _des.normalize();
   // terrain look-ahead (1.2–6 s along the current velocity): required climb gradient
   let need = -9;
@@ -769,8 +769,7 @@ function dfMove(d, dt) {
   // hard limits: floor 120 m AGL, map border
   const fl = world.heightAt(d.pos.x, d.pos.z) + MIN_AGL;
   if (d.pos.y < fl) { d.pos.y = fl; if (f.y < 0.05) { f.y = 0.05; f.normalize(); d.vel.copy(f).multiplyScalar(d.V); } }
-  const bx = world.WM / 2 - 600, bz = world.DM / 2 - 600;
-  d.pos.x = THREE.MathUtils.clamp(d.pos.x, -bx, bx); d.pos.z = THREE.MathUtils.clamp(d.pos.z, -bz, bz);
+  d.pos.x = THREE.MathUtils.clamp(d.pos.x, world.X0 + 600, world.X1 - 600); d.pos.z = THREE.MathUtils.clamp(d.pos.z, world.Z0 + 600, world.Z1 - 600);
   d.vy = d.vel.y;
 }
 

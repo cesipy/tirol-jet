@@ -211,13 +211,14 @@ function carColor() {
 }
 
 function decode(buf) {
-  const dv = new DataView(buf), n = dv.getUint32(4, true), chains = [];
+  const dv = new DataView(buf), n = dv.getUint32(4, true), chains = [], v2 = dv.getUint8(3) === 50;   // "TJR2": i32 coordinates
   let o = 8;
   for (let i = 0; i < n; i++) {
     const cls = dv.getUint8(o), flags = dv.getUint8(o + 1), lanes = dv.getUint8(o + 2), speed = dv.getUint8(o + 3) * 5;
     const np = dv.getUint16(o + 4, true), name = dv.getUint16(o + 6, true); o += 8;
     const x = new Float32Array(np), z = new Float32Array(np), sf = new Uint8Array(np), layer = new Int8Array(np);
-    for (let k = 0; k < np; k++, o += 6) { x[k] = dv.getInt16(o, true); z[k] = dv.getInt16(o + 2, true); sf[k] = dv.getUint8(o + 4); layer[k] = dv.getInt8(o + 5); }
+    if (v2) for (let k = 0; k < np; k++, o += 10) { x[k] = dv.getInt32(o, true); z[k] = dv.getInt32(o + 4, true); sf[k] = dv.getUint8(o + 8); layer[k] = dv.getInt8(o + 9); }
+    else for (let k = 0; k < np; k++, o += 6) { x[k] = dv.getInt16(o, true); z[k] = dv.getInt16(o + 2, true); sf[k] = dv.getUint8(o + 4); layer[k] = dv.getInt8(o + 5); }
     chains.push({ cls, oneway: !!(flags & 1), link: !!(flags & 2), lanes, speed, name, x, z, sf, layer, y: null });
   }
   return chains;
@@ -340,6 +341,7 @@ function buildPaths(chains) {
   }
   const tex = new THREE.DataTexture(data, TW, H, THREE.RGBAFormat, THREE.FloatType);
   tex.minFilter = tex.magFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.needsUpdate = true;
+  tex.onUpdate = () => { tex.image.data = null; };   // static: no CPU copy once uploaded (~20 MB)
   return { paths: out, tex, total };
 }
 

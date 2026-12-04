@@ -6,33 +6,56 @@ Run with `./play.command` (or `python3 -m http.server` in this folder) — ES mo
 ## Data (built by Python in `tools/`, loaded as classic <script>s that set globals)
 | global | file | content |
 |---|---|---|
-| `TERRAIN` | data/terrain.js | 1792×1536 heights (uint16 LE, metres×4, base64), `tx0, ty0` = first z12 tile of the grid, bounds west/east/north/south (Web-Mercator z12 tiles x 2175–2181, y 1433–1438; extent in `tools/mapframe.py`, built by `tools/build_map.py`) |
-| `ORTHO` | data/img/ortho.jpg (game) / data/ortho.js (tools, tests) | 5376×4608 JPEG of the whole map (768 px per z12 tile, ~8.7 m/px; basemap.at orthophoto z14, the Bavarian NW corner filled from DOP40 Bayerische Vermessungsverwaltung, colour-matched) |
-| `HIRES` | data/img/hires_TX_TY.jpg (list in index.html, cx/cy = tile − `TERRAIN.tx0/ty0`) / data/hires_*.js | array of `{cx, cy, img}`: 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px). 8 chunks: z12 tiles x 2176–2179, y 1435–1436 = cx 1–4, cy 2–3 (the rest of the map: photostream.js) |
+| `TERRAIN` | data/terrain.js + data/terrain.bin | terrain.js = metadata `{w: 1792, h: 4864, scale: 4, tx0, ty0, coreTy0, west/east/north/south, bin}`; terrain.bin = heights uint16 LE (metres×4), row-major, 256 samples per z12 tile, fetched by world.js (top-level await; node tests: `tests/lib/setup.mjs` puts the bytes in `TERRAIN.buf`). Web-Mercator z12 tiles x 2175–2181, y 1420–1438 (Innsbruck → Munich; extent in `tools/mapframe.py`, built by `tools/build_map.py`) |
+| `ORTHO` | data/img/overview.jpg | whole-map overview photo, 256 px per z12 tile (1792×4864, ~26 m/px): far terrain (`map` sampler), minimap, tree tints, damage vegetation (`ctx.orthoImg`) |
+| tile photos | data/img/t/TX_TY.jpg | 768² base photo per z12 tile (~8.7 m/px) = the terrain chunk's own texture, streamed by graphics.js. Austria: basemap.at; Bavaria: DOP40 (geodaten.bayern.de) colour-harmonised (see Data pipeline); core tiles cut unchanged from the old whole-map photo |
+| `HIRES` | data/img/hires_TX_TY.jpg (list in index.html, cx/cy = tile − `TERRAIN.tx0/ty0`) / data/hires_*.js | 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px), used instead of the 768² tile photo when `quality.hiresPhotos`. 8 chunks: z12 tiles x 2176–2179, y 1435–1436 |
+| aux | data/img/bavaria.png, data/img/dopfix.png | photostream.js: where the DOP has data (64 px/tile) and the DOP colour-correction field (128 px/tile, RGB = 128 + 64·log2 gain) |
 | `BUILDINGS` | data/buildings.js | `{n, v:2, data, ext}` (built by `tools/encode_buildings.py` from OSM + Land Tirol laser heights). `data` base64 (unchanged legacy layout): per building `u8 npts, u8 height_m (roof top above ground), u8 type`, then npts × (`i16 x, i16 z`) world metres, ring not closed. type: 0 house,1 apartments/public,2 commercial/industrial,3 farm,4 church,5 garage/shed/hut. `ext` base64, same order, per building 8 bytes `u16 height_dm, u16 eave_dm, u8 roof (0 flat,1 gabled,2 hipped,3 pyramidal,4 dome,5 skillion,6 half-hipped), u8 flags (1 laser-measured, 2 roof colour follows, 4 wall colour follows, 8 tower, 16 ridge across short axis, 32 church w/o tower polygon, 64 roof colour sampled from the orthophoto), u8 levels, u8 0` + optional `u8 r,g,b` roof colour (tag, else photo median, white-balanced), then optional `u8 r,g,b` wall colour (sRGB). Runtime: `ctx.buildings = {list, query(x,z,r), topAt(x,z)→roof-top y or -Infinity, stats}` (set once footprints are prepared; geometry streams in afterwards, `ctx.buildingsReady` = promise) (buildings.js; list items have `pts` world ring, `x0..z1` bbox, `base`, `g0` ground, `top`, `h`, `eave`, `roof`, `type`) |
-| `FOREST` | data/forest.js | `{w,h,data}` 1-bit mask (LSB-first, row-major) same extent/size as ORTHO: 1 = tree pixel |
+| `BUILDINGS` (Bavaria) | data/bld/TX_TY.bin + data/bld/index.json | the Bavarian rows (y < 1433), one file per z12 tile (`tools/encode_buildings.py --region`, OSM only): `"TJB1", u32 n, f32 ox, f32 oz` (tile centre) then per building `u8 npts, u8 type, u16 h_dm, u16 eave_dm, u8 roof, u8 flags, u8 levels, u8 0, [rgb roof], [rgb wall], npts × (i16 x, i16 z) in 0.25 m relative to (ox, oz)`. 528 k buildings, 18 MB |
+| `FOREST` | data/forest.js + data/forest.bin | forest.js = `{w: 5376, h: 14592, bin}`; forest.bin = 1-bit mask (LSB-first, row-major), 768 px per z12 tile: 1 = tree pixel. Core rows: photo classifier (`tools/encode_forest.py`), Bavarian rows: OSM forest/wood polygons (`tools/encode_forest_region.py`). Loaded once by `world.loadForest()` → `world.forest {w, h, bits}` |
+| `WATER` | data/water.js | v2: points are i32 world metres (v1 i16) |
+| roads | data/roads.bin | "TJR2": i32 coordinates (TJR1 i16); Bavarian rows: residential streets only within 8 km of Munich |
 
-Data pipeline (extent + frame: `tools/mapframe.py`; `TJ_DATA_OUT=dir` writes elsewhere): `build_map.py` (terrain + base photo) →
+Data pipeline (extent + frame: `tools/mapframe.py`; `TJ_DATA_OUT=dir` writes elsewhere; Python tools need Pillow, build_map /
+forest-region also numpy, osm_region pyosmium). 2026-12b (Innsbruck → Munich): `osm_region.py tirol.pbf oberbayern.pbf` (one pass
+over Geofabrik / openstreetmap.fr extracts → `.cache/region_buildings.json, water.json, roads.json, forest_osm.json`) →
+`TJ_OLD_ORTHO=<old 7×6 ortho.jpg> build_map.py` (terrain.bin + per-tile photos + overview + bavaria.png/dopfix.png;
+`TJ_SKIP_ELEV=1` keeps terrain.bin) → `TJ_OLD_FOREST=<old forest.js> encode_forest_region.py` → `encode_buildings.py --region` →
+`build_water.py` → `encode_roads.py`. Bavarian photos: the DOP is a patchwork of flight campaigns (season, sun height); its low
+frequencies (σ ≈ 250 m) are replaced by those of Sentinel-2 cloudless 2016 (EOX, CC BY 4.0) mapped to basemap.at tones by a
+per-channel power law fitted on the Austrian core pixels (brightness fully, hue clamped ×0.72–1.38, DOP desaturated ×0.85);
+the DOP/basemap border is feathered. The core (Tyrol) data below is unchanged from 2026-12 (photo, buildings.js + laser heights):
+`build_map.py` (terrain + base photo) →
 `build_extras.py` (hi-res chunks; OSM buildings per z12 tile into `.cache/buildings.json`) → `fetch_laser.py` → `encode_buildings.py`
 → `encode_forest.py` (after build_extras, which still writes a legacy forest.js) · `build_water.py` · `encode_roads.py`.
 Overpass is often at capacity for whole-map requests: `tools/osm_extract.py` (pyosmium) writes the same `.cache/*.json` from a
 .pbf extract (Tirol: download.openstreetmap.fr) merged with a small Overpass result for the Bavarian corner.
 
 ## World frame
-x = east (m), y = up (real metres above sea level), z = south (m); north = −z. Map is ~46.5 × 39.8 km centred on 0,0.
+x = east (m), y = up (real metres above sea level), z = south (m); north = −z. Map is ~46.5 × 126 km: x −23.2…+23.2 km,
+z −106.2 km (48.22 N, north of Munich) … +19.9 km. **Not centred on 0,0: always use `world.X0/X1/Z0/Z1`, `world.inMap(x, z, m)`**.
 The frame is FIXED and independent of the baked extent (`world.FRAME`, `tools/mapframe.py`): origin = z12 tile coordinate
 (2178.5, 1436) = centre of the original 5×4 tile map, scale = m per degree of longitude at that map's mid latitude (47.2791°),
 same factor for x and z (Mercator). So hard-coded world coordinates never move when the map grows. `world.X0/X1/Z0/Z1` = map
-edges; the extent is grown symmetrically (mapframe.py asserts it) because many modules use `±WM/2`, `±DM/2`.
+edges. `world.CORE_Z0` = north edge of the core (Tyrol) map of 2026-12: data/buildings.js / the environment.js collider grid
+cover z ≥ CORE_Z0, the Bavarian rows north of it are streamed per tile.
 `world.CORE {hx, hz}` = half extents of the original 33.2 × 26.6 km map (combat spawn distances are tuned to it).
-`world.world2ll(x, z)` is the inverse of `ll2world`. Outside Austria (NW corner) basemap.at has no tiles: photostream.js rejects
-white tiles near that border, the baked photo there is the Bavarian DOP.
+`world.world2ll(x, z)` is the inverse of `ll2world`. basemap.at covers Austria only, the DOP Bavaria only: photostream.js picks
+the source per tile (data/img/bavaria.png), see below.
 Objects face −Z (three.js convention). Heading in degrees = `atan2(dir.x, -dir.z)`.
-Terrain = 7×6 chunk meshes (`world.chunks`, each 256×256 cells of ~26.4 m, `mesh.userData = {cx, cy}`),
-attributes `position (f32), normal (i8 normalised), uv (whole-map), color (u8 = baked shade / 1.12)` (the hi-res chunk uv is derived from `uv` in the shader, uniform `hiXf`).
-LOD: each chunk has `userData.lods` = 3 geometries (grid stride 1/2/4) sharing the same attributes; `world.updateTerrainLod(camPos, quality.terrainLod)`
-(main loop) swaps `mesh.geometry` by camera distance (`LOD_DIST` 3/9 km). A vertical skirt around each chunk hides LOD cracks
-(on the map border it reaches the flat ground ring at `GROUND_Y` = 560 m, which has a hole under the map: no overdraw).
+Terrain = 7×19 chunk meshes (`world.chunks`, each 256×256 cells of ~26.4 m = one z12 tile, `mesh.userData = {cx, cy, lods, lod, full,
+box, skirt, d}`), attributes `position (f32), normal (i8 normalised), uv (whole-map), color (u8 = baked shade / 1.12)` (the
+per-chunk photo uv is derived from `uv` in the shader, uniform `hiXf`). **Streamed** (`world.updateTerrainLod(camPos,
+quality.terrainLod)`, main loop): `userData.lods` = 4 geometries, grid stride 1/2/4/8, switched by camera distance (`LOD_DIST`
+3/9/24 km). Stride 4/8 share a COARSE vertex buffer (~4.5 k vertices) that every chunk has from boot; stride 1/2 share the FULL
+buffer (66 k vertices) that only exists near the camera: built in time slices (generator, ~2 ms/frame, 6 ms when a chunk that
+should be fine is missing) for chunks within 9 km × terrainLod + 3.5 km of the camera or of the look-ahead point (6 s along the
+camera velocity, `world.stream.ahead`), uploaded ahead via `ctx.perf.preupload`, disposed past +9 km (cap 48). Until then a
+chunk draws its coarse LOD. Index buffers are shared by all chunks of a grid size; vertex CPU copies are dropped once uploaded
+(`attribute.onUpload`). `world.terrainStats()`, `world.streamBusy()` (tests). A vertical skirt around each chunk (depth = the
+stride-8 worst edge error) hides LOD cracks (on the map border it reaches the flat ground ring at `GROUND_Y` = 560 m, which has
+a hole under the map: no overdraw).
 Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunks are coarse).
 
 ## Modules (src/)
@@ -47,7 +70,12 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo rings):
   anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, cover, albedo, ...})`:
   `cover` composites streamed photos into `extAcc` / `extRem` BEFORE the baked photos, which are only sampled where `extRem > 0`.
-- `photostream.js` – streamed basemap.at orthophoto rings z15 / z16 / z17 / **z18 (0.4 m/px)** (low: one z16 ring) + Terrarium z14
+- graphics.js per-chunk photos: the `mapHi` sampler of each chunk material holds the chunk's own photo (2048² hi-res if any, else
+  the 768² tile photo), streamed within 7 / 12 / 18 km (low / medium / high; +6 km hysteresis) of the camera or the look-ahead
+  point, one upload per frame, faded in, no CPU copy kept (`ctx.chunkPhotos`). `map` = the overview photo.
+- `photostream.js` – streamed basemap.at / Bavarian DOP orthophoto rings (source per tile from data/img/bavaria.png: a tile mostly
+  in Bavaria comes from the DOP WMS 256² GetMap and gets the same colour correction as the baked photos, data/img/dopfix.png,
+  on the CPU before upload; tiles straddling the border with > 1 % no-data white are rejected → coarser ring / baked photo) z15 / z16 / z17 / **z18 (0.4 m/px)** (low: one z16 ring) + Terrarium z14
   elevation ring around the camera; all photo rings of a level share one N×N RGBA mask (channel = ring slot), so they have the
   same N (medium 12, high 14). Rings are composited finest → coarsest with an early-out (`extRem`). GPU memory ≈ 200 MB (medium) /
   275 MB (high); z18 tiles are ~10–25 KB (~30 tiles/s at 260 m/s low level). Debug `?psdebug` (tint: blue z15, green z16, red z17,
@@ -62,6 +90,19 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   materials (same vertex hooks). Receivers: every lit material with the atmosphere uniforms (patched three.js light loop: sun =
   directional light 0, direct light only), plus `tjSunShadow(worldPos, worldNormal)` in the terrain / water shaders
   (`SHADOW_GLSL`). `ctx.shadows` (`state`, `configure(q)`, `render()`). `?shadows=0` disables.
+- `buildings.js` streaming (2026-12b): footprints of the core (data/buildings.js) are decoded + prepared at start (deferred);
+  the Bavarian tiles (data/bld/) are fetched + prepared per z12 tile when within the far-LOD range + 2.5 km (dropped past +4.5
+  km). Geometry is NOT built up front any more: per cell (core 3 km, Bavaria ¼ tile) and variant (far boxes / near / small) it
+  is built in update() inside its visibility range + 1.5 km (one generator job at a time, ~3 ms/frame) and disposed past +4.5 km;
+  CPU copies dropped after upload. `ctx.buildings.query / topAt` include loaded Bavarian tiles; `regionTopAt / regionHit` serve
+  environment.js collisions north of CORE_Z0; `ctx.buildings.region.stats` (`tris` = resident building triangles, `resident`
+  cells). Bavarian tiles: far range capped at 4.5 / 6 / 9 km (low / medium / high, `REGION_FAR`); a triangle budget for all
+  resident building geometry (1.5 / 3.5 / 6 M, `BUDGET_TRIS`): above 85 % no far cells beyond 4 km are built, above 100 % they are
+  dropped beyond 5.5 km (Munich would otherwise reach ~7 M triangles). Records keep no per-building local ring (`locOf()` makes it
+  while emitting).
+- Map streaming test: `tests/_map_measure.mjs <outDir> <tag> [--shots=airport,munich,...] [--run] [--q=medium] [--extra=tod=midday]`
+  (boot time to menu, JS heap, fixed-camera screenshots, `--run` = 300 m/s low-level flight Innsbruck → Seefeld → Mittenwald →
+  Walchensee → Bad Tölz → Munich with frame-time p50/p95/p99/max, heap series; a stuck main thread is reported with its stack).
 - `flight.js`, `jet.js` – plane state (`ctx.plane`), flight model, camera, jet model.
 - `weapons.js` – cannon, balloons, `ctx.fx.explode`. `race.js` – ring race. `hud.js` – HUD/minimap/labels/stats.
 - `input.js` (`ctx.input.key(...codes)`, `ctx.input.onPress(fn)`), `audio.js` (`ctx.audio.burst/tone`).

@@ -29,6 +29,9 @@ export function loadData(name) {
   const u = new URL(`data/${name}.js`, ROOT);
   if (!existsSync(u)) return false;
   vm.runInThisContext(readFileSync(u, 'utf8'), { filename: name + '.js' });
+  // binary payloads the game fetches (data/terrain.bin, data/forest.bin): read from disk here
+  const g = globalThis[name.toUpperCase()];
+  if (g && typeof g.bin === 'string' && !g.buf) { const b = readFileSync(new URL(g.bin, ROOT)); g.buf = b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); }
   return true;
 }
 export const readSrc = name => readFileSync(new URL(name, SRC), 'utf8');

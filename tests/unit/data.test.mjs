@@ -2,7 +2,7 @@
 import { loadData, hasData, ROOT } from '../lib/setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { decodeBuildings } from '../lib/decode.mjs';
 
 loadData('terrain');
@@ -10,9 +10,9 @@ const T = globalThis.TERRAIN;
 // fixed world scale (tools/mapframe.py, src/world.js FRAME): m per degree of longitude at the original map's mid latitude
 const KX = 111320 * Math.cos(47.279094606701776 * Math.PI / 180), WM = (T.east - T.west) * KX, DM = WM / T.w * T.h;
 
-test('terrain.js: size, bounds, height range', () => {
-  assert.equal(T.w, 1792); assert.equal(T.h, 1536); assert.equal(T.tx0, 2175); assert.equal(T.ty0, 1433);
-  const bin = Buffer.from(T.data, 'base64');
+test('terrain.js + terrain.bin: size, bounds, height range (Innsbruck -> Munich)', () => {
+  assert.equal(T.w, 1792); assert.equal(T.h, 4864); assert.equal(T.tx0, 2175); assert.equal(T.ty0, 1420); assert.equal(T.coreTy0, 1433);
+  const bin = T.data ? Buffer.from(T.data, 'base64') : Buffer.from(T.buf);
   assert.equal(bin.length, T.w * T.h * 2, 'uint16 per sample');
   let mn = 1e9, mx = -1e9, zeros = 0, spikes = 0;
   const h = new Float32Array(T.w * T.h);
@@ -22,16 +22,22 @@ test('terrain.js: size, bounds, height range', () => {
     const k = j * T.w + i, n = [h[k - 1], h[k + 1], h[k - T.w], h[k + T.w]];
     if (n.every(v => h[k] - v > 150) || n.every(v => v - h[k] > 150)) spikes++;
   }
-  assert.ok(mn > 450 && mn < 620, `min height ${mn} (Inn valley ~560)`);
+  assert.ok(mn > 450 && mn < 620, `min height ${mn} (Isar near Munich ~480, Inn valley ~560)`);
   assert.ok(mx > 2600 && mx < 3300, `max height ${mx} (Karwendel/Tuxer Alps ≤ ~3000)`);
   assert.equal(zeros, 0, 'no zero-height holes');
   assert.equal(spikes, 0, 'no single-sample spikes');
 });
 
-test('ortho.js: JPEG data URL', () => {
-  loadData('ortho');
-  assert.match(globalThis.ORTHO.slice(0, 30), /^data:image\/jpeg;base64,/);
-  assert.ok(globalThis.ORTHO.length > 1e6);
+test('base photos: overview + one 768² JPEG per z12 tile, Bavaria mask, DOP colour field', () => {
+  const jpeg = f => { const b = readFileSync(new URL(f, ROOT)); assert.ok(b[0] === 0xff && b[1] === 0xd8, `${f} is a JPEG`); return b; };
+  const sof = b => { for (let i = 2; i < b.length - 9; i++) if (b[i] === 0xff && (b[i + 1] === 0xc0 || b[i + 1] === 0xc2)) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)]; return null; };
+  assert.deepEqual(sof(jpeg('data/img/overview.jpg')), [T.w, T.h], 'overview = 256 px per tile');
+  let n = 0;
+  for (let ty = T.ty0; ty < T.ty0 + T.h / 256; ty++) for (let tx = T.tx0; tx < T.tx0 + T.w / 256; tx++) {
+    const b = jpeg(`data/img/t/${tx}_${ty}.jpg`); assert.deepEqual(sof(b), [768, 768], `tile ${tx}_${ty}`); n++;
+  }
+  assert.equal(n, 133);
+  for (const f of ['data/img/bavaria.png', 'data/img/dopfix.png']) assert.ok(existsSync(new URL(f, ROOT)), f);
 });
 
 test('hires_*.js: 8 chunks with valid cx/cy and JPEG payloads, no duplicates', () => {
@@ -85,13 +91,39 @@ test('buildings.js: decodes exactly n records, sane footprints and heights insid
   assert.ok(tall < 20, `${tall} buildings > 120 m (Innsbruck tallest ~ 80 m)`);
 });
 
-test('forest.js: bitmask size matches ORTHO, plausible forest share', { skip: !hasData('forest') && 'no data/forest.js' }, () => {
+test('forest.js + forest.bin: bitmask size = 768 px per tile, plausible forest share', { skip: !hasData('forest') && 'no data/forest.js' }, () => {
   loadData('forest');
-  const F = globalThis.FOREST, bits = Buffer.from(F.data, 'base64');
-  assert.equal(F.w, 5376); assert.equal(F.h, 4608);   // = data/ortho.js / data/img/ortho.jpg (768 px per z12 tile)
+  const F = globalThis.FOREST, bits = F.data ? Buffer.from(F.data, 'base64') : Buffer.from(F.buf);
+  assert.equal(F.w, 5376); assert.equal(F.h, 14592);   // = the per-tile base photos data/img/t (768 px per z12 tile)
   assert.ok(bits.length >= Math.ceil(F.w * F.h / 8), `mask bytes ${bits.length} ≥ ${Math.ceil(F.w * F.h / 8)}`);
   let ones = 0; for (const b of bits) { let v = b; while (v) { ones += v & 1; v >>= 1; } }
   const share = ones / (F.w * F.h);
   console.log(`  forest share ${(share * 100).toFixed(1)} %`);
   assert.ok(share > 0.15 && share < 0.7, `forest share ${(share * 100).toFixed(1)} % (Tyrol ~40 %)`);
+});
+
+test('Bavarian building tiles (data/bld): index matches the files, records decode, footprints inside their tile', () => {
+  const idx = JSON.parse(readFileSync(new URL('data/bld/index.json', ROOT), 'utf8'));
+  const keys = Object.keys(idx.tiles);
+  assert.ok(keys.length >= 80, `${keys.length} tiles`);
+  let total = 0;
+  for (const k of keys) {
+    const [tx, ty] = k.split('_').map(Number);
+    assert.ok(ty >= T.ty0 && ty < T.coreTy0 && tx >= T.tx0 && tx < T.tx0 + T.w / 256, `tile ${k} in the Bavarian rows`);
+    const b = readFileSync(new URL(`data/bld/${k}.bin`, ROOT)), dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    assert.equal(b.toString('latin1', 0, 4), 'TJB1');
+    const n = dv.getUint32(4, true); assert.equal(n, idx.tiles[k]);
+    let o = 16, far = 0;
+    for (let i = 0; i < n; i++) {
+      const np = dv.getUint8(o), h = dv.getUint16(o + 2, true) / 10, eave = dv.getUint16(o + 4, true) / 10, roof = dv.getUint8(o + 6), fl = dv.getUint8(o + 7); o += 10;
+      assert.ok(np >= 3 && h >= 2 && eave <= h + 0.05 && roof <= 6, `record ${i} of ${k}`);
+      if (fl & 2) o += 3; if (fl & 4) o += 3;
+      for (let p = 0; p < np; p++, o += 4) if (Math.abs(dv.getInt16(o, true) / 4) > 3600 || Math.abs(dv.getInt16(o + 2, true) / 4) > 3600) far++;
+    }
+    assert.equal(o, b.length, `${k}: no trailing bytes`);
+    assert.ok(far / n < 0.01, `${k}: footprints near their tile`);
+    total += n;
+  }
+  console.log(`  Bavarian buildings: ${total} in ${keys.length} tiles`);
+  assert.ok(total > 300000, 'Munich + Upper Bavaria: several 100 k buildings');
 });

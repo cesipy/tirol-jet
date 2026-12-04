@@ -226,7 +226,8 @@ function time(name, fn) { const t = performance.now(); try { return fn(); } fina
 const UPLOAD_BYTES = 3e6;
 const upQ = [], upDone = new WeakSet();
 let upHead = 0, up = null;
-const geoBytes = g => { let b = g.index ? g.index.array.byteLength : 0; for (const k in g.attributes) b += g.attributes[k].array?.byteLength || 0; return b; };
+// (arrays may already be freed after their upload: count 0)
+const geoBytes = g => { let b = g.index?.array?.byteLength || 0; for (const k in g.attributes) b += g.attributes[k].array?.byteLength || 0; return b; };
 function preupload(obj) { if (obj?.geometry && !upDone.has(obj.geometry)) upQ.push(obj); }
 const _upList = [], _upSaved = [];
 function pumpPreupload(budget = UPLOAD_BYTES) {
@@ -345,7 +346,7 @@ function drawOverlay() {
     info ? `geo ${info.memory.geometries}  tex ${info.memory.textures}  programs ${info.programs?.length ?? '?'}` : '',
     `quality ${q.level}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
     db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ema ${f1(dyn.ema)})` : '',
-    w?.lodStats ? `terrain LOD 1/2/4: ${w.lodStats.join(' / ')}` : '',
+    w?.lodStats ? `terrain LOD 1/2/4/8: ${w.lodStats.join(' / ')} (full ${w.stream?.full ?? '-'})` : '',
     '— per frame (ms) —',
     ...modAvg.slice(0, 14).map(([n, ms]) => `${n.padEnd(12)} ${ms.toFixed(2).padStart(6)}`),
   ];

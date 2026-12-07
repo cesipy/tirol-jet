@@ -5,15 +5,16 @@
 ## ⭐ Recommended next (review 2026-12-07: performance / QoL / features agents)
 1. ✓ perf WIP + PF2 + PF3
 2. ✓ QoL bundle F1 + Q12 + Q13 + Q14 + Q17 + Q18
-3. Plumbing: Q1 + T4 + Q11 + J4 (event bus, one save, debrief + Flugbuch, ranks unlock liveries)
+3. ✓ Plumbing: Q1 + T4 + Q11 + J4 (event bus, one save, debrief + Flugbuch, ranks unlock liveries)
 4. W4 + G5: fuel / bingo / live mass + landing check ride (makes LOWI matter, prerequisite for any Munich content)
 5. G1 sortie mode "Übung Alpenschild", first new mission G12 (QRA intercept) — gives the Munich extension a purpose
 Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 airspace.
 
 ## 🔄 In progress (agents running)
-- Plumbing Q1 + T4 + Q11 + J4
+- Munich buildings: Bavarian LoD2 (real heights / roof shapes) + courtyards, prototype around Marienplatz
 
 ## ✅ Done
+- [x] Plumbing: Q1 event bus (ctx.on/emit, events in ARCHITECTURE.md), T4 save profile tiroljet.v1 (15 keys migrated, export/import, time of day + view saved), Q11 debrief "Nachbesprechung" + Flugbuch (logbook.js), J4 Bundesheer ranks + XP + livery unlocks (progress.js)
 - [x] Perf: two-tier dynamic resolution (gentle base growth, no churn), scissored scene targets (clip the MSAA resolve; blit patch measured useless and removed), roof furniture as its own near mesh (≤1.2 km, no shadows), weathering noise per vertex, PF2 sky after opaque, PF3 writerMesh sliced + analytic bounds
 - [x] QoL: F1 Shift+Tab, Q12 M saved + invert on Shift+I, Q13 auto-pause, Q14 restart (9 twice / menu / debrief), Q17 minimap 8/25/80 km on 5, edge autopilot to nearest inside point, start LOWI / München, Q18 "Lade Gelände…", README key table
 - [x] Map extended north to Munich (lon 11.16–11.78, lat 47.10–48.22): streamed terrain / photos / buildings, smaller build slices near the camera
@@ -63,7 +64,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] Wind, Föhn, thermals, turbulence; building collisions; physics bench (environment.js, tools/physics)
 
 ## ⚡ Quick wins (≤1 h)
-- [ ] Q1  Event bus ctx.on/emit in ctx.js (kill, lock, launch, siteDestroyed, bombDrop, liftoff, touchdown, landed, crash, ring) so radio, debrief, medals and replay subscribe instead of importing each other [QW1] — S
+- [x] Q1  Event bus ctx.on/emit in ctx.js (kill, lock, launch, siteDestroyed, bombDrop, liftoff, touchdown, landed, crash, ring) so radio, debrief, medals and replay subscribe instead of importing each other [QW1] — S
 - [x] Q3  (strobes + nav lights in eurofighter.js; 1 Hz flash / bloom strength could still be checked) Jet strobes + bloom lights: 1 Hz white flash on fin and belly, wing-tip lights at HDR 3x so bloom catches them at dusk (jet animation code; after P12) [QW4] — S
 - [ ] Q4  (PAPI + approach lights done in airport.js; windsock still open) LOWI furniture on top of P15's airport.js: PAPI (4 lamps at LOWI's real, steeper-than-3° path angle) and windsock from ctx.windAt; runway lights fade in with nightFactor (part of L6) [QW5] — S
 - [ ] Q5  (only 7 g tunnel vision exists, hud.js) G-LOC vignette from plane.gLoad: tunnel vision above 5 g, grey-out after ~3 s above 7 g, red-out below −1.5 g, 2 s recovery, breathing noise (new gloc.js) [QW6] — S
@@ -72,7 +73,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [ ] Q8  ~10 landmark labels in world.places (small poi label + heading-tape beacon): Goldenes Dachl, Europabrücke, Schloss Ambras, Seegrube, Hungerburg, Frau Hitt, Kristallwelten Wattens, Burg Hasegg, Absam basilica; coords from OSM (3D models stay L1) [QW9] — S
 - [ ] Q9  Home pin: ?home=lat,lon or one minimap click gives a "Zuhause" label, ring, minimap marker and a lit-window beacon at night on the nearest OSM building [QW10] — S (needs: T4)
 - [ ] Q10 Missile cam on a free key (J, U, K are all taken now): camera rides the newest missile until impact + 1.2 s, then cuts back (missiles.js + 3-line ctx.cameraHook in main.js) [QW11] — S
-- [ ] Q11 Debrief card ("Nachbesprechung") on crash, finish or landing: time, max g and Mach, lowest AGL, shots fired/hit, kills; appended to a "Flugbuch" logbook (first slice of G1) [QW12] — S (needs: Q1, T4)
+- [x] Q11 Debrief card ("Nachbesprechung") on crash, finish or landing: time, max g and Mach, lowest AGL, shots fired/hit, kills; appended to a "Flugbuch" logbook (first slice of G1) [QW12] — S (needs: Q1, T4)
 
 ## 🐞 Fixes / polish
 - [x] F1  Shift+Tab also nudges throttle (Shift = throttle key) — S
@@ -89,13 +90,14 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
 - [ ] F16 Reverse depth buffer instead of log depth (better GPU early-Z) — L
 - [ ] F17 Buildings/trees use exact terrain height — check they don't float/sink on coarse terrain LOD far away; L-shaped roofs, greyish roofs (~15%), forest mask still marks some dark fields — M
+- [ ] F24 tests/_combat_check.mjs boss step still expects radar+SAM, wave 4 is the armoured train since 48ac488; race medal times are estimates; debrief after every free-flight crash may annoy — S
 - [ ] F18 Tune audio levels on real speakers (first-pass gains) — S
 - [ ] F20 Damage limits: far scorch decals sink into coarse terrain, decals darken river water + wall bases, knocked trees ignore slope — S
 - [ ] F21 Full-afterburner plume can bloom to near-white (effects.js glow sprite + gains); wheel wells are flat panels — S
 
 ## ✈️ Jet, skins & hangar
 - [ ] J3  Loadout: missiles vs. bombs vs. drop tank, pylons visible on the model (missiles 2/4/6/8, bombs 0/2/4/6, live weight + range via FM.mass) [BF3] — M (needs: J2, P6)
-- [ ] J4  Skin unlocks via medals (e.g. gold in the ring race unlocks "Goldenes Dachl" gold skin); XP gives Austrian ranks (Rekrut … Major, ~1,000 XP each), per-skin unlock rules in IDEAS.md [BF3] — S (needs: J1, G1)
+- [x] J4  Skin unlocks via medals (e.g. gold in the ring race unlocks "Goldenes Dachl" gold skin); XP gives Austrian ranks (Rekrut … Major, ~1,000 XP each), per-skin unlock rules in IDEAS.md [BF3] — S (needs: J1, G1)
 - [ ] J5  Cockpit interior: instrument panel, MFD with moving map, canopy frame, HUD glass — L
 
 ## 💥 Weapons & combat
@@ -140,7 +142,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [ ] T1  Gamepad / HOTAS support (Xbox/PS controller, throttle axis); "standard" mapping, 0.08 deadzone + expo, HOTAS as generic HID ("press to bind") [TQ4] — M
 - [ ] T2  Mouse flight (point to steer) as an alternative control scheme — M
 - [ ] T3  Settings menu: controls remap, invert, FOV, sound volume, quality; on one input layer: named actions bound to keys, gamepad and mouse (input.js), rebinding UI [TQ4] — M (needs: P4)
-- [ ] T4  Save system (unlocks, best times, settings): one localStorage key tiroljet.v1 (settings, records, stats, skin, medals, home) + JSON export/import, migrating tiroljet_best and tiroljet_quality (new save.js) [QW2] — S
+- [x] T4  Save system (unlocks, best times, settings): one localStorage key tiroljet.v1 (settings, records, stats, skin, medals, home) + JSON export/import, migrating tiroljet_best and tiroljet_quality (new save.js) [QW2] — S
 - [ ] T5  Install as Mac app / PWA (offline, own window); manifest + service worker caching the 23 MB of data and three.js, Dock icon, no terminal window [TQ3] — S (needs: F4)
 - [ ] T6  Visual regression tests (screenshot diffs) in tests/; smoke --shots on ~8 fixed poses via ?cam=lat,lon,alt,hdg,pitch&tod=…&hud=0, seeded RNG + frozen time, pixelmatch against per-machine baselines at ~1.5 % threshold, HTML diff [TQ5] — M (needs: P7, T12)
 - [ ] T8  WebGPU renderer path for much higher detail later (three r170 ships three.webgpu.js, but the GLSL in sky, graphics and buildings must be ported to TSL; only if still GPU-bound after the performance work) [TQ8] — XL

@@ -456,6 +456,7 @@ function eject() {
   ctx.audio.burst(0.12, 2400, 'highpass', 0.6);                    // canopy charge
   ctx.audio.burst(0.6, 900, 'bandpass', 0.5); ctx.audio.tone(180, 90, 0.5, 0.12, 'sawtooth');   // seat rocket
   ctx.showMsg('🪂 EJECT EJECT', 2);
+  ctx.emit('eject', { speed: p.speed, alt: p.pos.y });
 }
 function endEject() {
   if (EJ.phase === 'idle' && !ejGroup?.visible) return;

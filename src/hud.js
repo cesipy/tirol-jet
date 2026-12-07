@@ -3,6 +3,7 @@
 // Cost: the HUD canvas is redrawn every frame, but with a capped backing store (ctx.quality.hudPixelRatio); the place labels
 // (~30 Hz) and the moving map (~25 Hz) are updated less often, and the DOM is only written when a value actually changed.
 import { ctx, THREE, DEG } from './ctx.js';
+import { save } from './save.js';
 const $ = id => document.getElementById(id);
 const hud = $('hud'), hx = hud.getContext('2d');
 const mini = $('minimap'), mx = mini.getContext('2d'), miniBase = document.createElement('canvas');
@@ -83,11 +84,11 @@ function setZoom(i, quiet = true) {
   RANGE_TXT = `${+(RANGE / 2000).toFixed(1)} KM`;   // printed at the dashed half-range ring
   miniSched.next = 0;   // redraw at once
   if (!quiet) {
-    try { localStorage.setItem('tiroljet_minizoom', String(zoom)); } catch (e) { /* private mode */ }
+    save.set('settings.minizoom', zoom);
     ctx.showMsg?.(`<span style="font-size:22px">Karte ${RANGE / 1000} km · 5</span>`, 1);
   }
 }
-{ let z = 0; try { z = +localStorage.getItem('tiroljet_minizoom') || 0; } catch (e) { /* */ } setZoom(z); }
+setZoom(+save.get('settings.minizoom', 0) || 0);
 ctx.minimap = { get zoom() { return zoom; }, ranges: RANGES, get range() { return RANGE; }, setZoom: i => setZoom(i, false), cycle: () => setZoom(zoom + 1, false) };
 mini.addEventListener('click', () => { if (ctx.game.mode) setZoom(zoom + 1, false); });
 ctx.input?.onPress?.(code => { if (code === 'Digit5' && ctx.game.mode && !ctx.photo?.active) setZoom(zoom + 1, false); });

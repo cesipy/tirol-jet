@@ -6,10 +6,13 @@
 //    While open ctx.render (a permanent gate installed in init) draws only the hangar; the valley is not rendered at all.
 //  · Drag = orbit, wheel / pinch = zoom, idle = the turntable turns. Esc or "Fertig" closes (back to the menu).
 //  · UI = DOM built here with its own <style> (menu fonts/colours via the CSS variables of index.html).
-//    Locked liveries show a lock + unlock hint; ctx.unlockLivery(id) (eurofighter.js) unlocks, localStorage 'tiroljet_unlocks'.
+//    Locked liveries show a lock + the unlock condition (progress.js UNLOCKS: rank / ring-race medal) and the XP still missing;
+//    logbook.js calls ctx.unlockLivery(id) (eurofighter.js; save profile unlocks.liveries) when a condition is met.
 import { ctx, THREE, DEG } from './ctx.js';
 import { LIVERIES, CUSTOM_PATTERNS, setLivery, getLivery, resolveLivery, liveryPreview, liveryUnlocked, animateJet } from './eurofighter.js';
 import { makeSkyMaterial, setTimeOfDay, timeOfDay } from './sky.js';
+import { UNLOCKS, rankIndex, XP_PER_RANK } from './progress.js';
+import { save } from './save.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -204,6 +207,7 @@ body.tj-hangar :is(#labels, #credits, #hud, #stats, #mission, #msg, #warn, #mini
 #hangar .hg-card.locked .nm { color: var(--muted, #A8987A); }
 #hangar .hg-card .lk { position: absolute; left: 7px; right: 7px; top: 7px; aspect-ratio: 132 / 84; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
   font: italic 400 12.5px/1.15 var(--serif, serif); color: var(--cream, #E6DCC4); text-align: center; padding: 0 8px; box-sizing: border-box; }
+#hangar .hg-card .lk .xp { font: 700 10.5px/1 var(--disp, sans-serif); letter-spacing: .2em; text-transform: uppercase; color: var(--brass, #C9A45C); font-style: normal; }
 #hangar .hg-card .lk svg { width: 20px; height: 20px; fill: var(--brass, #C9A45C); }
 #hangar .hg-custom { display: grid; grid-template-columns: auto 1fr; gap: 8px 10px; align-items: center; padding: 10px; border-radius: 3px; background: rgba(7,12,23,.55); box-shadow: inset 0 0 0 1px rgba(230,220,196,.14); font: 400 15px/1 var(--serif, serif); }
 #hangar .hg-custom[hidden] { display: none; }
@@ -222,6 +226,12 @@ body.tj-hangar :is(#labels, #credits, #hud, #stats, #mission, #msg, #warn, #mini
 `;
 const LOCK_SVG = '<svg viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3h1.5c.8 0 1.5.7 1.5 1.5v9c0 .8-.7 1.5-1.5 1.5h-13C4.7 22 4 21.3 4 20.5v-9c0-.8.7-1.5 1.5-1.5H7Zm2 0h6V7a3 3 0 0 0-6 0v3Z"/></svg>';
 const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+// 'noch 1.240 XP' under a lock whose rule has a rank
+function missingXp(id) {
+  const u = UNLOCKS[id]; if (!u?.rank) return '';
+  const left = rankIndex(u.rank) * XP_PER_RANK - (+save.get('xp', 0) || 0);
+  return left > 0 ? `<small class="xp">noch ${left.toLocaleString('de-AT')} XP</small>` : '';
+}
 const swatchOf = L => (L.custom ? [L.a, L.b] : [L.top, L.bot, ...(L.colors || [])]).slice(0, 4);
 
 function buildUI() {
@@ -264,7 +274,7 @@ function buildUI() {
       const nm = document.createElement('div'); nm.className = 'nm';
       nm.innerHTML = `<span>${esc(L0.name)}</span><span class="sw">${swatchOf(L).map(c => `<i style="background:${c}"></i>`).join('')}</span>`;
       b.appendChild(nm);
-      if (locked) { const lk = document.createElement('div'); lk.className = 'lk'; lk.innerHTML = `${LOCK_SVG}<span>${esc(L0.lock || 'Gesperrt')}</span>`; b.appendChild(lk); b.title = `Gesperrt: ${L0.lock || ''}`; }
+      if (locked) { const lk = document.createElement('div'); lk.className = 'lk'; lk.innerHTML = `${LOCK_SVG}<span>${esc(L0.lock || 'Gesperrt')}</span>${missingXp(L0.id)}`; b.appendChild(lk); b.title = `Gesperrt: ${L0.lock || ''}`; }
       b.onclick = () => {
         if (!liveryUnlocked(L0.id)) { say(`Gesperrt · ${L0.lock || 'noch nicht freigeschaltet'}`); return; }
         pick(L0.id);

@@ -73,12 +73,12 @@
 // setFast(n), stats, missionText(), enemyAir(), waveSpec(n), isHidden(u), train, beams, spawnFighter(kind) }.
 // Unit tests: export _test (internals) and searchlightSees(origin, dir, target, los) (pure lock rule).
 import { ctx, THREE, DEG } from './ctx.js';
+import { save } from './save.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const V3 = THREE.Vector3;
 const Q = new URLSearchParams(location.search);
 let FAST = Math.max(1, +Q.get('combatfast') || 1);
-const LS_BEST = 'tiroljet_combat_best', LS_CAM = 'tiroljet_killcam';
 
 // ---------------------------------------------------------------- tuning
 const DIFF = {   // ctx.game.difficulty
@@ -632,7 +632,7 @@ function hurtPlayer(amount, source, at) {
   if (!(amount > 0) || !ctx.plane.alive) return;
   S.hurtT = 1;
   if (ctx.player?.damage) ctx.player.damage(amount, source, at);
-  else { S.health = (S.health ?? 100) - amount; if (S.health <= 0) { S.health = 100; ctx.crash('Shot down!'); } }
+  else { S.health = (S.health ?? 100) - amount; ctx.emit('damage', { amount, source, health: Math.max(0, S.health) }); if (S.health <= 0) { S.health = 100; ctx.crash('Shot down!'); } }
 }
 function bombDamage(u) {   // graded by the distance to the newest crater (bombs.js adds it right before the blast damage)
   let best = null, bt = 1e9;
@@ -690,6 +690,7 @@ function kill(u, src) {
     S.marker = 0.45; S.markerKill = true;
     ctx.audio.tone(520, 880, 0.18, 0.1, 'triangle');
   }
+  ctx.emit('kill', { what: u.variant === 'loco' ? 'train' : u.kind, by: src, pts, combat: true });
   releaseBeam(u);
   if (AIR_KIND[u.kind]) {
     const big = u.kind === 'bomber';
@@ -1655,7 +1656,7 @@ function director(dt) {
   }
 }
 function saveBest() {
-  if (S.score > S.best) { S.best = S.score; try { localStorage.setItem(LS_BEST, String(S.best)); } catch (e) { /* private mode */ } }
+  if (S.score > S.best) { S.best = S.score; save.set('records.combatBest', S.best); }
 }
 
 // =====================================================================================================================
@@ -1865,6 +1866,11 @@ function showDebrief() {
   const gunAcc = S.gunRounds > 0 ? Math.round(100 * S.gunHits / S.gunRounds) : 0, mslAcc = S.mslFired > 0 ? Math.round(100 * Math.min(S.mslHits, S.mslFired) / S.mslFired) : 0;
   const best = S.score >= S.best && S.score > 0;
   const cell = (l, v) => `<div style="padding:4px 14px;border-left:1px solid rgba(201,164,92,.25)"><div style="font:700 10px/1.4 var(--disp);letter-spacing:.24em;color:var(--brass,#C9A45C);text-transform:uppercase">${l}</div><div style="font:800 26px/1 var(--disp)">${v}</div></div>`;
+  // the combat rows of the card: logbook.js shows them as a section of its Nachbesprechung card (modeEnd payload `section`);
+  // this module's own overlay is only the fallback without logbook.js
+  S.debriefHtml = `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell('Punkte', S.score.toLocaleString('de-AT'))}${cell('Bestwert', (best ? '★ ' : '') + S.best.toLocaleString('de-AT'))}${cell('Wellen', S.wavesCleared)}</div>` +
+    `<div style="display:grid;grid-template-columns:repeat(5,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
+    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell('Kanone', gunAcc + ' %')}${cell('Raketen', mslAcc + ' %')}${cell('Zeit', ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>`;
   overlay.innerHTML =
     `<div style="display:flex;justify-content:space-between;background:#C8102E;color:var(--cream,#E6DCC4);padding:6px 18px 5px;font:700 12px/1.2 var(--disp);letter-spacing:.3em;text-transform:uppercase"><span>Nachbesprechung</span><span>Übung Alpenschild</span></div>` +
     `<div style="padding:14px 22px 4px"><div style="font:900 52px/.92 var(--disp);text-transform:uppercase;letter-spacing:.02em">Einsatz beendet</div>` +
@@ -1997,14 +2003,14 @@ export async function init() {
   }
   try { const sky = await import('./sky.js'); setTod = typeof sky.setTimeOfDay === 'function' ? sky.setTimeOfDay : null; } catch (e) { setTod = null; }
   buildOverlay();
-  try { S.best = +localStorage.getItem(LS_BEST) || 0; S.killcam = localStorage.getItem(LS_CAM) !== '0'; } catch (e) { /* ignore */ }
+  S.best = +save.get('records.combatBest', 0) || 0; S.killcam = save.get('settings.killcam', true) !== false;
   S.unitN = { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 };
   ctx.timeScale ??= 1;
   ctx.combatIntensity = 0;
   ctx.input.onPress(code => {
     if (code !== 'KeyU') return;
     const g = ctx.game; if (g.mode !== 'combat' || g.paused) return;
-    S.killcam = !S.killcam; try { localStorage.setItem(LS_CAM, S.killcam ? '1' : '0'); } catch (e) { /* ignore */ }
+    S.killcam = !S.killcam; save.set('settings.killcam', S.killcam);
     if (!S.killcam) stopKillCam();
     ctx.showMsg(`<span style="font-size:22px">Kill-Cam ${S.killcam ? 'an' : 'aus'}</span>`, 1.2);
   });
@@ -2047,13 +2053,16 @@ export function update(dt, now) {
   void now;
   const g = ctx.game, P = ctx.plane;
   if (g.mode !== 'combat') { if (overlay && overlay.style.display !== 'none') overlay.style.display = 'none'; return; }
-  overlay.style.display = S.over && !g.paused && S.overT > 2.2 ? 'block' : 'none';
+  overlay.style.display = S.over && !g.paused && S.overT > 2.2 && !ctx.debrief ? 'block' : 'none';   // logbook.js shows the merged card
   if (g.paused) { if (cam.on) stopKillCam(); return; }
   S.frame++;
   // losses / game over
   if (!P.alive && S.prevAlive && !S.over) {
     S.losses++; stopKillCam();
-    if (S.losses >= LIVES) { S.over = true; S.overT = 0; g.done = true; saveBest(); showDebrief(); addFeed('EINSATZ BEENDET'); }
+    if (S.losses >= LIVES) {
+      S.over = true; S.overT = 0; g.done = true; saveBest(); showDebrief(); addFeed('EINSATZ BEENDET');
+      ctx.emit('modeEnd', { mode: 'combat', section: S.debriefHtml, result: { score: S.score, best: S.best, record: S.score >= S.best && S.score > 0, waves: S.wavesCleared, kills: { ...S.kills }, wingKills: S.wingKills } });
+    }
     else sayRadio(`ALPENSCHILD: Edelweiss 1 verloren — Ersatzmaschine, noch ${LIVES - S.losses}.`);
   }
   if (P.alive && !S.prevAlive) { S.sinceSpawn = 0; S.health = 100; }

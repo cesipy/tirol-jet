@@ -9,6 +9,7 @@ import { initWeapons, updateWeapons, balloons } from './weapons.js';
 import { initRace, updateRace, rings, race } from './race.js';
 import { initLabels, updateLabels, drawHUD, updateStats, resizeHud, setMiniImage } from './hud.js';
 import { perf, quality, initPerf } from './perf.js';   // sets ctx.quality before anything below reads it
+import { save } from './save.js';                       // (imported by perf.js / hud.js first: ctx.save, migrated legacy keys)
 perf.mark('html+scripts');
 
 const $ = id => document.getElementById(id);
@@ -60,7 +61,7 @@ perf.mark('core modules');
 // optional modules (added by feature work); each exports init() and update(dt, now). All are fetched in parallel, then
 // initialised in this order. DEFERRED ones (heavy geometry builds) are initialised after the menu is on screen, so the
 // loading screen does not wait for them; they join the update loop (in list order) once ready.
-const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial', 'padlock'];
+const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial', 'logbook', 'padlock'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
 const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));
@@ -110,6 +111,7 @@ perf.mark('shader compile');
 
 // ---- game state
 const game = ctx.game;
+if (save.get('settings.view') === 'cockpit') game.view = 'cockpit';   // chase / cockpit view (C) is remembered
 ctx.SPAWN = { pos: world.ll2world(47.262, 11.300).setY(1150), hdg: 82 };
 ctx.fmt = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(1).padStart(4, '0')}`;
 const msgEl = $('msg'), warnEl = $('warn');
@@ -135,8 +137,10 @@ function endHold(unpause) {
 }
 function startGame(mode) {
   endHold(false);
+  if (game.mode) ctx.emit('modeQuit', { mode: game.mode, t: game.t, done: game.done });   // (logbook.js files an unfinished flight)
   game.mode = mode; game.t = 0; game.done = false;
   ctx.resetHooks.forEach(f => f(mode));
+  ctx.emit('modeStart', { mode, start: startOf(mode) });
   ctx.spawnPlane(mode);
   ctx.timeScale = 1;
   const start = startOf(mode);
@@ -176,6 +180,7 @@ function respawn() {
     if (!respawnAirborne()) ctx.spawnPlane(game.mode);
   } else ctx.spawnPlane(game.mode);
 }
+ctx.openMenu = () => openMenu();   // (logbook.js debrief: Menü)
 function openMenu() {
   endHold(false);   // (a start still loading: the menu's Weiterfliegen continues from the spawn)
   ctx.ui?.menuOpened?.();   // ui.js: leaves photo mode, shows the Hangar button if a module registered ctx.openHangar
@@ -183,8 +188,9 @@ function openMenu() {
   $('menu').style.display = 'flex';
   $('resume').style.display = game.mode && !game.done ? 'block' : 'none';
   $('restart').style.display = game.mode ? 'block' : 'none';
-  const best = localStorage.getItem('tiroljet_best');
-  const cbest = +localStorage.getItem('tiroljet_combat_best') || 0;
+  const best = save.get('records.raceBest');
+  const cbest = +save.get('records.combatBest', 0) || 0;
+  ctx.logbook?.menuOpened?.();   // logbook.js: rank + XP bar
   $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}` : ''].filter(Boolean).join(' · ');
 }
 const resume = () => { initAudio(); ctx.ui?.openSheet?.(null); game.paused = false; $('menu').style.display = 'none'; };
@@ -204,15 +210,14 @@ function restartKey() {
   restartAsk = performance.now() + 2500;
   ctx.showMsg('Neu starten?<br><span style="font-size:20px">Nochmal <kbd>9</kbd> drücken</span>', 2.5);
 }
-const saveLS = (k, v) => { try { localStorage.setItem(k, v); } catch (err) { /* private mode */ } };
 ctx.input.onPress((code, e) => {
   if (e?.tjHandled) return;   // ui.js consumed it (Escape closing photo mode or a menu sheet)
   if (ctx.photo?.active && (code === 'KeyC' || code === 'KeyI')) return;
   if (code === 'Escape') { game.paused && !hold ? (game.mode && !game.done && resume()) : openMenu(); }
-  if (code === 'KeyC') setView(game.view === 'chase' ? 'cockpit' : 'chase');
+  if (code === 'KeyC') { setView(game.view === 'chase' ? 'cockpit' : 'chase'); save.set('settings.view', game.view); }
   // Shift+I (plain I sits next to U / O / P and was too easy to hit mid-flight); flight.js keeps Shift from moving the throttle
-  if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; saveLS('tiroljet_invert', game.invert ? '1' : '0'); ctx.showMsg(game.invert ? 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>' : 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>', 2); }
-  if (code === 'KeyM') { const on = toggleAudio(); saveLS('tiroljet_sound', on ? '1' : '0'); ctx.showMsg(on ? 'Ton an' : 'Ton aus', 1.2); }   // ui.js syncs the menu switch
+  if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; save.set('settings.invert', game.invert); ctx.showMsg(game.invert ? 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>' : 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>', 2); }
+  if (code === 'KeyM') { const on = toggleAudio(); save.set('settings.sound', on); ctx.showMsg(on ? 'Ton an' : 'Ton aus', 1.2); }   // ui.js syncs the menu switch
   if (code === 'Digit9') restartKey();
 });
 // auto-pause: the window / tab loses focus during a flight -> pause menu, so the jet does not fly on unattended

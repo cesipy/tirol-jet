@@ -263,7 +263,7 @@ function airStep(s, c, env, h) {
     s.gPitch = clamp(pitch, 0, FM.tailStrike);
     s.gSpeed = Math.max(0, s.vel.x * _fh.x + s.vel.z * _fh.z);
     s.pos.y = gh + FM.gearH; s.vel.y = 0; s.rates.set(0, 0, 0); s._pr = 0; s.bankHold = NaN;
-    if (s.airT > 3) { events.touchdown = true; s.landRoll = true; }
+    if (s.airT > 3) { events.touchdown = true; s.landRoll = true; s.tdSink = sink; }
     s.airT = 0;
     return;
   }
@@ -602,6 +602,15 @@ export function crash(reason = 'CRASHED!') {
   startWreck();
   if (ctx.audio.at) ctx.audio.at(plane.pos, 'crash'); else ctx.audio.burst(1.6, 500, 'lowpass', 1.0);
   ctx.showMsg(`💥 ${reason}<br><span style="font-size:20px">respawning…</span>`, 3);
+  const w = ctx.world;
+  ctx.emit('crash', { cause: reason, mode: ctx.game.mode, ejected: ctx.eject?.phase === 'ejected', speed: plane.speed, agl: plane.pos.y - (w ? w.heightAt(plane.pos.x, plane.pos.z) : 0) });
+}
+// position relative to world.RUNWAY: along (m from threshold a), across (signed m from the centreline), on (on the paved strip)
+export function runwayPos(p, R = ctx.world?.RUNWAY) {
+  if (!R) return { along: NaN, across: NaN, on: false };
+  const dx = R.b.x - R.a.x, dz = R.b.z - R.a.z, L = Math.hypot(dx, dz), ux = dx / L, uz = dz / L;
+  const rx = p.x - R.a.x, rz = p.z - R.a.z, along = rx * ux + rz * uz, across = -rx * uz + rz * ux;
+  return { along, across, on: along > -60 && along < L + 60 && Math.abs(across) < R.width / 2 + 8 };
 }
 ctx.crash = crash;
 
@@ -641,8 +650,17 @@ export function stepPlane(dt) {
   env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = ctx.turbulence || 0; env.runway = world.RUNWAY;
   const ev = flightStep(plane, controls, env, dt);
   if (ev.crashed) { crash(ev.crashed); return; }
-  if (ev.touchdown) ctx.showMsg('Touchdown – brake with B', 2);   // the touchdown chirp is synthesised by audio.js
-  if (ev.landed) ctx.showMsg('Landed – nice!', 4);
+  if (ev.liftoff) ctx.emit('liftoff', { speed: plane.gSpeed || plane.speed, ...runwayPos(plane.pos) });
+  if (ev.touchdown) {
+    ctx.showMsg('Touchdown – brake with B', 2);   // the touchdown chirp is synthesised by audio.js
+    const r = runwayPos(plane.pos);
+    ctx.emit('touchdown', { sink: plane.tdSink ?? 0, offset: r.across, along: r.along, onRunway: r.on, speed: plane.gSpeed });
+  }
+  if (ev.landed) {
+    ctx.showMsg('Landed – nice!', 4);
+    const r = runwayPos(plane.pos);
+    ctx.emit('landed', { onRunway: r.on, offset: r.across, along: r.along });
+  }
   if (cobraPress && plane.cobra.block) ctx.showMsg(COBRA_MSG[plane.cobra.block], 1.6);
   cobraPress = false;
   sampleSafe(dt);

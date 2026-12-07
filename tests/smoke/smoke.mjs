@@ -290,6 +290,11 @@ try {
     await frames(page, 40); const c1 = await st(page);
     check('free: diving into the ground crashes', !c1.alive || /CRASH|💥/i.test(c1.msg), `alive=${c1.alive} msg="${c1.msg}"`);
     await shot(page, '06-crash');
+    // logbook.js: the crash debrief card pauses the game; Weiterfliegen (Enter) lets the respawn happen
+    await page.waitForFunction(() => window.__tj.plane.alive || window.__tj.debrief?.open, { timeout: 60000, polling: 200 }).catch(() => {});
+    const db = await page.evaluate(() => !!window.__tj.debrief?.open);
+    if (db) { await shot(page, '06b-debrief'); await press(page, 'Enter'); }
+    check('free: crash shows the debrief card (logbook.js)', db || !(await page.evaluate(() => !!window.__tj.debrief)), `open=${db}`);
     await page.waitForFunction(() => window.__tj.plane.alive, { timeout: 60000, polling: 200 }).catch(() => {});
     const c2 = await st(page); check('free: respawns after crash', c2.alive, `alive=${c2.alive} onGround=${c2.onGround}`);
   }

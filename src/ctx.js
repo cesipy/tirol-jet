@@ -21,4 +21,25 @@ export const ctx = {
   // combat polish (see ARCHITECTURE.md): salvo (weapons.js missile salvo lock), gunLead (weapons.js gun pipper solution),
   // eject (effects.js ejection sequence; plane.doomed = integrity 0, stick dead), radioCaption (audio.js callout subtitle)
   salvo: null, gunLead: null, eject: null, radioCaption: null,
+  save: null,       // save.js: one localStorage profile 'tiroljet.v1' { get(path, def), set(path, v), exportJSON(), importJSON(text) }
+  // event bus (event list + payloads: ARCHITECTURE.md "Event bus"): ctx.on(name, fn) -> unsubscribe, ctx.emit(name, data)
+  on: null, emit: null,
+};
+
+// ---- event bus: a throwing listener is logged and skipped, it never breaks the emitter or the other listeners.
+// '*' listeners see every event as fn(data, name) (debug: ctx.on('*', (d, n) => console.log(n, d))).
+const listeners = new Map();   // name -> fn[] (replaced on change, so on / off inside a listener is safe)
+function call(l, name, data) {
+  for (const fn of l) { try { fn(data, name); } catch (e) { console.error(`ctx.emit('${name}') listener`, e); } }
+}
+ctx.on = (name, fn) => {
+  if (typeof fn !== 'function') return () => {};
+  listeners.set(name, [...(listeners.get(name) || []), fn]);
+  return () => { const l = listeners.get(name); if (l) listeners.set(name, l.filter(f => f !== fn)); };
+};
+ctx.emit = (name, data = {}) => {
+  const l = listeners.get(name), all = name !== '*' && listeners.get('*');
+  if (l) call(l, name, data);
+  if (all) call(all, name, data);
+  return l ? l.length : 0;
 };

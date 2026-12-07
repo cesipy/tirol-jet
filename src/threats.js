@@ -744,7 +744,8 @@ const player = {
     S.shake = Math.max(S.shake, clamp(amount / 35, 0.25, 1.6));
     ctx.audio.burst(0.35, 1500, 'bandpass', clamp(amount / 60, 0.15, 0.7));
     ctx.audio.tone(210, 80, 0.3, clamp(amount / 400, 0.03, 0.15), 'sawtooth');
-    void hitPos; void source;
+    void hitPos;
+    ctx.emit('damage', { amount: before - player.health, source, health: player.health });
     if (player.health <= 0) { if (!ctx.eject?.doom?.()) ctx.crash('Shot down!'); return; }   // effects.js: 3 s EJECT window, else straight to the crash
     if (amount >= 15 || (before >= 25 && player.health < 25)) {
       const h = Math.round(player.health);

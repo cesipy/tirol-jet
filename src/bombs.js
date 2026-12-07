@@ -498,6 +498,7 @@ function drop() {
   releaseState(plane, _rp, _rv, _re);
   if (!spawnBomb(_rp, _rv, plane.q, _re, mode === 'CLU')) return;
   stock--; side = 1 - side;
+  ctx.emit('bombDrop', { mode, stock });
   ctx.audio.burst(0.09, 260, 'lowpass', 0.55); ctx.audio.tone(150, 70, 0.09, 0.18, 'square');
 }
 function updateBomb(b, dt) {
@@ -534,8 +535,18 @@ function updateBomb(b, dt) {
 // Cluster dispenser + bomblets
 // =====================================================================
 const _sa = new V3();
+// bus event 'bombImpact': miss = horizontal distance to the centre of the nearest live site (null: none within 2 km)
+function impactEvent(p, cluster) {
+  let best = null, bd = 2000;
+  for (const s of sites) {
+    if (!s.alive || !s.active) continue;
+    const d = Math.hypot(p.x - s.center.x, p.z - s.center.z); if (d < bd) { bd = d; best = s; }
+  }
+  ctx.emit('bombImpact', { pos: p.clone(), cluster, miss: best ? bd : null, site: best?.name || null, hit: !!best && bd < (cluster ? CLU_R : MAX_R) });
+}
 function burstCluster(b) {
   b.alive = false; b.g.visible = false;
+  impactEvent(b.impact, true);
   const remain = Math.max(0.5, b.tti - b.t), n = 12 + Math.floor(Math.random() * 5), nf = night();
   cluSeq++;
   // the dispenser opens: small flash, grey puff, a crack
@@ -742,6 +753,7 @@ function detonate(p, scale, spd = 250) {
   addCrater(p.x, p.z, crD / 0.75);
   ctx.damage?.blast?.(p, MAX_R * scale, scale);   // damage.js: scorch area, ground / roof fires, burnt trees + houses
   // damage: target sites get graded damage, other targets (drones, balloons) a hit when close
+  impactEvent(p, false);
   for (const s of sites) {
     if (!s.alive || !s.active) continue;
     const d = p.distanceTo(s.center);
@@ -963,6 +975,7 @@ function damageSite(s, src, dmg) {
   if (s.hp > 0) return;
   // destroyed
   s.alive = false; s.target.alive = false; s.burnT = 0; killed++;
+  ctx.emit('siteDestroyed', { name: s.name, kind: s.kind, by: src, left: sites.filter(x => x.active && x.alive).length });
   for (const m of s.meshes) {
     const u = m.userData;
     m.material = Math.random() < 0.7 ? M.charred : M.burnt;

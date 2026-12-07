@@ -121,7 +121,64 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   paused behind `#holdScreen` until `ctx.streaming.pending()` is 0 for 0.4 s (≤ 12 s; buildings.js region budget raised meanwhile).
 - Boundary autopilot (flight.js `returnPoint`): outside the map shrunk by 1.8 km it steers to where the jet would be in 6 km,
   clamped into the map shrunk by 4.8 km (turns back just enough; unit test in flight.test.mjs).
-- `ui.js` (optional, last) – menu sheets Steuerung/Einstellungen (`ctx.ui.openSheet`), persisted settings (difficulty, invert, sound, kill cam, free-flight start `tiroljet_start`), weak-GPU tip, HUD toggle **H** (`ctx.hudHidden`, `body.hud-off`), photo mode **O** (`ctx.photo`: pauses the game, main.js calls `ctx.photo.updateCamera` instead of the chase camera; orbit by drag/wheel, WASD/QE, 1–4 presets, Enter = PNG). A handled Escape sets `e.tjHandled` so main.js skips it. The menu shows a **Hangar** button only when a module defines `ctx.openHangar()`.
+- `ui.js` (optional, last) – menu sheets Steuerung/Einstellungen (`ctx.ui.openSheet`), persisted settings (difficulty, invert, sound, kill cam, free-flight start; all in the save profile, see below), Spielstand export / import, weak-GPU tip, HUD toggle **H** (`ctx.hudHidden`, `body.hud-off`), photo mode **O** (`ctx.photo`: pauses the game, main.js calls `ctx.photo.updateCamera` instead of the chase camera; orbit by drag/wheel, WASD/QE, 1–4 presets, Enter = PNG). A handled Escape sets `e.tjHandled` so main.js skips it. The menu shows a **Hangar** button only when a module defines `ctx.openHangar()`.
+
+### Event bus (`ctx.on` / `ctx.emit`, ctx.js)
+`ctx.on(name, fn) → unsubscribe`, `ctx.emit(name, data = {}) → listener count`. Listeners get `fn(data, name)`; one that throws is
+logged (`console.error`) and skipped, the emitter and the other listeners carry on; `ctx.on('*', fn)` sees every event (debug).
+Existing direct calls (radio captions, kill feed, combat score) stay; new consumers (logbook.js; later radio, medals, replay) subscribe.
+| event | emitted by | payload |
+|---|---|---|
+| `modeStart` | main.js startGame (after resetHooks, before the spawn) | `{mode, start}` (`start` = flight.js start id: lowi / muc) |
+| `modeQuit` | main.js startGame, when a mode was running (new mode / restart) | `{mode, t, done}` |
+| `modeEnd` | race.js finish · combat.js 3rd loss · weapons.js last balloon | `{mode:'race', result:{time, record, prevBest}}` · `{mode:'combat', section (card HTML rows), result:{score, best, record, waves, kills, wingKills}}` · `{mode:'free', result:{balloons, time}}` |
+| `liftoff` | flight.js stepPlane | `{speed, along, across, on}` (runway position, see `runwayPos`) |
+| `touchdown` | flight.js (wheels down after > 3 s airborne) | `{sink (m/s), offset (m from the centreline, signed), along, onRunway, speed}` |
+| `landed` | flight.js (stopped after a landing roll) | `{onRunway, offset, along}` |
+| `crash` | flight.js `crash()` (every crash path: terrain, buildings, bridges, airliners, shot down) | `{cause (English reason string), mode, ejected, speed, agl}` |
+| `eject` | effects.js eject() | `{speed, alt}` |
+| `damage` | threats.js `ctx.player.damage` · combat.js fallback | `{amount, source, health}` |
+| `kill` | weapons.js balloons · missiles.js drones · combat.js units | `{what: 'balloon'|'drone'|fighter|ace|bomber|heli|vehicle|train|aa|sam|radar, by: 'gun'|'missile'|'bomb'|'wingman'|…, pts?, combat?}` |
+| `siteDestroyed` | bombs.js damageSite (target sites) | `{name, kind, by, left}` (not also a `kill`) |
+| `lock` | missiles.js (seeker lock achieved) | `{what, dist}` |
+| `launch` | missiles.js fire() | `{weapon:'missile', target (kind or null), ots, stock}` |
+| `missileHit` | missiles.js hitTarget (direct or splash, not flares) | `{what, kill}` |
+| `gunFire` | weapons.js, one per round (~16/s while Space is held) | `{}` |
+| `gunHit` | weapons.js cannon round hits a target | `{what, kill}` |
+| `bombDrop` | bombs.js drop() | `{mode: 'GP'|'CLU', stock}` |
+| `bombImpact` | bombs.js detonate() (GP) / burstCluster() (CLU, predicted impact) | `{pos, cluster, miss (m to the nearest live site centre ≤ 2 km, else null), site, hit}` |
+| `ring` | race.js | `{idx, n, name, t}` |
+| `saveImported` | save.js importJSON | `{}` |
+
+### Save profile (`save.js`)
+One localStorage key `tiroljet.v1` = `{v:1, settings, records, stats, livery, unlocks, medals, xp, logbook, hints, home, meta}`.
+`ctx.save` / `import { save } from './save.js'`: `get(path, def)`, `set(path, v)` (debounced write ~0.3 s, flushed on pagehide),
+`update(path, fn, def)`, `del`, `flush()`, `exportJSON()`, `importJSON(text) → bool` (version 1 only, replaces the profile; the menu
+reloads after an import). Paths in use: `settings.{quality, sound, invert, difficulty, start, killcam, minizoom, weather, tod, view}`,
+`hints.{tutorialDone, gputipDismissed}`, `records.{raceBest, combatBest}`, `livery.{id, custom}`, `unlocks.liveries[]`, `medals.race`,
+`xp`, `stats.{flights, time, kills, …}`, `logbook[]` (≤ 200 flights). Migration: each legacy key (`OLD_KEYS`: tiroljet_quality, _sound,
+_invert, _difficulty, _start, _killcam, _minizoom, _weather, _gputip, _tutorial_done, _best, _combat_best, _livery, _livery_custom,
+_unlocks) is read once, on the first load that sees it (`meta.migrated`); a value already in the profile wins; the old keys are not
+deleted. save.js is imported by perf.js / hud.js first (module evaluation order), so every module can read it at load time.
+New in the profile: time of day (`T`, sky.js `cycleTimeOfDay`; `?tod=` wins) and chase / cockpit view (`C`, main.js).
+Menu: Einstellungen → Spielstand Export (downloads `tirol-jet-spielstand-YYYYMMDD.json`) / Import (file picker).
+
+### Debrief, Flugbuch, ranks (`logbook.js` optional module, `progress.js` pure rules)
+logbook.js keeps a per-flight record from the bus + a per-frame sample (duration, max g, max Mach, lowest AGL above 50 km/h airborne,
+gun / missile / bomb shots and hits, kills, balloons, sites, rings, landings with touchdown grade, crash cause / ejection, XP).
+A flight ends with: crash (free / race), ejection, race finish, combat end (`modeEnd`; combat crashes only count losses) and a full
+stop on the runway after ≥ 45 s in the air (free / race). Then the **Nachbesprechung** card (`#debrief`, same look as the old
+combat card; combat.js' rows are a section of it, its own `#combatDebrief` overlay is only the fallback without logbook.js) pauses
+the game: Weiterfliegen (Enter; not after combat), Neu starten (9, `ctx.restartGame`), Menü (Esc, `ctx.openMenu`). The next
+flight starts when the jet flies again (respawn / continue). Each flight is appended to `logbook`; totals in `stats`; menu:
+rank + XP bar (`#rankBar`) and the **Flugbuch** sheet (`#sheetLogbook`). `ctx.debrief {open, show, hide, flight, last}`,
+`ctx.logbook {entries, totals, renderSheet, menuOpened, finish, rank, checkUnlocks}`.
+progress.js: ranks (Bundesheer order Rekrut … Major, 1,000 XP each), `xpFor(event, data)` (balloon 25, drone 100 / gun 150,
+site 250 + 150 for a bomb ≤ 10 m from the centre, ring 50, race finish 100 + medal 300/200/100, LOWI landing up to 300 from
+sink rate + centreline offset (`landingGrade` A–D), combat kills 100–200 by type, wingman kills 0, crash 0), race medals
+(gold ≤ 3:30, silver ≤ 4:30, bronze ≤ 6:00), livery unlock rules `UNLOCKS` (Nachtschicht: Gefreiter, Retro 60s: Korporal,
+Alpen-Poster: Wachtmeister, Goldenes Dachl: Hauptmann or race gold; the rest free; a livery picked before the rules is kept).
+Tests: tests/unit/plumbing.test.mjs, tests/_plumbing_check.mjs.
 
 ### Optional feature modules
 main.js dynamically imports, if present, `graphics.js, buildings.js, trees.js, missiles.js, effects.js, environment.js, bombs.js`
@@ -139,7 +196,7 @@ GTX 16xx / 1060–1080 / 970–980 → medium, GTX ≤ 1050 / MX / GT → low; A
 RX 5500–6650 / 7600 / Polaris / Vega 56/64 / 680M–890M APUs → medium, other APUs ("Radeon(TM) Graphics", Vega 3–11) → low; Intel
 Arc A7xx / B-series → high, Arc A3xx/A5xx and Xe / Arc iGPUs → medium (≤ 4 cores → low), UHD / HD / Iris Plus → low; software
 renderers and mobile GPUs → low; unknown → medium. M1 Pro → medium,
-overridable with `?q=low|medium|high`, saved in localStorage `tiroljet_quality` when the player picks one (menu `<select id="quality">`, key **P**/F3).
+overridable with `?q=low|medium|high`, saved in the save profile (`settings.quality`, save.js) when the player picks one (menu `<select id="quality">`, key **P**/F3).
 
 | field | low | medium | high | meaning |
 |---|---|---|---|---|
@@ -229,11 +286,11 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 `targets` [{pos,vel,radius,alive,kind,hit(src)}] (civil traffic is never added) · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
 `render()` (replace for post-processing) · `onResize` [fn] · `warning()`→string · `spawnPlane(mode)` ·
 `showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet`.
-`minimap` (hud.js: `range`, `zoom`, `setZoom(i)`, `cycle()`; 8 / 25 / 80 km, key 5 / click, `tiroljet_minizoom`; hooks keep pixel-sized
+`minimap` (hud.js: `range`, `zoom`, `setZoom(i)`, `cycle()`; 8 / 25 / 80 km, key 5 / click, save `settings.minizoom`; hooks keep pixel-sized
 markers, `toMini` follows the range) · `streaming` (hud.js: `pending()` / `sources()` = terrain `world.streamBusy()` + graphics.js
 chunk photos in flight / queued + `ctx.photostream.pending()` (coarsest ring slots missing beyond 2 rows) + Bavarian building tiles
 being fetched / prepared (read from `ctx.buildings.region`); drives the "Lade Gelände…" note `#streamNote` under the map: on after
-0.5 s pending, off after 1.5 s idle) · `restartGame()`. Test: `tests/_qol_check.mjs`.
+0.5 s pending, off after 1.5 s idle) · `restartGame()` · `openMenu()` · `on` / `emit` (event bus) · `save` · `debrief` / `logbook` (logbook.js). Test: `tests/_qol_check.mjs`.
 
 ### Combat & stunt bundle (airshow.js, wingman.js, flight.js Cobra, combat.js waves)
 | feature | key | module / API |

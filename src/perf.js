@@ -7,10 +7,10 @@
 // Keys: P or F3 = cycle quality · F2 or ` (backquote) = profiler overlay.  URL: ?q=low|medium|high forces a level (not saved).
 // Level choice persists in localStorage 'tiroljet_quality' (only once the player picked one; otherwise auto-detect).
 import { ctx } from './ctx.js';
+import { save } from './save.js';
 
 export const LEVELS = ['low', 'medium', 'high'];
 const LABEL = { low: 'Niedrig', medium: 'Mittel', high: 'Hoch' };
-const STORE = 'tiroljet_quality';
 // pixelRatio is a cap (min with devicePixelRatio). particles = budget fraction (missiles.js / bombs.js read it).
 export const PRESETS = {
   low: {
@@ -114,7 +114,7 @@ const fromLevel = level => {
 };
 const gpu = gpuName();
 const urlQ = new URLSearchParams(location.search).get('q');
-let saved = null; try { saved = localStorage.getItem(STORE); } catch (e) { /* private mode */ }
+const saved = save.get('settings.quality', null);   // (save.js migrated the old 'tiroljet_quality' key)
 const level0 = LEVELS.includes(urlQ) ? urlQ : LEVELS.includes(saved) ? saved : detectLevel(gpu);
 export const quality = Object.assign(fromLevel(level0), {
   auto: !LEVELS.includes(urlQ) && !LEVELS.includes(saved), gpu, devicePixelRatio: dpr(), dynamicRes: true,
@@ -319,11 +319,11 @@ function warmDraw(scene, draw, maxBytes = 1.5e6) {
 }
 
 // ------------------------------------------------------------------ quality changes
-function setQuality(level, { save = true, msg = true } = {}) {
+function setQuality(level, { save: store = true, msg = true } = {}) {
   if (!LEVELS.includes(level)) return;
   const prev = { ...quality };
   Object.assign(quality, fromLevel(level), { auto: false });
-  if (save) { try { localStorage.setItem(STORE, level); } catch (e) { /* ignore */ } }
+  if (store) save.set('settings.quality', level);
   // live: pixel ratio (restart dynamic resolution at the new target), frame cap, terrain LOD, particle budget, anisotropy
   dyn.hold = 2; dyn.upWait = 4; dyn.over = dyn.under = 0;
   dyn.base = quality.pixelRatio; setScale(1); setPR(quality.pixelRatio);

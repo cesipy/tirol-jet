@@ -4,6 +4,7 @@
 // a global onBeforeCompile hook – every material with fog:true (built-in or ShaderMaterial that #includes the fog chunks).
 // All colours here are LINEAR, scene-referred (before tone mapping).
 import { ctx, THREE, DEG } from './ctx.js';
+import { save } from './save.js';
 
 // ---- public, live-updated sun state (mutated in place – never reassigned)
 export const SUN_DIR = new THREE.Vector3(0, 1, 0);    // direction TOWARDS the sun (x east, y up, z south); may point below the horizon at dusk
@@ -461,7 +462,8 @@ export function setTimeOfDay(which, secs = 3) {
   if (secs <= 0) { applyPreset(toP); shadowJob = null; computeShadowNow(); envDirty = true; }
   timeOfDay.index = i;
 }
-export const cycleTimeOfDay = () => { setTimeOfDay(todIdx + 1, 3); return PRESETS[todIdx].name; };
+// T key (graphics.js): next preset, remembered in the save profile (settings.tod); setTimeOfDay itself never saves (combat night, hangar)
+export const cycleTimeOfDay = () => { setTimeOfDay(todIdx + 1, 3); save.set('settings.tod', PRESETS[todIdx].name); return PRESETS[todIdx].name; };
 export const consumeEnvDirty = () => { const d = envDirty; envDirty = false; return d; };
 
 // ---- weather overlay: weather.js blends the fields of WX (neutral values = clear weather, the presets above unchanged) and
@@ -535,7 +537,7 @@ function applyPreset(p0) {
 let sky, sunLight, hemi;
 export function initSky() {
   const { scene } = ctx;
-  const q = new URLSearchParams(location.search).get('tod');
+  const q = new URLSearchParams(location.search).get('tod') || save.get('settings.tod');   // ?tod= wins over the saved preset (T)
   const qi = q ? PRESETS.findIndex(p => p.name.toLowerCase().replace(/\s/g, '').startsWith(q.toLowerCase().replace(/[\s_-]/g, ''))) : -1;
   todIdx = qi >= 0 ? qi : 0; timeOfDay.index = todIdx;
   applyPreset(PRESETS[todIdx]); toP = PRESETS[todIdx];

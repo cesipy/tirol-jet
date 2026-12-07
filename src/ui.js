@@ -4,19 +4,17 @@
 //   ctx.photo  { active, enter(), exit(), save(), updateCamera(dt) }  — main.js calls updateCamera instead of the chase
 //              camera while active (game.paused = true, so the simulation and all weapons are frozen)
 //   ctx.hudHidden  true while H has the HUD switched off (CSS class body.hud-off; #msg / #warn stay visible)
-// Settings in localStorage: tiroljet_difficulty (easy|normal|hard -> ctx.game.difficulty), tiroljet_invert ('1'),
-// tiroljet_sound ('0' = off; also written by main.js on M), tiroljet_killcam (shared with combat.js), tiroljet_gputip ('0' = dismissed),
-// tiroljet_start (free-flight start point: 'lowi' | 'muc' -> ctx.game.start, flight.js STARTS).
+// Settings in the save profile (save.js, 'tiroljet.v1'; migrated from the old tiroljet_* keys): settings.difficulty (easy|normal|hard
+// -> ctx.game.difficulty), settings.invert, settings.sound (false = off; also written by main.js on M), settings.killcam (shared with
+// combat.js), hints.gputipDismissed, settings.start (free-flight start point: 'lowi' | 'muc' -> ctx.game.start, flight.js STARTS).
+// Spielstand row of the settings sheet: export (download .json) / import (file picker -> save.importJSON -> reload).
 // Key handlers here run before main.js's (optional modules are initialised first); a handled Escape sets e.tjHandled.
 import { ctx, THREE } from './ctx.js';
 import { toggleAudio } from './audio.js';
 import { setView } from './flight.js';
+import { save, downloadSave, importSaveFile } from './save.js';
 
 const $ = id => document.getElementById(id);
-const LS = {
-  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
-};
 const DIFFS = ['easy', 'normal', 'hard'], STARTS = ['lowi', 'muc'];
 
 // ------------------------------------------------------------------ sheets
@@ -26,6 +24,7 @@ function openSheet(name) {
   openName = sheets[name] ? name : null;
   for (const [n, el] of Object.entries(sheets)) el.hidden = n !== openName;
   if (openName === 'settings') syncSettings();
+  if (openName === 'logbook') ctx.logbook?.renderSheet?.();
   if (openName) sheets[openName].querySelector('.x')?.focus({ preventScroll: true });
 }
 
@@ -35,35 +34,44 @@ function syncSettings() {
   for (const b of document.querySelectorAll('#setDifficulty [data-v]')) b.classList.toggle('on', b.dataset.v === (g.difficulty || 'normal'));
   for (const b of document.querySelectorAll('#setStart [data-v]')) b.classList.toggle('on', b.dataset.v === (g.start || 'lowi'));
   const ks = ctx.combat?.state;
-  $('setKillcam')?.setAttribute('aria-pressed', String(ks ? !!ks.killcam : LS.get('tiroljet_killcam') !== '0'));
+  $('setKillcam')?.setAttribute('aria-pressed', String(ks ? !!ks.killcam : save.get('settings.killcam', true) !== false));
   $('setInvert')?.setAttribute('aria-pressed', String(!!g.invert));
   $('setSound')?.setAttribute('aria-pressed', String(ctx.audio.on !== false));
 }
 function setDifficulty(v) {
   if (!DIFFS.includes(v)) return;
-  ctx.game.difficulty = v; LS.set('tiroljet_difficulty', v); syncSettings();
+  ctx.game.difficulty = v; save.set('settings.difficulty', v); syncSettings();
 }
 function setStart(v) {
   if (!STARTS.includes(v)) return;
-  ctx.game.start = v; LS.set('tiroljet_start', v); syncSettings();
+  ctx.game.start = v; save.set('settings.start', v); syncSettings();
 }
 function setKillcam(on) {
   const s = ctx.combat?.state; if (s) s.killcam = on;   // combat.js reads the same key at init; the menu pauses (kill cam already stopped)
-  LS.set('tiroljet_killcam', on ? '1' : '0'); syncSettings();
+  save.set('settings.killcam', !!on); syncSettings();
 }
-function setInvert(on) { ctx.game.invert = on; LS.set('tiroljet_invert', on ? '1' : '0'); syncSettings(); }
-function setSound(on) { if ((ctx.audio.on !== false) !== on) toggleAudio(); LS.set('tiroljet_sound', on ? '1' : '0'); syncSettings(); }
+function setInvert(on) { ctx.game.invert = on; save.set('settings.invert', !!on); syncSettings(); }
+function setSound(on) { if ((ctx.audio.on !== false) !== on) toggleAudio(); save.set('settings.sound', !!on); syncSettings(); }
+// Spielstand: export = download the profile as .json; import = pick a file, replace the profile, reload (every module re-reads it)
+function saveNote(t) { const el = $('saveNote'); if (el) el.textContent = t; }
+async function importPicked(file) {
+  if (!file) return;
+  let ok = false; try { ok = await importSaveFile(file); } catch (e) { ok = false; }
+  if (!ok) { saveNote('Datei ist kein Tirol-Jet-Spielstand'); return; }
+  saveNote('Spielstand geladen – Neustart…');
+  setTimeout(() => location.reload(), 600);
+}
 
 // ------------------------------------------------------------------ weak-GPU tip
 // wanted when perf.js's GPU detection says 'low' (but a saved / chosen level is higher), or the first 10 s of flying averaged
 // > 30 ms per frame. Only shown while the level is not 'low' yet; × (or picking Niedrig) dismisses it for good.
 const tip = { want: false, measT: 0, measN: 0, done: false, last: 0 };
-const tipDismissed = () => LS.get('tiroljet_gputip') === '0';
+const tipDismissed = () => !!save.get('hints.gputipDismissed', false);
 function showTips() {
   const on = tip.want && !tipDismissed() && ctx.quality?.level !== 'low';
   for (const el of document.querySelectorAll('.gpuTip')) el.hidden = !on;
 }
-function dismissTip() { LS.set('tiroljet_gputip', '0'); showTips(); }
+function dismissTip() { save.set('hints.gputipDismissed', true); showTips(); }
 
 // ------------------------------------------------------------------ HUD toggle
 function setHud(hidden) { ctx.hudHidden = hidden; document.body.classList.toggle('hud-off', hidden); }
@@ -186,12 +194,12 @@ function hookPointer() {
 export function init() {
   const g = ctx.game;
   // persisted settings
-  const d = LS.get('tiroljet_difficulty'); if (DIFFS.includes(d)) g.difficulty = d; else g.difficulty ??= 'normal';
-  if (LS.get('tiroljet_invert') === '1') g.invert = true;
-  const st = LS.get('tiroljet_start'); g.start = STARTS.includes(st) ? st : (g.start || 'lowi');
-  if (LS.get('tiroljet_sound') === '0' && ctx.audio.on !== false) toggleAudio();
+  const d = save.get('settings.difficulty'); if (DIFFS.includes(d)) g.difficulty = d; else g.difficulty ??= 'normal';
+  if (save.get('settings.invert') === true) g.invert = true;
+  const st = save.get('settings.start'); g.start = STARTS.includes(st) ? st : (g.start || 'lowi');
+  if (save.get('settings.sound') === false && ctx.audio.on !== false) toggleAudio();
 
-  sheets.controls = $('sheetControls'); sheets.settings = $('sheetSettings');
+  sheets.controls = $('sheetControls'); sheets.settings = $('sheetSettings'); sheets.logbook = $('sheetLogbook');
   for (const k of Object.keys(sheets)) if (!sheets[k]) delete sheets[k];
   $('btnControls')?.addEventListener('click', () => openSheet('controls'));
   $('btnSettings')?.addEventListener('click', () => openSheet('settings'));
@@ -206,6 +214,10 @@ export function init() {
   $('setKillcam')?.addEventListener('click', e => setKillcam(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setInvert')?.addEventListener('click', e => setInvert(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setSound')?.addEventListener('click', e => setSound(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
+  $('saveExport')?.addEventListener('click', () => { downloadSave(); saveNote('Exportiert'); });
+  $('saveImport')?.addEventListener('click', () => $('saveFile')?.click());
+  $('saveFile')?.addEventListener('change', e => { importPicked(e.target.files?.[0]); e.target.value = ''; });
+  $('btnLogbook')?.addEventListener('click', () => openSheet('logbook'));
   for (const el of document.querySelectorAll('.gpuTip')) el.addEventListener('click', e => {
     const b = e.target.closest('[data-tip]'); if (!b) return;
     if (b.dataset.tip === 'close') dismissTip(); else openSheet('settings');

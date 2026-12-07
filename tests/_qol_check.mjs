@@ -46,7 +46,7 @@ try {
   }
   ok('minimap back to 8 km after 3 presses', await page.evaluate(() => window.__tj.minimap.range) === 8000);
   await page.keyboard.press('Digit5');
-  ok('minimap zoom persisted', await page.evaluate(() => localStorage.getItem('tiroljet_minizoom')) === '1');
+  ok('minimap zoom persisted (save profile)', await page.evaluate(() => window.__tj.save.get('settings.minizoom')) === 1);
   await page.evaluate(() => window.__tj.minimap.setZoom(0));
 
   // ---- Shift+Tab / Shift+I leave the throttle alone (hold Shift a few frames first)
@@ -63,8 +63,8 @@ try {
 
   // ---- M persists sound
   await page.keyboard.press('KeyM'); await frames(2);
-  const snd = await page.evaluate(() => [localStorage.getItem('tiroljet_sound'), window.__tj.audio.on, document.getElementById('setSound').getAttribute('aria-pressed')]);
-  ok('M writes tiroljet_sound + menu switch in sync', snd[0] === (snd[1] ? '1' : '0') && snd[2] === String(snd[1]), JSON.stringify(snd));
+  const snd = await page.evaluate(() => [window.__tj.save.get('settings.sound'), window.__tj.audio.on, document.getElementById('setSound').getAttribute('aria-pressed')]);
+  ok('M writes settings.sound + menu switch in sync', snd[0] === !!snd[1] && snd[2] === String(snd[1]), JSON.stringify(snd));
   await page.keyboard.press('KeyM');
 
   // ---- auto-pause on blur

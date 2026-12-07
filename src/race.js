@@ -1,5 +1,6 @@
 // Ring race mode.
 import { ctx, THREE } from './ctx.js';
+import { save } from './save.js';
 const RACE = [
   ['Airport', 120], ['Innsbruck', 150], ['Bergisel', 130], ['Rum', 150], ['Hall', 150],
   ['Absam', 150], ['Gnadenwald', 150], ['Bettelwurf', 180], ['Hafelekar', 150], ['Innsbruck', 200]
@@ -64,11 +65,13 @@ export function updateRace(now) {
     ctx.audio.tone(880, 1320, 0.25, 0.2);
     if (race.idx >= rings.length) {
       game.done = true;
-      const best = +localStorage.getItem('tiroljet_best') || Infinity, rec = game.t < best;
-      if (rec) localStorage.setItem('tiroljet_best', game.t);
+      const best = +save.get('records.raceBest', 0) || Infinity, rec = game.t < best;
+      if (rec) save.set('records.raceBest', game.t);
+      ctx.emit('ring', { idx: race.idx - 1, n: rings.length, name: r.name, t: game.t });
+      ctx.emit('modeEnd', { mode: 'race', result: { time: game.t, record: rec, prevBest: Number.isFinite(best) ? best : null } });
       ctx.showMsg(`🏁 Finished! ${ctx.fmt(game.t)}${rec ? '<br><span style="font-size:22px">NEW RECORD!</span>' : ''}<br><span style="font-size:16px"><kbd>9</kbd> Neu starten · <kbd>Esc</kbd> Menü</span>`, 8);
       ctx.audio.tone(660, 1320, 0.8, 0.2, 'triangle');
-    } else ctx.showMsg(`Ring ${race.idx} / ${rings.length} – ${r.name} ✓`, 1.5);
+    } else { ctx.showMsg(`Ring ${race.idx} / ${rings.length} – ${r.name} ✓`, 1.5); ctx.emit('ring', { idx: race.idx - 1, n: rings.length, name: r.name, t: game.t }); }
     highlight();
   }
 }

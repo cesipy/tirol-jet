@@ -12,9 +12,9 @@
 // API: ctx.weather { id, name, list [{id, name}], set(id, secs = 4), cycle(), grade {sat, tint}, fogTop, onChange [fn(id)] }
 //      ctx.setWeather(id) · key . (Period) or F4 cycles · URL ?weather=klar|inversion|foehn|schnee|gewitter (not saved)
 import { ctx, THREE } from './ctx.js';
+import { save as store } from './save.js';
 import { ATMOS_GLSL, ATM_UNIFORMS, WX, refreshAtmosphere, SUN_DIR } from './sky.js';
 
-const STORE = 'tiroljet_weather';
 const KEYS = ['Period', 'F4'];
 
 // ---------------------------------------------------------------- presets (absolute targets; NEUTRAL = clear, sky.js unchanged)
@@ -74,7 +74,7 @@ export function setWeather(id, secs = 4, save = true) {
   from = JSON.parse(JSON.stringify(cur)); to = w; secsT = secs; blend = secs > 0 ? 0 : 1;
   if (secs <= 0) { applyBlend(1); refreshAtmosphere(true); }
   api.id = w.id; api.name = w.name;
-  if (save) try { localStorage.setItem(STORE, w.id); } catch (e) {}
+  if (save) store.set('settings.weather', w.id);
   for (const fn of listeners) try { fn(w.id); } catch (e) { console.warn(e); }
   return w.name;
 }
@@ -496,7 +496,7 @@ function updateLightning(dt, active) {
 const timeU = { value: 0 };
 export async function init() {
   const qs = new URLSearchParams(location.search).get('weather');
-  let saved = null; try { saved = localStorage.getItem(STORE); } catch (e) {}
+  const saved = store.get('settings.weather', null);
   const start = find(qs) || find(saved) || WEATHERS[0];
   setWeather(start, 0, false);
   // build every weather's meshes now (hidden until needed): main.js precompiles their programs behind the menu, so switching

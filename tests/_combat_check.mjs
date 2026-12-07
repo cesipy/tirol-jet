@@ -142,11 +142,14 @@ try {
     await sleep(i < 2 ? 3600 : 3200);
     if (i < 2) await airborne(null, null, 1500, 80);
   }
-  const over = await page.evaluate(() => ({ over: __tj.combat.state.over, done: __tj.game.done, losses: __tj.combat.state.losses, overlay: getComputedStyle(document.getElementById('combatDebrief')).display, best: localStorage.getItem('tiroljet_combat_best') }));
+  // the card: logbook.js' Nachbesprechung with the combat rows as a section (combat.js' own overlay only without logbook.js)
+  const over = await page.evaluate(() => ({ over: __tj.combat.state.over, done: __tj.game.done, losses: __tj.combat.state.losses,
+    overlay: __tj.debrief ? (__tj.debrief.open && /Punkte/i.test(document.getElementById('debrief').innerText) ? 'block' : 'none') : getComputedStyle(document.getElementById('combatDebrief')).display,
+    best: __tj.save.get('records.combatBest'), logged: __tj.debrief?.last?.end }));
   ok('game over after 3 losses with debrief card', over.over && over.done && over.overlay === 'block', JSON.stringify(over));
   await page.screenshot({ path: `${OUT}/combat_debrief.png` });
   await page.keyboard.press('Escape'); await frames(3);
-  ok('Esc opens the menu', await page.evaluate(() => document.getElementById('menu').style.display === 'flex' && getComputedStyle(document.getElementById('combatDebrief')).display === 'none'));
+  ok('Esc opens the menu', await page.evaluate(() => document.getElementById('menu').style.display === 'flex' && getComputedStyle(document.getElementById('combatDebrief')).display === 'none' && !__tj.debrief?.open));
   g = await geo();
   console.log('AI ms/frame (EMA, max):', g.ai, g.aiMax);
   ok('no page errors', errors.length === 0, errors.slice(0, 6).join(' || '));

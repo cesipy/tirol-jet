@@ -135,18 +135,19 @@ function spawnBalloons() {
     const bk = new THREE.Mesh(new THREE.BoxGeometry(3, 2.5, 3), new THREE.MeshStandardMaterial({ color: 0x7a5530 })); bk.position.y = -19; g.add(bk);
     g.position.copy(p); balloonGroup.add(g);
     const bl = { g, base: p.clone(), phase: Math.random() * 6, alive: true, color: colors[n % colors.length] };
-    bl.target = { pos: g.position, vel: new THREE.Vector3(), radius: 14, alive: true, kind: 'balloon', hit: () => popBalloon(bl) };
+    bl.target = { pos: g.position, vel: new THREE.Vector3(), radius: 14, alive: true, kind: 'balloon', hit: src => popBalloon(bl, src) };
     balloons.push(bl); ctx.targets.push(bl.target);
   }
 }
-export function popBalloon(bl) {
+export function popBalloon(bl, src = 'gun') {
   if (!bl.alive) return;
   bl.alive = false; bl.target.alive = false; bl.g.visible = false;
+  ctx.emit('kill', { what: 'balloon', by: src });
   explode(bl.g.position, 70, 14, bl.color, 60);
   if (ctx.audio.at) ctx.audio.at(bl.g.position, 'pop'); else ctx.audio.burst(0.5, 900, 'lowpass', 0.8);
   ctx.audio.tone(700, 1200, 0.15, 0.12);
   const game = ctx.game; game.score++;
-  if (game.score === balloons.length) { game.done = true; ctx.showMsg(`🎈 All balloons popped!<br><span style="font-size:22px">Time ${ctx.fmt(game.t)}</span>`, 6); }
+  if (game.score === balloons.length) { game.done = true; ctx.showMsg(`🎈 All balloons popped!<br><span style="font-size:22px">Time ${ctx.fmt(game.t)}</span>`, 6); ctx.emit('modeEnd', { mode: 'free', result: { balloons: game.score, time: game.t } }); }
   else ctx.showMsg(`🎈 ${game.score} / ${balloons.length}`, 1);
 }
 
@@ -317,6 +318,7 @@ export function updateWeapons(dt, now) {
       b.v.copy(plane.fwd).multiplyScalar(BULLET_V).add(plane.vel);
       b.m.visible = true;
       ctx.audio.burst(0.07, 1500, 'bandpass', 0.35);
+      ctx.emit('gunFire');
     }
   }
   for (const b of bullets) {
@@ -330,7 +332,7 @@ export function updateWeapons(dt, now) {
     for (const tg of ctx.targets) {
       if (!tg.alive) continue;
       const c = tg.pos, t = THREE.MathUtils.clamp(tmp.copy(c).sub(segP).dot(d), 0, len);
-      if (tmp.copy(segP).addScaledVector(d, t).distanceTo(c) < tg.radius + 4) { tg.hit('gun'); ctx.audio.at?.(tg.pos, 'impact'); b.life = 0; b.m.visible = false; break; }
+      if (tmp.copy(segP).addScaledVector(d, t).distanceTo(c) < tg.radius + 4) { const was = tg.alive; tg.hit('gun'); ctx.emit('gunHit', { what: tg.kind, kill: was && !tg.alive }); ctx.audio.at?.(tg.pos, 'impact'); b.life = 0; b.m.visible = false; break; }
     }
   }
 }

@@ -379,6 +379,7 @@ function fire(tg = null, force = false) {
   ctx.audio.tone(140, 70, 0.25, 0.12, 'triangle');
   ctx.audio.at?.(m.pos, 'launch');
   ctx.audio.radio?.('fox2');   // audio.js de-duplicates: one "Fox Two" per salvo
+  ctx.emit('launch', { weapon: 'missile', target: m.target?.kind || null, ots: m.ots, stock });
   if (stock === 0) { ctx.showMsg('<span style="font-size:22px">Last missile away – reloading</span>', 1.4); ctx.audio.radio?.('winchester'); }
   return true;
 }
@@ -387,6 +388,7 @@ function hitTarget(tg) {
   const was = tg.alive;
   tg.hit('missile');
   if (was && !tg.alive && tg.kind !== 'flare') ctx.audio.radio?.('splash');
+  if (was && tg.kind !== 'flare') ctx.emit('missileHit', { what: tg.kind, kill: !tg.alive });
 }
 
 function detonate(m, scale, ground) {
@@ -879,6 +881,7 @@ function damageDrone(d, src) {
     return;
   }
   d.alive = false; d.target.alive = false; d.falling = true; kills++; tlog('drone killed by', src);
+  ctx.emit('kill', { what: 'drone', by: src });
   if (d.ai !== AI_PATROL) logAi(d, d.ai, AI_PATROL, 'killed', 0);
   aiOff(d);
   d.fv.copy(d.vel).multiplyScalar(0.7); d.spin = rnd(2, 5) * (Math.random() < 0.5 ? -1 : 1);
@@ -1155,7 +1158,7 @@ function updateLock(dt) {
   if (!lock.tgt) return;
   if (!lock.vis) { lock.t = 0; lock.locked = false; lock.lockedT = 0; return; }
   lock.t += dt;
-  if (!lock.locked && lock.t >= LOCK_TIME) { lock.locked = true; toneT = 0; tlog('LOCKED', lock.tgt.kind, lock.tgt.pos.distanceTo(ctx.plane.pos).toFixed(0)); }
+  if (!lock.locked && lock.t >= LOCK_TIME) { lock.locked = true; toneT = 0; tlog('LOCKED', lock.tgt.kind, lock.tgt.pos.distanceTo(ctx.plane.pos).toFixed(0)); ctx.emit('lock', { what: lock.tgt.kind, dist: lock.tgt.pos.distanceTo(ctx.plane.pos) }); }
   if (lock.locked) lock.lockedT += dt;
   // audio: growl that beeps faster while locking, steady high tone once locked
   if ((toneT -= dt) <= 0) {

@@ -6,12 +6,12 @@
 //   ctx.tutorialActive is true while it runs; threats.js / missiles.js may use it to hold their fire (guards are optional).
 //   ctx.tutorial = { state, step(), skip(), next() } for tests.
 import { ctx } from './ctx.js';
+import { save } from './save.js';
 
-const KEY = 'tiroljet_tutorial_done';
 const DEG = Math.PI / 180;
 let force = new URLSearchParams(location.search).has('tutorial');
-const isDone = () => { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } };
-const setDone = () => { try { localStorage.setItem(KEY, '1'); } catch (e) { /* private mode */ } };
+const isDone = () => !!save.get('hints.tutorialDone', false);   // (save.js migrated 'tiroljet_tutorial_done')
+const setDone = () => save.set('hints.tutorialDone', true);
 
 const S = { active: false, i: -1, tick: 0, prog: 0, acc: 0, lastHdg: NaN, fired: false, wasAlive: true, t: 0 };
 const k = (...keys) => keys.map(x => `<kbd>${x}</kbd>`).join('');
@@ -197,7 +197,7 @@ export function init() {
     const b = document.getElementById('btnFree');
     if (b) b.click(); else { ctx.spawnPlane?.('free'); force = false; begin(); }
   };
-  ctx.tutorial = { state: S, steps: STEPS, step: () => S.i, skip: finish, next, begin, reset: () => { try { localStorage.removeItem(KEY); } catch (e) { /* */ } } };
+  ctx.tutorial = { state: S, steps: STEPS, step: () => S.i, skip: finish, next, begin, reset: () => save.set('hints.tutorialDone', false) };
 }
 
 export function update(dt) {

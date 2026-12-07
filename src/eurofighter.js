@@ -9,6 +9,8 @@
 // LOD: THREE.LOD, full detail < 300 m, a cheap static version beyond. Flames, lights and weapon rails live on the root group.
 // Debug: ?jetcam=orbit (&jcd=dist m, &jce=elevation deg, &jaz=fixed azimuth deg, 0 = from the front) orbits the camera around the jet.
 import { ctx, THREE } from './ctx.js';
+import { save } from './save.js';
+import { UNLOCKS, unlockText } from './progress.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const V3 = THREE.Vector3, DEG = Math.PI / 180;
@@ -221,8 +223,8 @@ function canopyPt(z, th, grow = 0) {
 // display panels, gold tiles), then the shared weathering, panel lines, rivets, roundels, fin marking and stencils on top.
 // `roundel` {disc, tri, ring?} (null = none), `fin` flag | lowvis | eagle | none, `mat` = skin material params.
 // setLivery(id | {a, b, pattern}) swaps the atlas textures (no shader recompile unless clearcoat switches on/off), persists the
-// choice (localStorage 'tiroljet_livery', custom colours 'tiroljet_livery_custom'); locked ones need ctx.unlockLivery(id)
-// (localStorage 'tiroljet_unlocks' = JSON array of ids).
+// choice (save profile livery.id, custom colours livery.custom; migrated from 'tiroljet_livery' / 'tiroljet_livery_custom');
+// locked ones (lock = unlock condition text, rule in progress.js UNLOCKS) need ctx.unlockLivery(id) (save unlocks.liveries).
 const RW = { disc: '#b8222e', tri: '#eeeeea' };   // Austrian roundel, full colour
 export const LIVERIES = [
   { id: 'bundesheer', name: 'Bundesheer', sub: 'Luftstreitkräfte-Grau, wie 7L-WA in Zeltweg', top: '#7b8289', bot: '#a0a6ab', pattern: 'none',
@@ -244,26 +246,23 @@ export const LIVERIES = [
   { id: 'poster', name: 'Alpen-Poster', sub: 'Nachtblau, Creme, Messing: die Farben des Plakats', top: '#14213a', bot: '#e6dcc4', pattern: 'poster', colors: ['#c8102e', '#c9a45c'],
     roundel: { disc: '#c8102e', tri: '#e6dcc4', ring: '#c9a45c' }, fin: 'flag', serial: 'rgba(201,164,92,0.95)', weather: 0.35, mat: { metalness: 0.2, roughness: 0.38, clearcoat: 0.7, clearcoatRoughness: 0.12 } },
   { id: 'gold', name: 'Goldenes Dachl', sub: '2.657 feuervergoldete Schindeln', top: '#d8a93b', bot: '#c99a34', pattern: 'gold', colors: [],
-    roundel: { disc: '#141414', tri: null }, fin: 'none', serial: 'rgba(20,20,20,0.9)', weather: 0.15, mat: { metalness: 1, roughness: 0.25, clearcoat: 0.4, clearcoatRoughness: 0.1 },
-    lock: 'Gold-Medaille im Ringrennen' },
+    roundel: { disc: '#141414', tri: null }, fin: 'none', serial: 'rgba(20,20,20,0.9)', weather: 0.15, mat: { metalness: 1, roughness: 0.25, clearcoat: 0.4, clearcoatRoughness: 0.1 } },
   { id: 'custom', name: 'Eigenbau', sub: 'Zwei Farben und ein Muster nach Wahl', custom: true, a: '#2f5d50', b: '#d9c9a0', pattern: 'splinter',
     roundel: RW, fin: 'flag', serial: 'rgba(30,32,36,0.85)', weather: 0.6, mat: { metalness: 0.25, roughness: 0.45, clearcoat: 0.3, clearcoatRoughness: 0.2 } },
 ];
+for (const L of LIVERIES) if (UNLOCKS[L.id]) L.lock = unlockText(L.id);   // progress.js rules (rank / race medal), unlocked by logbook.js
 export const CUSTOM_PATTERNS = [['none', 'Zweifarbig'], ['splinter', 'Splitter'], ['blotch', 'Flecken'], ['digital', 'Digital'], ['streaks', 'Streifen'], ['gradient', 'Verlauf']];
-const LS_LIV = 'tiroljet_livery', LS_CUSTOM = 'tiroljet_livery_custom', LS_UNLOCK = 'tiroljet_unlocks';
-const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
-const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } };
-function unlockSet() {
-  const raw = lsGet(LS_UNLOCK); if (!raw) return new Set();
-  try { const v = JSON.parse(raw); return new Set(Array.isArray(v) ? v : Object.keys(v).filter(k => v[k])); } catch (e) { return new Set(raw.split(',').map(s => s.trim())); }
-}
+const unlockSet = () => new Set(save.get('unlocks.liveries', []));
 export const liveryUnlocked = id => { const L = LIVERIES.find(l => l.id === id); return !!L && (!L.lock || unlockSet().has(id)); };
 export function unlockLivery(id) {
   if (!LIVERIES.some(l => l.id === id)) return false;
-  const s = unlockSet(); s.add(id); lsSet(LS_UNLOCK, JSON.stringify([...s]));
+  const s = unlockSet(); if (s.has(id)) return true;
+  s.add(id); save.set('unlocks.liveries', [...s]);
   ctx.onLiveryUnlock?.forEach?.(f => f(id));
   return true;
 }
+// liveries that were free before the rank rules (progress.js UNLOCKS) stay unlocked for a player who had picked one
+{ const id = save.get('livery.id'); if (id && id !== 'gold' && UNLOCKS[id] && !save.get('meta.liveryKept')) { save.set('meta.liveryKept', true); unlockLivery(id); } }
 // the custom livery as a full definition: colour a = base, b = accent / pattern colour
 function customDef(c = {}) {
   const base = LIVERIES.find(l => l.id === 'custom');
@@ -281,11 +280,11 @@ function customDef(c = {}) {
 }
 export function resolveLivery(arg) {
   if (arg && typeof arg === 'object') return customDef(arg);
-  if (arg === 'custom') { let c = {}; try { c = JSON.parse(lsGet(LS_CUSTOM) || '{}') || {}; } catch (e) { /* ignore */ } return customDef(c); }
+  if (arg === 'custom') { const c = save.get('livery.custom', {}); return customDef(c && typeof c === 'object' ? c : {}); }
   return LIVERIES.find(l => l.id === arg) || null;
 }
 function savedLivery() {   // ?livery=id overrides (tests / screenshots; not persisted)
-  const id = URLQ.get('livery') || lsGet(LS_LIV);
+  const id = URLQ.get('livery') || save.get('livery.id');
   return (id && liveryUnlocked(id) && resolveLivery(id)) || LIVERIES[0];
 }
 
@@ -699,8 +698,8 @@ export const getLivery = () => LIV || savedLivery();
 export function setLivery(arg) {
   const L = resolveLivery(arg);
   if (!L || (!L.custom && !liveryUnlocked(L.id))) return false;
-  if (L.custom && arg && typeof arg === 'object') lsSet(LS_CUSTOM, JSON.stringify({ a: L.a, b: L.b, pattern: L.pattern }));
-  lsSet(LS_LIV, L.custom ? 'custom' : L.id);
+  if (L.custom && arg && typeof arg === 'object') save.set('livery.custom', { a: L.a, b: L.b, pattern: L.pattern });
+  save.set('livery.id', L.custom ? 'custom' : L.id);
   LIV = L;
   if (!MATS) return true;   // not built yet: materials() picks the saved one up
   const q = ctx.quality, lvl = typeof q === 'string' ? q : q?.level;

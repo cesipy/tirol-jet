@@ -95,10 +95,18 @@
 
   /* ---------- moving map ---------- */
   #minimap { position: fixed; right: 18px; bottom: 30px; border-radius: 50%; box-shadow: 0 6px 22px rgba(12,21,39,.45); }
+  #streamNote { position: fixed; right: 18px; bottom: 8px; width: 216px; text-align: center; pointer-events: none; font: italic 13px var(--serif);
+                color: rgba(243,233,210,.78); text-shadow: 0 0 3px #0C1527; opacity: 0; transition: opacity .4s; }
+  #streamNote.on { opacity: 1; }
+  #holdScreen { position: fixed; inset: 0; z-index: 9; display: flex; flex-direction: column; align-items: center; justify-content: center;
+                background: radial-gradient(ellipse at 50% 60%, #16213A, #0C1527 70%); color: var(--cream); }
+  #holdScreen[hidden] { display: none; }
+  #holdScreen b { font: 900 56px/1 var(--disp); letter-spacing: .06em; text-transform: uppercase; }
+  #holdScreen span { margin-top: 12px; font: italic 20px var(--serif); color: var(--amber); }
   #credits { position: fixed; left: 18px; bottom: 7px; color: rgba(243,233,210,.85); font: italic 12px var(--serif); text-shadow: 0 0 3px #0C1527; pointer-events: none; }
 
   /* while the menu/poster is up, the cockpit instruments are put away */
-  body:has(#menu[style*="flex"]) :is(#hud, #stats, #mission, #msg, #warn, #minimap) { display: none !important; }
+  body:has(#menu[style*="flex"]) :is(#hud, #stats, #mission, #msg, #warn, #minimap, #streamNote) { display: none !important; }
   body:has(#menu[style*="flex"]) #labels { opacity: .14; }
   body:has(#menu[style*="flex"]) #credits { left: 50%; transform: translateX(-50%); bottom: 26px; white-space: nowrap; font-size: 11px; color: rgba(243,233,210,.6); z-index: 6; }
 
@@ -123,6 +131,12 @@
                   box-shadow: 0 6px 16px rgba(0,0,0,.35); transition: transform .15s ease, background .15s; }
   #menu #resume:hover, #menu #resume:focus-visible { background: #DDBA70; transform: translateY(-2px); }
   #menu #resume kbd { margin-left: 10px; background: var(--char); }
+  #menu .resumeRow { display: flex; gap: 10px; align-items: flex-end; }
+  #menu #restart { all: unset; box-sizing: border-box; cursor: pointer; margin: clamp(14px, 3vh, 28px) 0 -6px; padding: 8px 18px 7px; border-radius: 3px;
+                   font: 800 18px/1 var(--disp); letter-spacing: .2em; text-transform: uppercase; color: var(--cream);
+                   box-shadow: inset 0 0 0 1.5px var(--brass), 0 6px 16px rgba(0,0,0,.35); transition: transform .15s ease, background .15s; }
+  #menu #restart:hover, #menu #restart:focus-visible { background: rgba(201,164,92,.18); transform: translateY(-2px); }
+  #menu #restart kbd { margin-left: 10px; }
 
   /* boarding-pass tickets: three in one row, notched perforation above the stub */
   .tickets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(12px, 1.8vw, 22px); width: 100%;
@@ -228,8 +242,8 @@
   #menu .sw[aria-pressed="true"]::after { left: 25px; }
 
   /* ---------- HUD toggle (H) + photo mode (O) ---------- */
-  body.hud-off :is(#hud, #labels, #stats, #mission, #minimap) { display: none !important; }
-  body.photo :is(#hud, #labels, #stats, #mission, #msg, #warn, #minimap) { display: none !important; }
+  body.hud-off :is(#hud, #labels, #stats, #mission, #minimap, #streamNote) { display: none !important; }
+  body.photo :is(#hud, #labels, #stats, #mission, #msg, #warn, #minimap, #streamNote) { display: none !important; }
   body.photo canvas#gl { cursor: grab; }
   body.photo.dragging canvas#gl { cursor: grabbing; }
   #photoBar { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 14px;
@@ -270,6 +284,7 @@
 
   @media (max-height: 700px) {
     #minimap { width: 172px !important; height: 172px !important; }
+    #streamNote { width: 172px; }
     #stats .r { font-size: 16px; padding: 1px 8px 2px; min-width: 44px; }
     #stats .k { font-size: 9px; }
     #mission { top: 70px; }
@@ -335,7 +350,9 @@
 <div id="mission"></div>
 <div id="msg"></div>
 <div id="warn"></div>
-<canvas id="minimap" width="432" height="432"></canvas>
+<canvas id="minimap" width="432" height="432" title="Karte: 8 / 25 / 80 km (Taste 5 oder klicken)"></canvas>
+<div id="streamNote">Lade Gelände…</div>
+<div id="holdScreen" hidden><b>Anflug München</b><span>Gelände, Fotos und Gebäude werden geladen…</span></div>
 <div id="credits">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0), colour base: Sentinel-2 cloudless 2016 by EOX – s2maps.eu (CC BY 4.0, modified Copernicus Sentinel data) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
@@ -344,7 +361,7 @@
       <svg class="emblem" aria-hidden="true"><use href="#emblem"/></svg>
       <h1>Tirol<span>Jet</span><small>über Innsbruck</small></h1>
     </div>
-    <button id="resume" style="display:none">▶ Weiterfliegen<kbd>Esc</kbd></button>
+    <div class="resumeRow"><button id="resume" style="display:none">▶ Weiterfliegen<kbd>Esc</kbd></button><button id="restart" style="display:none" title="Aktuellen Modus von vorn starten">↻ Neu starten<kbd>9</kbd></button></div>
     <div class="tickets">
       <button id="btnFree" class="ticket">
         <span class="t-head"><span>Freiflug</span><span>TJ 01</span></span>
@@ -409,7 +426,7 @@
           </ol>
           <h3>Flight</h3>
           <table>
-            <tr><td><kbd>W</kbd><kbd>S</kbd> <span class="sep">or</span> <kbd>↑</kbd><kbd>↓</kbd></td><td>Pitch nose down / up <em>(<kbd>I</kbd> inverts)</em></td></tr>
+            <tr><td><kbd>W</kbd><kbd>S</kbd> <span class="sep">or</span> <kbd>↑</kbd><kbd>↓</kbd></td><td>Pitch nose down / up <em>(<kbd>⇧</kbd><kbd>I</kbd> inverts)</em></td></tr>
             <tr><td><kbd>A</kbd><kbd>D</kbd> <span class="sep">or</span> <kbd>←</kbd><kbd>→</kbd></td><td>Roll left / right</td></tr>
             <tr><td><kbd>Q</kbd><kbd>E</kbd></td><td>Rudder &amp; nose-wheel steering</td></tr>
             <tr><td><kbd>Shift</kbd><kbd>R</kbd> <span class="sep">·</span> <kbd>F</kbd></td><td>Throttle up (full = afterburner) · down</td></tr>
@@ -426,7 +443,10 @@
             <tr><td><kbd>T</kbd></td><td>Time of day</td></tr>
             <tr><td><kbd>.</kbd> / <kbd>F4</kbd></td><td>Weather: Klar · Inversion · Föhn · Schneefall · Gewitter</td></tr>
             <tr><td><kbd>P</kbd> <span class="sep">·</span> <kbd>F2</kbd></td><td>Graphics quality · profiler</td></tr>
-            <tr><td><kbd>M</kbd> <span class="sep">·</span> <kbd>Esc</kbd></td><td>Sound on / off · pause</td></tr>
+            <tr><td><kbd>5</kbd></td><td>Moving map range 8 / 25 / 80 km <em>(or click the map)</em></td></tr>
+            <tr><td><kbd>M</kbd> <span class="sep">·</span> <kbd>Esc</kbd></td><td>Sound on / off · pause <em>(also when the window loses focus)</em></td></tr>
+            <tr><td><kbd>9</kbd></td><td>Restart the current mode <em>(in flight: press twice)</em></td></tr>
+            <tr><td><kbd>`</kbd> <span class="sep">·</span> <kbd>.</kbd></td><td>Mac: F2 / F3 / F4 are media keys – use <kbd>`</kbd> (profiler), <kbd>P</kbd> (graphics), <kbd>.</kbd> (weather)</td></tr>
             <tr><td><kbd>0</kbd></td><td>Photomesh prototype (laser 3D near field) on / off</td></tr>
           </table>
         </div>
@@ -468,8 +488,10 @@
         <span class="seg" id="setDifficulty"><button data-v="easy">Leicht</button><button data-v="normal">Normal</button><button data-v="hard">Schwer</button></span></div>
       <div class="setting"><span class="lb">Kill-Cam<span class="hint">Zeitlupe bei Abschüssen (Luftkampf) · <kbd>U</kbd></span></span>
         <button class="sw" id="setKillcam" aria-pressed="true" aria-label="Kill-Cam"></button></div>
-      <div class="setting"><span class="lb">Pitch invertiert<span class="hint">W / ↑ = Nase hoch · <kbd>I</kbd></span></span>
+      <div class="setting"><span class="lb">Pitch invertiert<span class="hint">W / ↑ = Nase hoch · <kbd>⇧</kbd><kbd>I</kbd></span></span>
         <button class="sw" id="setInvert" aria-pressed="false" aria-label="Pitch invertiert"></button></div>
+      <div class="setting"><span class="lb">Start Freiflug<span class="hint">München: in der Luft, Kurs Süd</span></span>
+        <span class="seg" id="setStart"><button data-v="lowi" title="Innsbruck, Piste 08">LOWI 08</button><button data-v="muc" title="~1.000 m über München, Kurs Süd">München</button></span></div>
       <div class="setting"><span class="lb">Ton<span class="hint"><kbd>M</kbd></span></span>
         <button class="sw" id="setSound" aria-pressed="true" aria-label="Ton"></button></div>
       <div class="setting"><span class="lb">Tutorial<span class="hint">Erster Flug, Schritt für Schritt</span></span>

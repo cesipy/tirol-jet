@@ -526,6 +526,17 @@ function sampleElev(x, z) {
   return f[py * TS + px];
 }
 
+// read-only streaming state for the "Lade Gelände…" note (hud.js): slots of the COARSEST photo ring that are still empty /
+// loading / waiting for upload. The finer rings stream all the time when flying low; the coarse one only after a long jump
+// or fast flight into new ground. Up to 2 rows / columns missing (2n slots: the window moving on) count as normal streaming
+// (0). O(n²) ≤ 196 slots: call it a few times per second, not per tile.
+function pending() {
+  const r = photoRings[0]; if (!active || !r) return 0;
+  let n = 0;
+  for (let s = 0; s < r.state.length; s++) { const st = r.state[s]; if (st <= 2) n++; }
+  return Math.max(0, n - 2 * r.n);
+}
+
 // ------------------------------------------------------------------------------------------------ init / update
 export async function init() {
   loadAux();   // (async: until it is there every tile comes from basemap.at)
@@ -546,7 +557,7 @@ export async function init() {
       };
     }
   } catch (e) { worker = null; }
-  ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG };
+  ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG, pending };
   build(ctx.quality?.level || 'medium');
   ctx.terrainExt.set(shaderExt());
   ctx.onQualityChange?.push(q => {

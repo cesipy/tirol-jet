@@ -13,15 +13,23 @@ and opens the game in your browser (three.js is bundled in vendor/; only the web
 | keys | |
 |---|---|
 | `Shift`/`R` · `F` | throttle up (full = afterburner) · down |
-| `W` `S` / `↑` `↓` · `A` `D` / `←` `→` · `Q` `E` | pitch · roll · rudder (`I` inverts pitch) |
-| `G` · `B` | landing gear · air brake / wheel brakes |
-| `Space` · `X`/`Enter` · `V` | cannon · missile (hold = salvo lock) · bomb |
-| `Tab` / `Y` | next target / target nearest the gun cross |
-| `Z` · `L` | flares + chaff · countermeasure mode |
+| `W` `S` / `↑` `↓` · `A` `D` / `←` `→` · `Q` `E` | pitch · roll · rudder (`Shift`+`I` inverts pitch) |
+| `G` · `B` · `K` (hold) | landing gear · air brake / wheel brakes · Cobra (AoA limiter off) |
+| `Space` · `X`/`Enter` · `V` · `N` | cannon · missile (hold = salvo lock) · bomb · bomb type GP / cluster |
+| `Tab` / `Shift`+`Tab` · `Y` | next / previous target · target nearest the gun cross |
+| `Z` · `L` · `J` | flares + chaff · countermeasure mode · eject (only right after integrity hits 0) |
+| `1` · `2` · `3` (hold) · `4` (hold) | airshow smoke · illumination flare · padlock view · look back |
 | `C` · `H` · `O` | chase/cockpit view · HUD on/off · photo mode (drag/wheel to orbit, `Enter` saves a PNG) |
-| `T` · `P` · `M` · `Esc` | time of day · graphics quality · sound · pause/menu |
+| `5` | moving map range 8 / 25 / 80 km (or click the map) |
+| `T` · `.`/`F4` · `P`/`F3` · `` ` ``/`F2` | time of day · weather · graphics quality · profiler |
+| `U` · `0` | kill cam on/off (Luftkampf) · photomesh prototype |
+| `M` · `Esc` · `9` | sound · pause/menu · restart the current mode (in flight: press twice) |
+| `Backspace` | skip the tutorial |
 
-Settings (graphics, difficulty, kill cam, invert, sound) are under **Einstellungen** in the menu.
+On a Mac, F2/F3/F4 are media keys: use `` ` `` (profiler), `P` (graphics) and `.` (weather) instead.
+The game pauses by itself when the window loses focus.
+
+Settings (graphics, difficulty, kill cam, invert, sound, free-flight start LOWI / München) are under **Einstellungen** in the menu.
 
 ## Rebuild the map data
 ```

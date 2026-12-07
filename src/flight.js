@@ -342,8 +342,23 @@ ctx.plane = plane;
 let jet, gearPress = false;
 const controls = { pitch: 0, roll: 0, yaw: 0, throttleDelta: 0, brake: 0, airbrake: 0, gearToggle: false, cobra: false };
 let cobraPress = false;
+// Shift is a throttle key, but also the modifier of Shift+Tab (previous target, missiles.js) and Shift+I (invert pitch, main.js):
+// such a combo puts the throttle back to where it was when Shift went down, and Shift moves no throttle until it is released
+const SHIFT_COMBOS = ['Tab', 'KeyI'];
+const shiftHold = { thr: 0, park: false, t: 0, down: false, combo: false };
+const isShift = code => code === 'ShiftLeft' || code === 'ShiftRight';
 const env = { heightAt: null, wind: null, turbulence: 0, runway: null };
 
+// boundary autopilot target: where the jet would be in `ahead` m, pulled into the map rectangle b {X0, X1, Z0, Z1} shrunk by
+// `inset` m. So the jet turns back just enough at an edge (south-ish at Munich's north edge, not 180° back to Innsbruck)
+const _rp = { x: 0, z: 0 };
+export function returnPoint(px, pz, fx, fz, b, inset, ahead, out = { x: 0, z: 0 }) {
+  const fl = Math.hypot(fx, fz) || 1;
+  const into = (v, lo, hi) => lo > hi ? (lo + hi) / 2 : clamp(v, lo, hi);
+  out.x = into(px + fx / fl * ahead, b.X0 + inset, b.X1 - inset);
+  out.z = into(pz + fz / fl * ahead, b.Z0 + inset, b.Z1 - inset);
+  return out;
+}
 export const headingTo = (from, to) => Math.atan2(to.x - from.x, -(to.z - from.z)) / DEG;
 export const headingOf = v => (Math.atan2(v.x, -v.z) / DEG + 360) % 360;
 
@@ -385,13 +400,40 @@ export function spawnOnRunway() {
   updateCamera(0, true);
 }
 
+// free-flight start points (menu Einstellungen → Start, ctx.game.start, localStorage tiroljet_start): LOWI = runway 08 threshold,
+// München = airborne ~1,000 m above Schwabing, heading south towards the Alps. The tutorial always starts on the runway.
+export const STARTS = {
+  lowi: { name: 'LOWI (Piste 08)' },
+  muc: { name: 'München', lat: 48.165, lon: 11.575, agl: 1000, hdg: 180, speed: 190 },
+};
+export function startPos(id, out = new V3()) {
+  const S = STARTS[id]; if (!S?.lat) return null;
+  const p = ctx.world.ll2world(S.lat, S.lon);
+  return out.set(p.x, ctx.world.heightAt(p.x, p.z) + S.agl, p.z);
+}
+export const startOf = mode => mode === 'free' && STARTS[ctx.game.start]?.lat && !ctx.tutorialActive ? ctx.game.start : 'lowi';
+export function spawnStart(mode) {
+  const id = startOf(mode);
+  if (id === 'lowi') return spawnOnRunway();
+  resetPlane(startPos(id, _t), STARTS[id].hdg, STARTS[id].speed);
+}
+
 export function initFlight() {
   jet = buildJet(); jet.visible = false; ctx.scene.add(jet); ctx.jet = jet;
   baseFov = ctx.camera.fov;
-  ctx.spawnPlane = () => spawnOnRunway();
+  ctx.spawnPlane = mode => spawnStart(mode);
   buildWreck();   // pooled crash-site meshes: built now so main.js pre-compiles their shaders behind the loading screen
   ctx.resetHooks.push(() => { clearWreck(); safeBuf.length = 0; safeClock = safeAcc = 0; });   // new game: no wreck, no remembered spots
-  ctx.input.onPress(code => { if (code === 'KeyG') gearPress = true; else if (code === 'KeyK') cobraPress = true; });
+  ctx.input.onPress((code, e) => {
+    if (code === 'KeyG') gearPress = true; else if (code === 'KeyK') cobraPress = true;
+    const sh = shiftHold;
+    if (isShift(code) && !sh.down) Object.assign(sh, { down: true, combo: false, thr: plane.throttle, park: plane.parkBrake, t: performance.now() });
+    if (SHIFT_COMBOS.includes(code) && e?.shiftKey) {
+      if (sh.down && !sh.combo && performance.now() - sh.t < 1500) { plane.throttle = sh.thr; plane.parkBrake = sh.park; }
+      sh.combo = true;
+    }
+  });
+  ctx.input.onRelease(code => { if (isShift(code) && !ctx.input.key('ShiftLeft', 'ShiftRight')) shiftHold.down = shiftHold.combo = false; });
   ctx.hudHooks?.push(drawCobraCue);
   const fmt = (k, v) => `<span class="k">${k}</span>${v}`;
   ctx.statHooks?.push(
@@ -570,7 +612,7 @@ export function stepPlane(dt) {
   controls.pitch = pitch;
   controls.roll = s(['KeyD', 'ArrowRight'], ['KeyA', 'ArrowLeft']);
   controls.yaw = s(['KeyE'], ['KeyQ']);
-  controls.throttleDelta = s(['ShiftLeft', 'ShiftRight', 'KeyR'], ['KeyF']);
+  controls.throttleDelta = (key('KeyR') || (!shiftHold.combo && key('ShiftLeft', 'ShiftRight')) ? 1 : 0) - (key('KeyF') ? 1 : 0);
   const b = key('KeyB') ? 1 : 0;
   controls.brake = b; controls.airbrake = b;
   controls.gearToggle = gearPress;
@@ -578,11 +620,12 @@ export function stepPlane(dt) {
   if (gearPress && plane.onGround) ctx.showMsg('Gear can’t be raised on the ground', 1.2);
   gearPress = false;
 
-  // leaving the map: autopilot banks back towards the centre
+  // leaving the map: autopilot banks back towards the nearest point inside it (ahead of the jet, see returnPoint)
   const lim = 1800;
   plane.out = !plane.onGround && !world.inMap(plane.pos.x, plane.pos.z, -lim);
   if (plane.out) {
-    const want = headingTo(plane.pos, _t.set(0, 0, 0)), diff = ((want - headingOf(plane.fwd) + 540) % 360) - 180;
+    const rp = returnPoint(plane.pos.x, plane.pos.z, plane.fwd.x, plane.fwd.z, world, lim + 3000, 6000, _rp);
+    const want = headingTo(plane.pos, _t.set(rp.x, 0, rp.z)), diff = ((want - headingOf(plane.fwd) + 540) % 360) - 180;
     const bank = Math.atan2(-plane.right.y, plane.up.y), tgt = clamp(diff, -1, 1) * Math.min(Math.abs(diff) * 2, 55) * DEG;
     controls.roll = clamp((tgt - bank) * 2.5, -1, 1);
     controls.pitch = Math.max(controls.pitch, Math.abs(diff) > 5 ? 0.25 : 0);

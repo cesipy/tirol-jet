@@ -162,4 +162,27 @@ test('performance: flightStep < 40 µs per 60 Hz frame', { skip }, () => {
   assert.ok(us < 40, `${us.toFixed(1)} µs`);
 });
 
+// boundary autopilot (flight.js stepPlane): steer to the nearest point inside the map ahead of the jet, not to the world origin
+test('returnPoint: boundary autopilot turns back just enough at the map edge', { skip: skip || (!F?.returnPoint && 'no returnPoint') }, () => {
+  const b = { X0: world.X0, X1: world.X1, Z0: world.Z0, Z1: world.Z1 }, inset = 4800, hdg = (px, pz, q) => (Math.atan2(q.x - px, -(q.z - pz)) / DEG + 360) % 360;
+  // north edge (north of Munich), flying north-east: target lies east-south-east, nowhere near the Innsbruck heading (~180°)
+  const px = 8000, pz = world.Z0 + 1000, d = Math.SQRT1_2;
+  const q = F.returnPoint(px, pz, d, -d, b, inset, 6000);
+  assert.ok(world.inMap(q.x, q.z, -inset + 1), 'target inside the shrunk map');
+  const h = hdg(px, pz, q);
+  assert.ok(h > 90 && h < 150, `heading to target ${h.toFixed(0)}° (want a turn to ~SE, not back to Innsbruck)`);
+  // straight out over the north edge: straight back south (same x)
+  const q2 = F.returnPoint(px, pz, 0, -1, b, inset, 6000);
+  assert.equal(q2.x, px); assert.equal(q2.z, world.Z0 + inset);
+  // west edge flying west-north-west: turns back in to the north-east, keeping its northward progress (the origin is at ~150°)
+  const q3 = F.returnPoint(world.X0 + 500, -40000, -0.9, -0.44, b, inset, 6000), h3 = hdg(world.X0 + 500, -40000, q3);
+  assert.ok(h3 > 0 && h3 < 90, `west edge heading ${h3.toFixed(0)}°`);
+  // a point well inside the map stays where the jet is heading
+  const q4 = F.returnPoint(0, -50000, 1, 0, b, inset, 6000);
+  assert.deepEqual([q4.x, q4.z], [6000, -50000]);
+  // a rectangle narrower than 2 × inset: the middle (no NaN, no inverted clamp)
+  const q5 = F.returnPoint(0, 0, 1, 0, { X0: -1000, X1: 1000, Z0: -1000, Z1: 1000 }, 4800, 6000);
+  assert.deepEqual([q5.x, q5.z], [0, 0]);
+});
+
 await assertImports(test);

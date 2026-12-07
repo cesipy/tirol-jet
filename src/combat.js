@@ -1858,6 +1858,7 @@ function buildOverlay() {
     'min-width:440px;max-width:92vw;padding:0 0 18px;color:var(--cream,#E6DCC4);background:linear-gradient(180deg,#1C2842,#131D33);' +
     'box-shadow:inset 0 0 0 1px rgba(201,164,92,.5),0 18px 40px rgba(0,0,0,.55);border-radius:3px;font-family:var(--disp,"Big Shoulders Display",sans-serif)';
   document.body.appendChild(overlay);
+  overlay.addEventListener('click', e => { if (e.target.closest('[data-restart]')) ctx.restartGame?.(); });   // (main.js quick restart)
 }
 function showDebrief() {
   const k = S.kills, rows = [['Bandits', k.fighter], ['Asse', k.ace], ['Bomber', k.bomber], ['Hubschrauber', k.heli], ['Fahrzeuge', k.vehicle + k.train], ['Flak', k.aa], ['SAM', k.sam], ['Radar', k.radar], ['Rotte', S.wingKills]];
@@ -1871,7 +1872,8 @@ function showDebrief() {
     `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell('Punkte', S.score.toLocaleString('de-AT'))}${cell('Bestwert', (best ? '★ ' : '') + S.best.toLocaleString('de-AT'))}${cell('Wellen', S.wavesCleared)}</div>` +
     `<div style="display:grid;grid-template-columns:repeat(5,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
     `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell('Kanone', gunAcc + ' %')}${cell('Raketen', mslAcc + ' %')}${cell('Zeit', ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>` +
-    `<div style="margin:12px 22px 0;font:700 13px var(--disp);letter-spacing:.24em;text-transform:uppercase;color:var(--muted,#A8987A)"><span style="border:1.5px solid currentColor;padding:2px 7px;border-radius:2px;color:var(--cream,#E6DCC4)">Esc</span> &nbsp;Menü</div>`;
+    `<div style="margin:12px 22px 0;font:700 13px var(--disp);letter-spacing:.24em;text-transform:uppercase;color:var(--muted,#A8987A)"><span style="border:1.5px solid currentColor;padding:2px 7px;border-radius:2px;color:var(--cream,#E6DCC4)">Esc</span> &nbsp;Menü` +
+    ` &nbsp; <button data-restart style="all:unset;cursor:pointer;pointer-events:auto;margin-left:14px;padding:4px 12px 3px;border-radius:2px;background:var(--brass,#C9A45C);color:var(--char,#1A2236)">↻ Neu starten <span style="border:1.5px solid currentColor;padding:0 5px;border-radius:2px">9</span></button></div>`;
 }
 
 // =====================================================================================================================

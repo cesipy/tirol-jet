@@ -2,18 +2,24 @@
 # Pick items by ID (e.g. "do J1, M3"). Effort: S ≤1h · M ≈ half day · L ≈ 1–2 days · XL bigger.
 # "needs:" = prerequisite (done automatically when you approve the item).
 
-## ⭐ Recommended next (from IDEAS.md)
-Order from the brainstorm; per-idea details and hooks are in IDEAS.md (touched items carry their entry id in brackets, e.g. [QW3]).
-1. Q1 + T4 + Q2 + Q3 + Q9 — polish bundle (~3 h): event bus and profile are the plumbing everything else needs; photos and your own house at dusk are the most shareable; strobes make dusk look alive (Q3 after P12)
-2. J1 + J2 — hangar + livery v1 (M): you asked for it, it is on screen every second, cannot break physics, medal unlocks plug in later (after P12 and F10)
-3. W2 — threat system v1 (already running as P10): turns lock-on and flares into a duel and gives the real terrain a tactical meaning, so check that radar uses terrain line of sight
-4. G1 — sortie mode v1 (5 missions, medals, skin unlocks): ties 1–3 into a game with goals (after Q1, T4, Q11, G9)
-5. L6 + Q4 — night ops + airport furniture (M): completes the dusk-to-night arc of the dark war-game mood; runway lights are already in P15, Q4 adds PAPI + windsock; after P9 (terrain shader)
-Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (inversion fog + snow line), X4 (canopy heights), G4 + G10, F4 whenever you want offline play.
+## ⭐ Recommended next (review 2026-12-07: performance / QoL / features agents)
+1. ✓ perf WIP + PF2 + PF3
+2. ✓ QoL bundle F1 + Q12 + Q13 + Q14 + Q17 + Q18
+3. Plumbing: Q1 + T4 + Q11 + J4 (event bus, one save, debrief + Flugbuch, ranks unlock liveries)
+4. W4 + G5: fuel / bingo / live mass + landing check ride (makes LOWI matter, prerequisite for any Munich content)
+5. G1 sortie mode "Übung Alpenschild", first new mission G12 (QRA intercept) — gives the Munich extension a purpose
+Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 airspace.
 
 ## 🔄 In progress (agents running)
+- Plumbing Q1 + T4 + Q11 + J4
 
 ## ✅ Done
+- [x] Perf: two-tier dynamic resolution (gentle base growth, no churn), scissored scene targets (clip the MSAA resolve; blit patch measured useless and removed), roof furniture as its own near mesh (≤1.2 km, no shadows), weathering noise per vertex, PF2 sky after opaque, PF3 writerMesh sliced + analytic bounds
+- [x] QoL: F1 Shift+Tab, Q12 M saved + invert on Shift+I, Q13 auto-pause, Q14 restart (9 twice / menu / debrief), Q17 minimap 8/25/80 km on 5, edge autopilot to nearest inside point, start LOWI / München, Q18 "Lade Gelände…", README key table
+- [x] Map extended north to Munich (lon 11.16–11.78, lat 47.10–48.22): streamed terrain / photos / buildings, smaller build slices near the camera
+- [x] Rear shot (over-the-shoulder), padlock view (hold 3/4), airport traffic at LOWI (airtraffic.js: RWY 26 arrivals, departures, go-arounds, Tower captions = L3), sharper photos
+- [x] Combat & stunt bundle: smoke + illumination flares (1/2, airshow.js), Cobra (K), wingman "Falke 2" (wingman.js, combat only), new waves incl. bandits/aces
+- [x] First-flight tutorial (tutorial.js), persistent mission panel in combat, radio captions (Fox Two / Splash / Tower)
 - [x] Graphics polish: cascaded sun shadows (buildings, trees, jet, bridges, traffic), half-res AO, SMAA (MSAA on high), unified grade + GPU auto-exposure, cheaper merged post chain, cumulus sort without garbage (shadows.js, postfx.js, graphics.js)
 - [x] Clouds: separate puffy cumulus clusters (sprites, lit, haze-faded) for clear weather; overcast only in snow/storm (graphics.js, sky.js, weather.js)
 - [x] HUD tidy: label priority/declutter, engagement fade, cheaper HUD rendering (hud.js); start-screen controls primer (index.html)
@@ -58,29 +64,29 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## ⚡ Quick wins (≤1 h)
 - [ ] Q1  Event bus ctx.on/emit in ctx.js (kill, lock, launch, siteDestroyed, bombDrop, liftoff, touchdown, landed, crash, ring) so radio, debrief, medals and replay subscribe instead of importing each other [QW1] — S
-- [ ] Q3  Jet strobes + bloom lights: 1 Hz white flash on fin and belly, wing-tip lights at HDR 3x so bloom catches them at dusk (jet animation code; after P12) [QW4] — S
-- [ ] Q4  LOWI furniture on top of P15's airport.js: PAPI (4 lamps at LOWI's real, steeper-than-3° path angle) and windsock from ctx.windAt; runway lights fade in with nightFactor (part of L6) [QW5] — S
-- [ ] Q5  G-LOC vignette from plane.gLoad: tunnel vision above 5 g, grey-out after ~3 s above 7 g, red-out below −1.5 g, 2 s recovery, breathing noise (new gloc.js) [QW6] — S
+- [x] Q3  (strobes + nav lights in eurofighter.js; 1 Hz flash / bloom strength could still be checked) Jet strobes + bloom lights: 1 Hz white flash on fin and belly, wing-tip lights at HDR 3x so bloom catches them at dusk (jet animation code; after P12) [QW4] — S
+- [ ] Q4  (PAPI + approach lights done in airport.js; windsock still open) LOWI furniture on top of P15's airport.js: PAPI (4 lamps at LOWI's real, steeper-than-3° path angle) and windsock from ctx.windAt; runway lights fade in with nightFactor (part of L6) [QW5] — S
+- [ ] Q5  (only 7 g tunnel vision exists, hud.js) G-LOC vignette from plane.gLoad: tunnel vision above 5 g, grey-out after ~3 s above 7 g, red-out below −1.5 g, 2 s recovery, breathing noise (new gloc.js) [QW6] — S
 - [ ] Q6  Feedback numbers: bomb "IMPACT 8 m from centre" / "MISS 41 m", missile miss distance, Ring Race splits (± seconds vs your best at every ring, per-ring bests saved) [QW7] — S (needs: T4)
-- [ ] Q7  Text radio with squelch clicks: Tower take-off clearance with the real wind, gear/touchdown calls, "Splash one", "Bandit has flares" (new radio.js on Q1 events; text slice of L8) [QW8] — S (needs: Q1)
+- [ ] Q7  (partly: ctx.radioCaption has Fox Two / Splash / Tower lines) Text radio with squelch clicks: Tower take-off clearance with the real wind, gear/touchdown calls, "Splash one", "Bandit has flares" (new radio.js on Q1 events; text slice of L8) [QW8] — S (needs: Q1)
 - [ ] Q8  ~10 landmark labels in world.places (small poi label + heading-tape beacon): Goldenes Dachl, Europabrücke, Schloss Ambras, Seegrube, Hungerburg, Frau Hitt, Kristallwelten Wattens, Burg Hasegg, Absam basilica; coords from OSM (3D models stay L1) [QW9] — S
 - [ ] Q9  Home pin: ?home=lat,lon or one minimap click gives a "Zuhause" label, ring, minimap marker and a lit-window beacon at night on the nearest OSM building [QW10] — S (needs: T4)
-- [ ] Q10 Missile cam on a free key (J or U; K is taken by P14): camera rides the newest missile until impact + 1.2 s, then cuts back (missiles.js + 3-line ctx.cameraHook in main.js) [QW11] — S
+- [ ] Q10 Missile cam on a free key (J, U, K are all taken now): camera rides the newest missile until impact + 1.2 s, then cuts back (missiles.js + 3-line ctx.cameraHook in main.js) [QW11] — S
 - [ ] Q11 Debrief card ("Nachbesprechung") on crash, finish or landing: time, max g and Mach, lowest AGL, shots fired/hit, kills; appended to a "Flugbuch" logbook (first slice of G1) [QW12] — S (needs: Q1, T4)
 
 ## 🐞 Fixes / polish
-- [ ] F1  Shift+Tab also nudges throttle (Shift = throttle key) — S
-- [ ] F23 Merge water tiles (113 draw calls on the runway view → a few); near shadow cascade only 240 m on medium; TAA not done — S/M
-- [ ] F22 Perf leftovers: weapons.js explode() allocates geometry+material per burst (pool it / use bombs.emit); hud.js text could be cached offscreen; shader compile ~0.7 s + terrain mesh ~0.45 s at boot — S/M
+- [x] F1  Shift+Tab also nudges throttle (Shift = throttle key) — S
+- [ ] F23 (water already in 6 km blocks — re-measure; LOD = PF5) Merge water tiles (113 draw calls on the runway view → a few); near shadow cascade only 240 m on medium; TAA not done — S/M
+- [ ] F22 (explode() pool + HUD caching done; only boot compile time open) Perf leftovers: weapons.js explode() allocates geometry+material per burst (pool it / use bombs.emit); hud.js text could be cached offscreen; shader compile ~0.7 s + terrain mesh ~0.45 s at boot — S/M
 - [x] F2  Physics-bench tuning applied (drift 1.3°/10 s, roll 250°/s, lift-off ~298 km/h)
 - [x] F6  False 'Hit a building!' at rotation fixed (collision points below ground skipped)
 - [ ] F3  Merge all CRITIQUE.md P0/P1 items after agents finish — M
-- [ ] F4  Vendor three.js locally → game runs fully offline (copy build + composer/bloom/FXAA/BufferGeometryUtils addons from tests/node_modules/three 0.170.0 to vendor/, fix the import map, self-host the two Google fonts ≈ 100 KB) [TQ1] — S
+- [ ] F4  (three.js vendored; Google fonts still remote) Vendor three.js locally → game runs fully offline (copy build + composer/bloom/FXAA/BufferGeometryUtils addons from tests/node_modules/three 0.170.0 to vendor/, fix the import map, self-host the two Google fonts ≈ 100 KB) [TQ1] — S
 - [ ] F7  Vapor ribbons visible in cockpit view; AB take-off roll a bit short (267 m vs 300–700) — S
-- [ ] F9  (running, Sonnet) 3D place labels overlap the HUD speed/altitude tapes (e.g. INNSBRUCK over the ALT tape) — hide or fade labels inside the tape zones (hud.js) — S
+- [x] F9  3D place labels overlap the HUD speed/altitude tapes (e.g. INNSBRUCK over the ALT tape) — hide or fade labels inside the tape zones (hud.js) — S
 - [ ] F13 Graphics limits: flat cloud sheet (no volume), no cloud shadows, Inn water mask misses a stretch east of Innsbruck, lens flare not hidden by the jet — M
-- [ ] F14 Graphics perf pass (after P9): sky drawn after opaque geometry, shadow recompute only at end of time-of-day blend, bloom follows quality, water mask in idle time, cloud white-out at ~2300 m (sky.js, graphics.js) — M
-- [ ] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
+- [ ] F14 (done: bloom follows quality, sliced shadow recompute, water mask replaced; open: sky order = PF2, cloud white-out) Graphics perf pass (after P9): sky drawn after opaque geometry, shadow recompute only at end of time-of-day blend, bloom follows quality, water mask in idle time, cloud white-out at ~2300 m (sky.js, graphics.js) — M
+- [x] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
 - [ ] F16 Reverse depth buffer instead of log depth (better GPU early-Z) — L
 - [ ] F17 Buildings/trees use exact terrain height — check they don't float/sink on coarse terrain LOD far away; L-shaped roofs, greyish roofs (~15%), forest mask still marks some dark fields — M
 - [ ] F18 Tune audio levels on real speakers (first-pass gains) — S
@@ -94,11 +100,10 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## 💥 Weapons & combat
 - [ ] W1  Bomb types: guided bomb (lock a ground site), cluster, practice bombs with score rings — M (needs: P6)
-- [ ] W2  Enemy defences at target sites: flak bursts / SAM warnings, player countermeasures (flares on key, RWR warning tone); running as P10: the 2 SAM + 2 radar sites in bombs.js shoot back, radar needs terrain line of sight so valleys mask you, a tracked SAM launches a missile (public ctx.missiles.launch), HUD RWR ring [BF1] — L
-- [ ] W3  Damage model for the player jet: hits, smoke trail, engine fire, eject + parachute; hits cost thrust or control, basic health comes with P10 [BF9] — L
+- [x] W3  Damage model for the player jet: hits, smoke trail, engine fire, eject + parachute; hits cost thrust or control, basic health comes with P10 [BF9] — L
 - [ ] W4  Ammo/fuel limits; land at Innsbruck Airport to rearm/refuel; fuel burns with throttle + afterburner, "bingo" forces a return, FM.mass = empty + fuel + stores, refill API for missiles/bombs, limits scale with difficulty (G9) [BF9] — M (needs: P1, Q1)
-- [ ] W5  Wingman AI drone that follows you and engages targets you designate; flies the same flightStep as the player so it stalls and bleeds energy like you, calls "Fox 2"; after P11 (missiles.js generalised to any shooter) [BF8] — L
-- [ ] W6  AI bandits: hostile jets on the player's pure flightStep (lead pursuit, flares, energy limits) for 2v2 duels down the dusk valley; IFF in ctx.targets, builds on P11's dogfighting drones [BF8] — L (needs: W5)
+- [ ] W5  (partly: wingman.js exists but picks its own targets, point-mass model) Wingman AI drone that follows you and engages targets you designate; flies the same flightStep as the player so it stalls and bleeds energy like you, calls "Fox 2"; after P11 (missiles.js generalised to any shooter) [BF8] — L
+- [ ] W6  (partly: bandits/aces in combat.js on their own AI, not flightStep) AI bandits: hostile jets on the player's pure flightStep (lead pursuit, flares, energy limits) for 2v2 duels down the dusk valley; IFF in ctx.targets, builds on P11's dogfighting drones [BF8] — L (needs: W5)
 
 ## 🎯 Game modes & progression
 - [ ] G1  Missions: briefing card → targets in order → debrief with medals (bronze/silver/gold); first cut = 5 JSON sorties in a fictional exercise "Übung Alpenschild" (Erstflug, Talwache, Radarloch, Schwarm, Nachtjagd; Geleitschutz needs L3) on a ctx.modes registry, medals at 60/80/100 % of par [BF2, GM1] — L (needs: G9, Q11, T4)
@@ -115,7 +120,7 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 
 ## 🏔️ Local Tyrol flavour
 - [ ] L1  Landmarks as proper 3D models: Bergisel ski jump, Goldenes Dachl, Hall Münzerturm, Absam basilica, airport tower, Patscherkofel transmitter, Hafelekar station; Bergisel + Absam spire floodlit at night, Goldenes Dachl glints in the low sun, plus Europabrücke and the Frau Hitt needle (hand-placed spike); shapes from the laser DOM (P14 photomesh = prototype) [BF11] — L
-- [ ] L3  Airliner traffic: A320s flying the famous valley approach into Innsbruck (RWY 26 from the east), avoid them (scripted, one every ~8 min incl. departures; flagged kind:'civil' in ctx.targets so missiles/bombs skip it, hitting one fails the sortie) [BF6] — M
+- [x] L3  (airtraffic.js; "fails the sortie" waits for G1) Airliner traffic: A320s flying the famous valley approach into Innsbruck (RWY 26 from the east), avoid them (scripted, one every ~8 min incl. departures; flagged kind:'civil' in ctx.targets so missiles/bombs skip it, hitting one fails the sortie) [BF6] — M
 - [ ] L5  Seasons: winter snow cover (white above X m, snowy roofs), autumn larch colours (snow line ~800 m in January to ~3,000 m in July as a uniform replacing the fixed snow ramp in the terrain shader; after P9) [BF5] — M (needs: P2, P3)
 - [ ] L6  Night: city lights from building data, street lights along roads (OSM), runway & approach lights; also a night preset (sun −20°) with ~1,500 real stars, moon phase, road/Autobahn light lines, landing light (L), NVG + FLIR modes on N; runway lights come with P15; after P9 [BF4] — M (needs: P2, P3)
 - [ ] L8  Radio chatter in German/English with Innsbruck Tower (take-off clearance, landing); also talks you down the approach with L3/G5, text slice first [BF6] — M (needs: Q7)
@@ -141,7 +146,35 @@ Then: L3 + G5 (LOWI airliners + landing test), L9 (alive valley), L4 slice 1 (in
 - [ ] T8  WebGPU renderer path for much higher detail later (three r170 ships three.webgpu.js, but the GLSL in sky, graphics and buildings must be ported to TSL; only if still GPU-bound after the performance work) [TQ8] — XL
 - [ ] T9  Terrain-aware audio on top of T7's mix: slap-back echo off the nearest rock wall within 400 m (world.heightAt ray-march, delay 2d/343 s), distance absorption on the delayed explosions (absorptionHz(d) from audio/mix.js), distant thunder [BF12] — M (needs: Q1)
 - [ ] T10 Module manifest src/modules.json instead of main.js's hard-coded OPTIONAL list, so agents add modules without touching the integration file [TQ2] — S
-- [ ] T11 Keyboard ramp for flight controls: a held key reaches full deflection over 0.3 s for finer gun and bomb aim (input.js, flight.js controls) [TQ4] — S
+- [x] T11 (stick-lag ramp flight.js ~149) Keyboard ramp for flight controls: a held key reaches full deflection over 0.3 s for finer gun and bomb aim (input.js, flight.js controls) [TQ4] — S
 - [ ] T12 Seeded RNG: ctx.rand instead of Math.random (weapons, missiles, bombs), ?seed= URL param, daily seed; needed by T6, G7 replay and G11 [TQ6] — M
 - [ ] T13 Contracts without a build: // @ts-check + JSDoc typedef of ctx, tsc --noEmit --allowJs --checkJs in tests/run.sh to catch hook misuse between parallel agents [TQ7] — M
 - [ ] T14 Real-time multiplayer (WebRTC) — XL (parked: not recommended now, ghost sharing via G6 gives most of the fun)
+
+## ⚙️ Performance (review 2026-12-07)
+- [ ] PF1 Bavarian photo colour fix (photostream.js dopFix, 65k-px loop, array per pixel) on the main thread → worker + OffscreenCanvas — S/M
+- [x] PF2 Sky after opaque geometry with depth test (now full-screen first, depthTest off) (part of F14) — S
+- [x] PF3 writerMesh: analytic bounding sphere, spread slice() copies over frames (5–10 ms hitch per Munich near cell); Uint16 indices below 65k verts — S
+- [ ] PF4 Pad Int8x3 normal / Uint8x3 colour to 4 bytes (ANGLE-Metal converts 3-byte attributes on upload) — S
+- [ ] PF5 Water LOD for far blocks (big Bavarian lakes) (F23) — M
+- [ ] PF6 = F16 reverse depth instead of log depth (log depth disables early-Z: biggest GPU cost in Munich) — L
+- [ ] PF7 data/buildings.js (5 MB base64) → .bin; delete dead data/hires_*.js (~10 MB) — S
+
+## 🧰 Quality of life (review 2026-12-07)
+- [x] Q12 M (sound) not persisted; I flips pitch invert mid-flight → Shift+I — S
+- [x] Q13 Auto-pause on window blur — S
+- [x] Q14 Quick restart (pause menu, race finish, combat game over, key) — S
+- [ ] Q15 In-flight help overlay (kneeboard card over paused game), README key table complete, Mac F-key alternatives — S/M
+- [ ] Q16 One-time contextual hints (padlock / Cobra / illumination flares / wingman) stored in T4 save — S/M (needs: T4)
+- [x] Q17 Big-map navigation: minimap zoom 8/25/80 km, edge autopilot to the nearest point inside the map, start point LOWI / München — M
+- [x] Q18 "Lade Gelände…" streaming indicator — S
+- [ ] Q19 Volume sliders, FOV, HUD text size, colour-blind warnings, consistent German (with T3) — M
+
+## 🆕 New features (review 2026-12-07)
+- [ ] G12 QRA intercept "Luftraumverletzung": lost-comms civil aircraft from Bavaria, scramble from LOWI, visual-ID slot on its left, wing rock, lead it to RWY 26 (airtraffic.js, wingman formationSlot, padlock, radio) — M/L (needs: Q1, G1)
+- [ ] G13 Passflug routes: Scharnitz → Isar → Sylvensteinsee, Achensee → Achenpass, Kochelsee → Kesselberg → Walchensee; inversion fog can close a pass; race.js rings as JSON courses (absorbs G2, G8) — M
+- [ ] X5 Airspace layer: AT/DE border, simplified (labelled approximate) Munich CTR, exercise boundaries, infringement penalty — M
+- [ ] G14 SAR with Christophorus 1 (extends L10): find hiker/paraglider signal, mark, light with illumination flares at dusk — M (needs: Q1)
+- [ ] G15 Photo recon "Aufklärung Nord": long-range sortie towards Starnberg / Oberpfaffenhofen, no terrain masking in the foreland, home on bingo fuel — L (needs: W4, G1, G10)
+- [ ] W7 Aerial refuelling at a fictional allied tanker over the foreland (wake turbulence) — L (needs: W4)
+- [ ] G16 Formation display with red-white-red smoke: hold the wing slot of an AI lead, or judged display box with Falke 2 on your wing — M

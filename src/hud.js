@@ -72,11 +72,25 @@ const scr = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };   // scratch f
 export function toScreen(p) { return project(p, { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 }); }
 ctx.toScreen = toScreen;
 
-// moving map: north up, centred on the plane. toMini maps world -> minimap CSS px (hooks draw in that space)
-const MR = MSZ / 2, MAP_R = MR - 15, RANGE = 8000;   // map radius in px, metres from centre to map edge
-let mcx = 0, mcz = 0;
-const RANGE_TXT = `${RANGE / 2000} KM`;
+// moving map: north up, centred on the plane. toMini maps world -> minimap CSS px (hooks draw in that space; markers keep their
+// pixel size at every range). Range = metres from the centre to the map edge: 8 / 25 / 80 km, key 5 or a click on the map,
+// saved in localStorage tiroljet_minizoom. ctx.minimap = { zoom, ranges, range, setZoom(i), cycle() }.
+const MR = MSZ / 2, MAP_R = MR - 15, RANGES = [8000, 25000, 80000];
+let mcx = 0, mcz = 0, zoom = 0, RANGE = RANGES[0], RANGE_TXT = '';
 const toMini = p => [MR + (p.x - mcx) * MAP_R / RANGE, MR + (p.z - mcz) * MAP_R / RANGE];
+function setZoom(i, quiet = true) {
+  zoom = ((i % RANGES.length) + RANGES.length) % RANGES.length; RANGE = RANGES[zoom];
+  RANGE_TXT = `${+(RANGE / 2000).toFixed(1)} KM`;   // printed at the dashed half-range ring
+  miniSched.next = 0;   // redraw at once
+  if (!quiet) {
+    try { localStorage.setItem('tiroljet_minizoom', String(zoom)); } catch (e) { /* private mode */ }
+    ctx.showMsg?.(`<span style="font-size:22px">Karte ${RANGE / 1000} km · 5</span>`, 1);
+  }
+}
+{ let z = 0; try { z = +localStorage.getItem('tiroljet_minizoom') || 0; } catch (e) { /* */ } setZoom(z); }
+ctx.minimap = { get zoom() { return zoom; }, ranges: RANGES, get range() { return RANGE; }, setZoom: i => setZoom(i, false), cycle: () => setZoom(zoom + 1, false) };
+mini.addEventListener('click', () => { if (ctx.game.mode) setZoom(zoom + 1, false); });
+ctx.input?.onPress?.(code => { if (code === 'Digit5' && ctx.game.mode && !ctx.photo?.active) setZoom(zoom + 1, false); });
 
 const clean = n => n.replace(/^[▲✈] /, '').replace(/ \d+ m$/, '');
 
@@ -825,6 +839,7 @@ function buildBezel() {
   }
   return c;
 }
+const labXY = new Float32Array(48); let nLab = 0;   // label anchors drawn this pass (wide ranges)
 function drawMini(plane) {
   const { world, game } = ctx;
   if (!bezel) bezel = buildBezel();
@@ -839,15 +854,32 @@ function drawMini(plane) {
   mx.drawImage(miniBase, (mcx - world.X0 - RANGE) * s, (mcz - world.Z0 - RANGE) * s, 2 * RANGE * s, 2 * RANGE * s, MR - MAP_R, MR - MAP_R, 2 * MAP_R, 2 * MAP_R);
   // range ring
   mx.beginPath(); mx.arc(MR, MR, MAP_R / 2, 0, 7); mx.setLineDash(DASH_RING); mx.lineWidth = 1; mx.strokeStyle = 'rgba(230,220,196,0.35)'; mx.stroke(); mx.setLineDash(DASH_NONE);
-  // places
+  // map edge (visible from the 25 km range on)
+  if (zoom > 0) {
+    const kE = MAP_R / RANGE;
+    mx.strokeStyle = 'rgba(226,40,63,0.7)'; mx.lineWidth = 1; mx.setLineDash(DASH_RING);
+    mx.strokeRect(MR + (world.X0 - mcx) * kE, MR + (world.Z0 - mcz) * kE, world.WM * kE, (world.Z1 - world.Z0) * kE); mx.setLineDash(DASH_NONE);
+  }
+  // places (wider ranges: peaks and small towns would clutter it - 25 km: dots for small towns, 80 km: only the big ones)
   mx.textAlign = 'center'; mx.textBaseline = 'alphabetic'; mx.lineJoin = 'round';
   const PL = world.places, kM = MAP_R / RANGE, rr = (MAP_R + 30) * (MAP_R + 30);
+  nLab = 0;
   for (let i = 0; i < PL.length; i++) {
     const p = PL[i], a = MR + (p.p.x - mcx) * kM, b = MR + (p.p.z - mcz) * kM;
     if ((a - MR) * (a - MR) + (b - MR) * (b - MR) > rr) continue;
     const big = p.cls === 'big', peak = p.cls === 'peak';
+    if (zoom > 0 && !big) {
+      if (zoom === 1 && !peak) { mx.fillStyle = 'rgba(230,220,196,0.7)'; mx.fillRect(a - 1, b - 1, 2, 2); }
+      continue;
+    }
     if (peak) { mx.beginPath(); mx.moveTo(a, b - 4); mx.lineTo(a + 3.5, b + 2); mx.lineTo(a - 3.5, b + 2); mx.closePath(); mx.fillStyle = '#E58C6B'; mx.fill(); }
     else { mx.fillStyle = big ? '#E2283F' : CREAM; mx.fillRect(a - (big ? 2.5 : 1.5), b - (big ? 2.5 : 1.5), big ? 5 : 3, big ? 5 : 3); }
+    if (zoom > 0) {   // wide ranges: no label on top of another (Innsbruck / Absam / Gnadenwald merge at 80 km)
+      let hit = false;
+      for (let k = 0; k < nLab; k += 2) if (Math.abs(labXY[k] - a) < 46 && Math.abs(labXY[k + 1] - b) < 13) { hit = true; break; }
+      if (hit) continue;
+      if (nLab < labXY.length) { labXY[nLab++] = a; labXY[nLab++] = b; }
+    }
     const n = p.miniName ?? (p.miniName = big ? clean(p.n).toUpperCase() : clean(p.n));
     miniAtlas.draw(mx, MS, MS, big ? fnt(800, 12) : fnt(700, 10), big ? CREAM : 'rgba(230,220,196,0.85)', 1, 0, n, a, b - 6);   // cached halo + fill
   }
@@ -880,7 +912,31 @@ const cell = (k, v, u = '', cls = '') => `<div class="r ${cls}"><span class="k">
 // the cluster / mission banner changing between empty and filled moves the label keep-out zones: re-measure them
 function setStats(html) { if (html === statsHtml) return; if (!html !== !statsHtml) zDirty = true; statsEl.innerHTML = statsHtml = html; }
 function setMission(html) { if (html === missionHtml) return; if (!html !== !missionHtml) zDirty = true; missionEl.innerHTML = missionHtml = html; }
+// ---- streaming: ctx.streaming.pending() = things still loading around the camera (cheap, read-only; ~4 Hz callers):
+// terrain chunks that should be fine but are not (world.streamBusy), tile photos in flight (graphics.js ctx.chunkPhotos),
+// empty slots of the coarsest photostream ring, Bavarian building tiles being fetched / prepared (buildings.js region state).
+// The "Lade Gelände…" note under the map shows after 0.5 s of pending work and hides after 1.5 s idle (no flicker).
+function pendingSources() {
+  const R = ctx.buildings?.region;
+  let b = 0;
+  if (R?.list) { for (const t of R.list) if (t.state === 1 || t.state === 2) b++; if (R.job && !R.job.c) b++; }
+  return { terrain: ctx.world?.streamBusy?.() ? 1 : 0, chunkPhotos: (ctx.chunkPhotos?.inflight || 0) + (ctx.chunkPhotos?.queue?.length || 0),
+    photostream: ctx.photostream?.pending?.() || 0, buildings: b };
+}
+function pendingCount() { const p = pendingSources(); return p.terrain + p.chunkPhotos + p.photostream + p.buildings; }
+ctx.streaming = { pending: pendingCount, sources: pendingSources };
+const noteEl = $('streamNote'), note = { t: 0, busy: 0, idle: 0, on: false, n: 0 };
+function updateStreamNote(dt) {
+  if (!noteEl || (note.t -= dt) > 0) return;
+  const step = 0.25 - note.t; note.t = 0.25;
+  note.n = ctx.game.mode ? pendingCount() : 0;
+  if (note.n > 0) { note.busy += step; note.idle = 0; } else { note.idle += step; note.busy = 0; }
+  const on = note.on ? note.idle < 1.5 : note.busy >= 0.5;
+  if (on !== note.on) { note.on = on; noteEl.classList.toggle('on', on); }
+}
+ctx.streaming.note = note;
 export function updateStats(dt) {
+  updateStreamNote(dt);
   statT -= dt; if (statT > 0) return; statT = 0.1;
   const { plane, game, world } = ctx;
   if (!game.mode) { setStats(''); setMission(''); return; }

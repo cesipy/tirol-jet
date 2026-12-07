@@ -4,7 +4,7 @@ import './input.js';
 import { initAudio, toggleAudio, updateAudio } from './audio.js';
 import { world } from './world.js';
 import { initSky, updateSky } from './sky.js';
-import { plane, initFlight, resetPlane, stepPlane, updateCamera, setView, updateJetModel, headingTo, respawnAirborne } from './flight.js';
+import { plane, initFlight, resetPlane, stepPlane, updateCamera, setView, updateJetModel, headingTo, respawnAirborne, startOf, STARTS } from './flight.js';
 import { initWeapons, updateWeapons, balloons } from './weapons.js';
 import { initRace, updateRace, rings, race } from './race.js';
 import { initLabels, updateLabels, drawHUD, updateStats, resizeHud, setMiniImage } from './hud.js';
@@ -98,9 +98,9 @@ async function precompile() {
   // program at its first draw - without this, the first missile / explosion / weather layer / combat unit stalls a frame
   const t = ctx.post?.sceneRT;
   if (t) perf.warmDraw(scene, () => {
-    const prevRT = renderer.getRenderTarget(), vp = t.viewport.clone();
+    const prevRT = renderer.getRenderTarget(), vp = t.viewport.clone(), sc = t.scissor.clone(), st = t.scissorTest;
     t.viewport.set(0, 0, 8, 8); t.scissor.set(0, 0, 8, 8); t.scissorTest = true;
-    try { renderer.setRenderTarget(t); renderer.render(scene, camera); } finally { t.viewport.copy(vp); t.scissorTest = false; renderer.setRenderTarget(prevRT); }
+    try { renderer.setRenderTarget(t); renderer.render(scene, camera); } finally { t.viewport.copy(vp); t.scissor.copy(sc); t.scissorTest = st; renderer.setRenderTarget(prevRT); }
     ctx.shadows?.warm?.();
     ctx.post?.warm?.();
   });
@@ -123,15 +123,45 @@ ctx.missionText = () => {
 // start position: a module may set ctx.spawnPlane = (mode) => {...}; default = airborne west of Innsbruck
 ctx.spawnPlane = ctx.spawnPlane || (() => resetPlane(ctx.SPAWN.pos, ctx.SPAWN.hdg));
 
+// start hold: an airborne start far from the boot area (free flight from Munich) waits behind #holdScreen until the streamed
+// terrain / photos / buildings around the spawn have arrived (ctx.streaming.pending() = 0 for a moment, hud.js), at most HOLD_MAX s
+const HOLD_MAX = 12, holdEl = $('holdScreen');
+let hold = null;
+function endHold(unpause) {
+  if (!hold) return;
+  const h = hold; hold = null; holdEl.hidden = true;
+  const R = ctx.buildings?.region; if (R && h.bldBudget) R.budget = h.bldBudget;
+  if (unpause) { game.paused = false; ctx.showMsg(h.msg, 3); }
+}
 function startGame(mode) {
+  endHold(false);
   game.mode = mode; game.t = 0; game.done = false;
   ctx.resetHooks.forEach(f => f(mode));
   ctx.spawnPlane(mode);
   ctx.timeScale = 1;
-  ctx.showMsg(mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!', 3);
+  const start = startOf(mode);
+  const msg = start !== 'lowi' ? `Anflug ${STARTS[start].name}<br><span style="font-size:20px">Kurs Süd – Richtung Alpen</span>`
+    : mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!';
   ctx.ui?.openSheet?.(null);
-  game.paused = false; $('menu').style.display = 'none';
+  $('menu').style.display = 'none';
+  if (start === 'lowi') { ctx.showMsg(msg, 3); game.paused = false; return; }
+  // far from where the menu streamed: build the terrain around the jet now, then hold (paused) while photos / buildings arrive
+  world.updateTerrainLod(plane.pos, quality.terrainLod, Infinity);
+  game.paused = true; holdEl.hidden = false; ctx.showMsg('', 0);
+  hold = { t: 0, quiet: 0, msg };
+  // nothing is drawn behind the hold screen: let buildings.js prepare / build the Munich tiles with a bigger per-frame budget
+  const R = ctx.buildings?.region; if (R?.budget) { hold.bldBudget = R.budget; R.budget = Math.max(R.budget, 12); }
+  perf.holdDynRes?.(4);
 }
+function updateHold() {   // wall-clock time (the frame dt is capped at 50 ms, slow loading frames would stretch the hold)
+  if (!hold) return;
+  const now = performance.now() / 1000, d = Math.min(now - (hold.last ?? now), 0.5); hold.last = now;
+  hold.t += d;
+  const busy = !ctx.deferredReady || (ctx.streaming?.pending() ?? 0) > 0;
+  hold.quiet = busy ? 0 : hold.quiet + d;
+  if ((hold.t > 1 && hold.quiet > 0.4) || hold.t > HOLD_MAX) { hold.timedOut = hold.t > HOLD_MAX; ctx.lastHold = { t: +hold.t.toFixed(1), timedOut: hold.timedOut }; endHold(true); }
+}
+ctx.startHold = () => hold;   // tests
 function respawn() {
   if (game.mode === 'race' && race.lastSafe) {
     const r = race.lastSafe, nx = rings[race.idx] || r;
@@ -147,10 +177,12 @@ function respawn() {
   } else ctx.spawnPlane(game.mode);
 }
 function openMenu() {
+  endHold(false);   // (a start still loading: the menu's Weiterfliegen continues from the spawn)
   ctx.ui?.menuOpened?.();   // ui.js: leaves photo mode, shows the Hangar button if a module registered ctx.openHangar
   game.paused = true;
   $('menu').style.display = 'flex';
   $('resume').style.display = game.mode && !game.done ? 'block' : 'none';
+  $('restart').style.display = game.mode ? 'block' : 'none';
   const best = localStorage.getItem('tiroljet_best');
   const cbest = +localStorage.getItem('tiroljet_combat_best') || 0;
   $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}` : ''].filter(Boolean).join(' · ');
@@ -160,14 +192,38 @@ $('btnFree').onclick = () => { initAudio(); startGame('free'); };
 $('btnRace').onclick = () => { initAudio(); startGame('race'); };
 if ($('btnCombat')) $('btnCombat').onclick = () => { initAudio(); startGame('combat'); };
 $('resume').onclick = resume;
+// quick restart: the current mode from its start (pause menu button, race finish / combat debrief, key 9). In flight 9 asks first
+// (a second 9 within 2.5 s), in the menu or after the end of a mission it restarts at once.
+ctx.restartGame = () => { if (!game.mode) return; initAudio(); startGame(game.mode); };
+$('restart').onclick = ctx.restartGame;
+let restartAsk = 0;
+function restartKey() {
+  if (!game.mode || ctx.photo?.active || ctx.hangar?.open || hold) return;
+  const menuOpen = $('menu').style.display !== 'none';
+  if (menuOpen || game.done || performance.now() < restartAsk) { restartAsk = 0; ctx.restartGame(); return; }
+  restartAsk = performance.now() + 2500;
+  ctx.showMsg('Neu starten?<br><span style="font-size:20px">Nochmal <kbd>9</kbd> drücken</span>', 2.5);
+}
+const saveLS = (k, v) => { try { localStorage.setItem(k, v); } catch (err) { /* private mode */ } };
 ctx.input.onPress((code, e) => {
   if (e?.tjHandled) return;   // ui.js consumed it (Escape closing photo mode or a menu sheet)
   if (ctx.photo?.active && (code === 'KeyC' || code === 'KeyI')) return;
-  if (code === 'Escape') { game.paused ? (game.mode && !game.done && resume()) : openMenu(); }
+  if (code === 'Escape') { game.paused && !hold ? (game.mode && !game.done && resume()) : openMenu(); }
   if (code === 'KeyC') setView(game.view === 'chase' ? 'cockpit' : 'chase');
-  if (code === 'KeyI') { game.invert = !game.invert; try { localStorage.setItem('tiroljet_invert', game.invert ? '1' : '0'); } catch (err) { /* private mode */ } ctx.showMsg(game.invert ? 'Pitch inverted: W / ↑ = nose up' : 'Pitch normal: W / ↑ = nose down', 2); }
-  if (code === 'KeyM') ctx.showMsg(toggleAudio() ? 'Sound on' : 'Sound off', 1.2);
+  // Shift+I (plain I sits next to U / O / P and was too easy to hit mid-flight); flight.js keeps Shift from moving the throttle
+  if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; saveLS('tiroljet_invert', game.invert ? '1' : '0'); ctx.showMsg(game.invert ? 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>' : 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>', 2); }
+  if (code === 'KeyM') { const on = toggleAudio(); saveLS('tiroljet_sound', on ? '1' : '0'); ctx.showMsg(on ? 'Ton an' : 'Ton aus', 1.2); }   // ui.js syncs the menu switch
+  if (code === 'Digit9') restartKey();
 });
+// auto-pause: the window / tab loses focus during a flight -> pause menu, so the jet does not fly on unattended
+// (not while paused: menu, photo mode, hangar, a start still loading; not after the end of a mission). ?noautopause disables.
+const AUTOPAUSE = !new URLSearchParams(location.search).has('noautopause');
+function autoPause() {
+  if (!AUTOPAUSE || !game.mode || game.paused || game.done || hold || ctx.photo?.active || ctx.hangar?.open) return;
+  openMenu();
+}
+addEventListener('blur', autoPause);
+document.addEventListener('visibilitychange', () => { if (document.hidden) autoPause(); });
 
 function resize() {
   renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
@@ -187,6 +243,7 @@ function frame(tRaf) {
   const t0 = performance.now();
   // ctx.timeScale (combat kill cam slow motion) scales the simulation dt; UI timers (messages, warning beeps, stats) use real time
   const rdt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime, dt = rdt * (ctx.timeScale ?? 1);
+  updateHold();
   if (!game.paused && game.mode) {
     if (!game.done) game.t += dt;
     if (plane.alive) stepPlane(dt);

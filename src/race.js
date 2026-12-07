@@ -66,7 +66,7 @@ export function updateRace(now) {
       game.done = true;
       const best = +localStorage.getItem('tiroljet_best') || Infinity, rec = game.t < best;
       if (rec) localStorage.setItem('tiroljet_best', game.t);
-      ctx.showMsg(`🏁 Finished! ${ctx.fmt(game.t)}${rec ? '<br><span style="font-size:22px">NEW RECORD!</span>' : ''}<br><span style="font-size:16px">Esc for menu</span>`, 8);
+      ctx.showMsg(`🏁 Finished! ${ctx.fmt(game.t)}${rec ? '<br><span style="font-size:22px">NEW RECORD!</span>' : ''}<br><span style="font-size:16px"><kbd>9</kbd> Neu starten · <kbd>Esc</kbd> Menü</span>`, 8);
       ctx.audio.tone(660, 1320, 0.8, 0.2, 'triangle');
     } else ctx.showMsg(`Ring ${race.idx} / ${rings.length} – ${r.name} ✓`, 1.5);
     highlight();

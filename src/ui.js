@@ -5,7 +5,8 @@
 //              camera while active (game.paused = true, so the simulation and all weapons are frozen)
 //   ctx.hudHidden  true while H has the HUD switched off (CSS class body.hud-off; #msg / #warn stay visible)
 // Settings in localStorage: tiroljet_difficulty (easy|normal|hard -> ctx.game.difficulty), tiroljet_invert ('1'),
-// tiroljet_sound ('0' = off), tiroljet_killcam (shared with combat.js), tiroljet_gputip ('0' = dismissed).
+// tiroljet_sound ('0' = off; also written by main.js on M), tiroljet_killcam (shared with combat.js), tiroljet_gputip ('0' = dismissed),
+// tiroljet_start (free-flight start point: 'lowi' | 'muc' -> ctx.game.start, flight.js STARTS).
 // Key handlers here run before main.js's (optional modules are initialised first); a handled Escape sets e.tjHandled.
 import { ctx, THREE } from './ctx.js';
 import { toggleAudio } from './audio.js';
@@ -16,7 +17,7 @@ const LS = {
   get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } },
 };
-const DIFFS = ['easy', 'normal', 'hard'];
+const DIFFS = ['easy', 'normal', 'hard'], STARTS = ['lowi', 'muc'];
 
 // ------------------------------------------------------------------ sheets
 let openName = null;
@@ -32,6 +33,7 @@ function openSheet(name) {
 function syncSettings() {
   const g = ctx.game;
   for (const b of document.querySelectorAll('#setDifficulty [data-v]')) b.classList.toggle('on', b.dataset.v === (g.difficulty || 'normal'));
+  for (const b of document.querySelectorAll('#setStart [data-v]')) b.classList.toggle('on', b.dataset.v === (g.start || 'lowi'));
   const ks = ctx.combat?.state;
   $('setKillcam')?.setAttribute('aria-pressed', String(ks ? !!ks.killcam : LS.get('tiroljet_killcam') !== '0'));
   $('setInvert')?.setAttribute('aria-pressed', String(!!g.invert));
@@ -40,6 +42,10 @@ function syncSettings() {
 function setDifficulty(v) {
   if (!DIFFS.includes(v)) return;
   ctx.game.difficulty = v; LS.set('tiroljet_difficulty', v); syncSettings();
+}
+function setStart(v) {
+  if (!STARTS.includes(v)) return;
+  ctx.game.start = v; LS.set('tiroljet_start', v); syncSettings();
 }
 function setKillcam(on) {
   const s = ctx.combat?.state; if (s) s.killcam = on;   // combat.js reads the same key at init; the menu pauses (kill cam already stopped)
@@ -182,6 +188,7 @@ export function init() {
   // persisted settings
   const d = LS.get('tiroljet_difficulty'); if (DIFFS.includes(d)) g.difficulty = d; else g.difficulty ??= 'normal';
   if (LS.get('tiroljet_invert') === '1') g.invert = true;
+  const st = LS.get('tiroljet_start'); g.start = STARTS.includes(st) ? st : (g.start || 'lowi');
   if (LS.get('tiroljet_sound') === '0' && ctx.audio.on !== false) toggleAudio();
 
   sheets.controls = $('sheetControls'); sheets.settings = $('sheetSettings');
@@ -195,6 +202,7 @@ export function init() {
     el.addEventListener('keydown', e => { if (e.key !== 'Escape') e.stopPropagation(); });
   }
   $('setDifficulty')?.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) setDifficulty(b.dataset.v); });
+  $('setStart')?.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) setStart(b.dataset.v); });
   $('setKillcam')?.addEventListener('click', e => setKillcam(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setInvert')?.addEventListener('click', e => setInvert(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setSound')?.addEventListener('click', e => setSound(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
@@ -231,7 +239,7 @@ export function init() {
   ctx.resetHooks.push(() => { if (ph.active) exitPhoto(); });
 
   ctx.photo = { get active() { return ph.active; }, enter: enterPhoto, exit: exitPhoto, save: savePhoto, preset: applyPreset, updateCamera: updatePhotoCamera, state: ph };
-  ctx.ui = { openSheet, menuOpened, syncSettings, get sheet() { return openName; }, tip, showTips };
+  ctx.ui = { openSheet, menuOpened, syncSettings, setStart, get sheet() { return openName; }, tip, showTips };
 }
 // main.js calls this whenever the menu is (re)opened
 function menuOpened() {

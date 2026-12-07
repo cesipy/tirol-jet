@@ -135,11 +135,18 @@ const yieldNow = () => new Promise(r => {
 });
 
 // ------------------------------------------------------------------ frame pacing / dynamic resolution
-// Dynamic resolution scales only the post pipeline's internal render targets (perf.renderScale, read by postfx.js every
-// frame: viewport sub-rectangles, no reallocation): the canvas, its drawing buffer and every onResize hook stay untouched,
-// so a step costs nothing and can be small (1/16) and quick. dyn.pr = effective pixel ratio = quality.pixelRatio x scale.
-const SCALE_STEP = 1 / 16;
-const dyn = { pr: quality.pixelRatio, scale: 1, ema: 16.7, cpu: 4, over: 0, under: 0, hold: 6, upWait: 4, lastUp: -1e9, changes: 0 };
+// Dynamic resolution, two tiers:
+//  fine:   perf.renderScale (read by postfx.js every frame: viewport sub-rectangles of the scene / cloud / AO targets, no
+//          reallocation), steps of 1/16 of the base, free.
+//  coarse: the renderer's pixel ratio itself (dyn.base: canvas, MSAA buffers, bloom, final pass, SMAA all shrink). Once the
+//          fine scale falls below REBASE_LO the base is moved so that the same effective ratio sits at scale REBASE_AT: one
+//          reallocation (a single hitch), then fine steps again. On the way up (scale 1, base < quality.pixelRatio) the base
+//          grows by 1/16 of quality.pixelRatio at a time (scale stays 1), only with clear headroom (growBase).
+//          At an effective 0.75 on a 3840x1818 canvas that is ~3.5 ms/frame less than scaling the viewport alone (M1 Pro):
+//          the full-size output passes, MSAA storage and the bloom chain no longer run at the full canvas size.
+// dyn.pr = effective pixel ratio = dyn.base x scale.
+const SCALE_STEP = 1 / 16, REBASE_LO = 0.7, REBASE_AT = 0.85;
+const dyn = { pr: quality.pixelRatio, base: quality.pixelRatio, scale: 1, ema: 16.7, cpu: 4, over: 0, under: 0, hold: 6, upWait: 4, lastUp: -1e9, changes: 0, rebases: 0 };
 let lastFrameT = 0, lastRenderT = 0, frameN = 0, hiddenReset = true;
 const stats = { fps: 0, frameMs: 0, updateMs: 0, renderMs: 0, cpuLast: 4, skipped: 0 };
 const modT = new Map();   // name -> accumulated ms in the current window
@@ -175,7 +182,24 @@ function setPR(pr) {
 }
 function setScale(sc) {
   sc = Math.round(Math.max(0.25, Math.min(1, sc)) * 1000) / 1000;
-  dyn.scale = sc; dyn.pr = quality.pixelRatio * sc; perf.renderScale = sc;
+  dyn.scale = sc; dyn.pr = dyn.base * sc; perf.renderScale = sc;
+}
+// coarse tier: new base pixel ratio for the effective ratio `eff` (kept), fine scale = eff / base
+function rebase(eff) {
+  const q = quality.pixelRatio;
+  let base = Math.min(q, Math.max(MIN_PR, eff / REBASE_AT));
+  if (eff <= MIN_PR + 1e-3) base = Math.min(q, MIN_PR);   // at the floor: no sub-rectangle at all
+  base = Math.round(base * 1000) / 1000;
+  if (Math.abs(base - dyn.base) < 1e-3) return false;
+  dyn.base = base; setPR(base); setScale(eff / base); dyn.rebases++;
+  return true;
+}
+// coarse tier, way up: one small step of the base (<= 1/16 of quality.pixelRatio), fine scale 1
+function growBase() {
+  const q = quality.pixelRatio, base = Math.round(Math.min(q, dyn.base + q * SCALE_STEP) * 1000) / 1000;
+  if (Math.abs(base - dyn.base) < 1e-3) return false;
+  dyn.base = base; setPR(base); setScale(1); dyn.rebases++;
+  return true;
 }
 function dynStep(interval, cap) {
   const budget = 1000 / (cap > 0 ? cap : 60);
@@ -183,20 +207,31 @@ function dynStep(interval, cap) {
   dyn.cpu += (stats.cpuLast - dyn.cpu) * 0.08;
   const sec = interval / 1000, now = performance.now();
   if ((dyn.hold -= sec) > 0) return;
-  const floor = Math.min(1, MIN_PR / quality.pixelRatio);
+  const floor = Math.min(1, MIN_PR / dyn.base);
   // too slow (> ~18 ms at 60 fps) for 1.5 s -> one small step down
   // (only if the GPU is the likely bottleneck: when the JS work alone eats the budget, fewer pixels would not help)
   if (dyn.ema > budget * 1.12 && dyn.cpu < budget * 0.8) { dyn.over += sec; dyn.under = 0; } else { dyn.over = 0; }
   if (dyn.over > 1.5 && dyn.scale > floor + 1e-3) {
     setScale(Math.max(floor, dyn.scale - SCALE_STEP)); dyn.changes++;
+    if (dyn.scale < REBASE_LO || dyn.scale <= floor + 1e-3) rebase(dyn.pr);
     if (now - dyn.lastUp < 8000) dyn.upWait = Math.min(60, dyn.upWait * 2);   // the last raise did not hold: back off (anti-churn)
     dyn.over = 0; dyn.hold = 2; dyn.ema = budget * 1.06; return;
   }
   // headroom: clearly fast (< ~12 ms) or vsync-locked with a light CPU load -> probe one step up
   const fast = dyn.ema < budget * 0.72 || (dyn.ema < budget * 1.04 && dyn.cpu < budget * 0.45);
-  if (fast && dyn.scale < 1 - 1e-3) dyn.under += sec; else dyn.under = 0;
+  const room = dyn.scale < 1 - 1e-3 || dyn.base < quality.pixelRatio - 1e-3;
+  if (fast && room) dyn.under += sec; else dyn.under = 0;
   if (dyn.under > dyn.upWait) {
-    setScale(Math.min(1, dyn.scale + SCALE_STEP)); dyn.changes++;
+    if (dyn.scale < 1 - 1e-3) setScale(Math.min(1, dyn.scale + SCALE_STEP));
+    else {
+      // canvas at its base: grow the base by at most 1/16 of the target, scale stays 1 (no jump to eff / REBASE_AT: that
+      // jumped straight back to the full ratio and oscillated, each swing a 20-60 ms reallocation). A coarse step costs a
+      // reallocation, so it also wants clear headroom: a fast frame interval, or (vsync-locked, the interval says nothing)
+      // twice the usual wait.
+      if (dyn.ema >= budget * 0.6 && dyn.under < dyn.upWait * 2) return;
+      growBase();
+    }
+    dyn.changes++;
     dyn.lastUp = now; dyn.under = 0; dyn.hold = 2;
   }
 }
@@ -291,7 +326,7 @@ function setQuality(level, { save = true, msg = true } = {}) {
   if (save) { try { localStorage.setItem(STORE, level); } catch (e) { /* ignore */ } }
   // live: pixel ratio (restart dynamic resolution at the new target), frame cap, terrain LOD, particle budget, anisotropy
   dyn.hold = 2; dyn.upWait = 4; dyn.over = dyn.under = 0;
-  setScale(1); setPR(quality.pixelRatio);
+  dyn.base = quality.pixelRatio; setScale(1); setPR(quality.pixelRatio);
   for (const f of ctx.onQualityChange) { try { f(quality, prev); } catch (e) { console.warn('onQualityChange', e); } }
   syncMenu();
   if (msg) {
@@ -345,7 +380,7 @@ function drawOverlay() {
     info ? `calls ${info.render.calls}  tris ${fK(info.render.triangles)}  pts ${fK(info.render.points)}` : '',
     info ? `geo ${info.memory.geometries}  tex ${info.memory.textures}  programs ${info.programs?.length ?? '?'}` : '',
     `quality ${q.level}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
-    db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ema ${f1(dyn.ema)})` : '',
+    db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ${dyn.rebases} rebases, ema ${f1(dyn.ema)})` : '',
     w?.lodStats ? `terrain LOD 1/2/4/8: ${w.lodStats.join(' / ')} (full ${w.stream?.full ?? '-'})` : '',
     '— per frame (ms) —',
     ...modAvg.slice(0, 14).map(([n, ms]) => `${n.padEnd(12)} ${ms.toFixed(2).padStart(6)}`),

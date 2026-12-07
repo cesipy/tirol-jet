@@ -65,7 +65,9 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
 - `sky.js` – fog, lights, sky dome, clouds. `SUN_DIR` = direction towards the sun. Aerial perspective `atmApply` (ATMOS_GLSL,
   used by every material): low haze layer (preset `beta` / `base` / `scale`) + a molecular Rayleigh term (sea-level β 5.8 / 13.5 /
   33.1 e-6 /m, 8 km scale height, strength = preset `ray` → `atmShape.z`; Midday 1, Golden hour 0.8, Dusk / Blue hour 0): distant
-  ridges turn blue and pale also when seen from altitude.
+  ridges turn blue and pale also when seen from altitude. The sky dome is drawn after the opaque geometry (`SKY_ORDER`, depth
+  test on, no depth write, `gl_Position.z = w` → depth exactly 1.0 without logdepth chunks; log-depth geometry writes < 1), so
+  early-z skips the sky behind terrain / buildings; transparents (cumulus −5, ground lights −6) still come after it.
 - `graphics.js` terrain shader – **16 texture units in use is the WebGL2 limit on Apple / ANGLE-D3D11** (15 now: base photo, hi-res
   chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo rings):
   anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, cover, albedo, ...})`:
@@ -94,7 +96,10 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   the Bavarian tiles (data/bld/) are fetched + prepared per z12 tile when within the far-LOD range + 2.5 km (dropped past +4.5
   km). Geometry is NOT built up front any more: per cell (core 3 km, Bavaria ¼ tile) and variant (far boxes / near / small) it
   is built in update() inside its visibility range + 1.5 km (one generator job at a time, ~3 ms/frame) and disposed past +4.5 km;
-  CPU copies dropped after upload. `ctx.buildings.query / topAt` include loaded Bavarian tiles; `regionTopAt / regionHit` serve
+  the attribute copies into the mesh are sliced across frames inside the same budget, the bounding sphere comes from the
+  buildings' bounds (no vertex pass); CPU copies dropped after upload. Roof furniture (chimneys, rooftop units) is a 4th
+  variant `furn` per cell: visible within `FURN_R` 1.2 km (built within +1 km, dropped past +2.5 km), casts no shadow,
+  counted in `stats.furnTris`, not in `stats.tris` / the budget; `?furn=0` = none. `ctx.buildings.query / topAt` include loaded Bavarian tiles; `regionTopAt / regionHit` serve
   environment.js collisions north of CORE_Z0; `ctx.buildings.region.stats` (`tris` = resident building triangles, `resident`
   cells). Bavarian tiles: far range capped at 4.5 / 6 / 9 km (low / medium / high, `REGION_FAR`); a triangle budget for all
   resident building geometry (1.5 / 3.5 / 6 M, `BUDGET_TRIS`): above 85 % no far cells beyond 4 km are built, above 100 % they are
@@ -106,7 +111,17 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
 - `flight.js`, `jet.js` – plane state (`ctx.plane`), flight model, camera, jet model.
 - `weapons.js` – cannon, balloons, `ctx.fx.explode`. `race.js` – ring race. `hud.js` – HUD/minimap/labels/stats.
 - `input.js` (`ctx.input.key(...codes)`, `ctx.input.onPress(fn)`), `audio.js` (`ctx.audio.burst/tone`).
-- `ui.js` (optional, last) – menu sheets Steuerung/Einstellungen (`ctx.ui.openSheet`), persisted settings (difficulty, invert, sound, kill cam), weak-GPU tip, HUD toggle **H** (`ctx.hudHidden`, `body.hud-off`), photo mode **O** (`ctx.photo`: pauses the game, main.js calls `ctx.photo.updateCamera` instead of the chase camera; orbit by drag/wheel, WASD/QE, 1–4 presets, Enter = PNG). A handled Escape sets `e.tjHandled` so main.js skips it. The menu shows a **Hangar** button only when a module defines `ctx.openHangar()`.
+- Keys taken (check before adding one; letters follow the printed label, others `e.code`): all letters A–Z, `Shift`, `Space`,
+  `Tab`, `Enter`, `Esc`, `Backspace` (tutorial), arrows, `0`–`5`, `9`, `.`, `` ` ``, F2–F4. Shift is a throttle key: Shift+key
+  combos must be listed in flight.js `SHIFT_COMBOS` (Tab, I), which puts the throttle back to where it was when Shift went down.
+- main.js QoL: `ctx.restartGame()` (pause-menu **Neu starten**, key **9** - in flight twice within 2.5 s, race finish / combat
+  debrief button), auto-pause (window `blur` / tab hidden → `openMenu()`, not while paused / photo / hangar / a start hold / after
+  the end; `?noautopause`), start hold: a free-flight start at München (`ctx.game.start`, flight.js `STARTS` / `startOf` /
+  `spawnStart`; the tutorial always starts on the runway) builds the terrain around the spawn synchronously, then holds the game
+  paused behind `#holdScreen` until `ctx.streaming.pending()` is 0 for 0.4 s (≤ 12 s; buildings.js region budget raised meanwhile).
+- Boundary autopilot (flight.js `returnPoint`): outside the map shrunk by 1.8 km it steers to where the jet would be in 6 km,
+  clamped into the map shrunk by 4.8 km (turns back just enough; unit test in flight.test.mjs).
+- `ui.js` (optional, last) – menu sheets Steuerung/Einstellungen (`ctx.ui.openSheet`), persisted settings (difficulty, invert, sound, kill cam, free-flight start `tiroljet_start`), weak-GPU tip, HUD toggle **H** (`ctx.hudHidden`, `body.hud-off`), photo mode **O** (`ctx.photo`: pauses the game, main.js calls `ctx.photo.updateCamera` instead of the chase camera; orbit by drag/wheel, WASD/QE, 1–4 presets, Enter = PNG). A handled Escape sets `e.tjHandled` so main.js skips it. The menu shows a **Hangar** button only when a module defines `ctx.openHangar()`.
 
 ### Optional feature modules
 main.js dynamically imports, if present, `graphics.js, buildings.js, trees.js, missiles.js, effects.js, environment.js, bombs.js`
@@ -147,10 +162,15 @@ overridable with `?q=low|medium|high`, saved in localStorage `tiroljet_quality` 
 main/perf apply pixel ratio, frame cap, terrain LOD, anisotropy and particle budget live, then call `ctx.onQualityChange` hooks
 `fn(q, prev)`; things a module can't rebuild live (trees, buildings, AA, hi-res photos) apply after a reload (the message says so).
 Dynamic resolution: EMA of the rendered-frame interval; > 1.12× budget (≈ 18.7 ms at 60 fps) for 1.5 s while the CPU is not
-the bottleneck → `ctx.perf.renderScale` −1/16 (min = 0.75 / quality.pixelRatio); headroom for 4 s → +1/16; ≥ 2 s between
-changes, the up-wait doubles (≤ 60 s) when a raise is undone within 8 s (no churn). The canvas / drawing buffer never changes:
-postfx.js draws the scene, cloud and AO passes into the top-left sub-rectangle of its full-size targets (viewport + uv scale
-uniforms, no reallocation) and the final pass upsamples bilinearly (bloom, AA at full size). Pixel-size uniforms of point
+the bottleneck → `ctx.perf.renderScale` −1/16 of the base (effective pixel ratio ≥ 0.75); headroom for 4 s → +1/16; ≥ 2 s
+between changes, the up-wait doubles (≤ 60 s) when a raise is undone within 8 s (no churn). Two tiers: the fine one is free -
+postfx.js draws the scene, cloud and AO passes into the top-left sub-rectangle of its targets (viewport + scissor + uv scale
+uniforms, no reallocation; three.js resolves MSAA while the scissor is set and GLES3 clips the blit to it: q=high at 0.5
+−0.6…−0.8 ms vs no scissor, no difference on medium) and the final pass upsamples bilinearly. When the scale drops below 0.7
+the renderer's pixel ratio itself is moved (`dyn.base`, one reallocation) so the same effective ratio sits at scale 0.85: then
+the canvas, MSAA buffers, bloom, final pass and SMAA shrink too (~3.5 ms/frame at an effective 0.75 on a 3840×1818 canvas, M1
+Pro). Back up: scale to 1 first, then the base grows by 1/16 of quality.pixelRatio per step (scale stays 1), only with clear
+headroom (EMA < 0.6 × budget, or twice the up-wait when vsync-locked) - never one jump back to the full ratio. Pixel-size uniforms of point
 sprites use `renderer.domElement.height * perf.renderScale` / `perf.renderPR()` (airport, traffic, bombs, missiles, threats).
 Shader / pipeline warm-up (main.js `precompile()`, at boot and after the deferred modules): `compileAsync` of the whole scene
 (hidden objects made visible) + the shadow depth twins (`ctx.shadows.scan()` first), then `perf.warmDraw()` draws every
@@ -209,6 +229,11 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 `targets` [{pos,vel,radius,alive,kind,hit(src)}] (civil traffic is never added) · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
 `render()` (replace for post-processing) · `onResize` [fn] · `warning()`→string · `spawnPlane(mode)` ·
 `showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet`.
+`minimap` (hud.js: `range`, `zoom`, `setZoom(i)`, `cycle()`; 8 / 25 / 80 km, key 5 / click, `tiroljet_minizoom`; hooks keep pixel-sized
+markers, `toMini` follows the range) · `streaming` (hud.js: `pending()` / `sources()` = terrain `world.streamBusy()` + graphics.js
+chunk photos in flight / queued + `ctx.photostream.pending()` (coarsest ring slots missing beyond 2 rows) + Bavarian building tiles
+being fetched / prepared (read from `ctx.buildings.region`); drives the "Lade Gelände…" note `#streamNote` under the map: on after
+0.5 s pending, off after 1.5 s idle) · `restartGame()`. Test: `tests/_qol_check.mjs`.
 
 ### Combat & stunt bundle (airshow.js, wingman.js, flight.js Cobra, combat.js waves)
 | feature | key | module / API |

@@ -295,12 +295,17 @@ export function noiseChan(u, v, c) {
 }
 export const cpuFbm = (u, v) => noiseAt(u, v) * 0.72 + noiseAt(u * 3.17 + 0.37, v * 3.17 + 0.71) * 0.28;
 
+// The dome sits on the far plane (gl_Position.z = w -> depth 1.0, any radius, never far-clipped) and is depth-TESTED but
+// writes no depth: drawn after the opaque geometry (renderOrder SKY_ORDER), early-z skips every sky pixel behind terrain /
+// buildings. It has no logdepthbuf chunks: its depth is exactly 1.0, the log-depth geometry writes gl_FragDepth < 1 and the
+// cleared buffer holds 1.0, so LessEqual passes exactly where nothing opaque was drawn. (Still fine drawn first: hangar.js.)
+export const SKY_ORDER = 1e4;
 export function makeSkyMaterial(disc = 1, clouds = true) {
   return new THREE.ShaderMaterial({
-    side: THREE.BackSide, depthWrite: false, depthTest: false, fog: false,
+    side: THREE.BackSide, depthWrite: false, depthTest: true, fog: false,
     defines: { ATM_U: '' },
     uniforms: { disc: { value: disc }, deck: { value: clouds ? 1 : 0 }, wxFog: { value: disc }, ...ATM_UNIFORMS },
-    vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+    vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position.z = gl_Position.w; }`,
     fragmentShader: `uniform float disc, deck, wxFog; varying vec3 vP;
       ${ATMOS_GLSL}
       void main(){
@@ -542,7 +547,7 @@ export function initSky() {
   scene.add(sunLight); scene.add(sunLight.target);
   ctx.sunLight = sunLight; ctx.hemiLight = hemi;
   sky = new THREE.Mesh(new THREE.SphereGeometry(100000, 48, 24), makeSkyMaterial(1, true));
-  sky.renderOrder = -10; sky.frustumCulled = false; scene.add(sky);
+  sky.renderOrder = SKY_ORDER; sky.frustumCulled = false; scene.add(sky);   // after the opaque geometry, before transparents
   updateLights();
 }
 

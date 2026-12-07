@@ -9,11 +9,17 @@
 // Blast damage (cosmetic only, geometry + collisions unchanged): the latest 32 circles of ctx.damage.areas (damage.js)
 // arrive as uniforms -> soot on facades / roofs falling off with distance, blown-out dark windows (some with fire inside
 // while fresh), missing tiles and holes on the roofs closest to the impact. Roof fires / smoke are emitted by damage.js.
-// Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots).
+// Realism: photo-sampled roof colours mapped onto real roofing (clay / slate / gravel / sedum, roofMaterial()); chimneys
+// and rooftop units (emitBox, ~10 tris each) live in their own per-cell 'furn' mesh: only within FURN_R (1.2 km), no shadow
+// casting, counted apart from the triangle budget (REG.stats.furnTris); the shader adds doors, base course, cornice,
+// weathering (broad noise per vertex), per-tile variation, cladding ribs + roller doors on halls.
+// Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots; the sky dome is placed before
+// this camera jump, so far from the start it shows black) · ?furn=0 = no chimneys / rooftop units.
 import { ctx, THREE, DEG } from './ctx.js';
 import * as SKY from './sky.js';
 
 const CELL = 3000;
+const FURN_R = 1200;       // chimneys / rooftop units ('furn' cell meshes) are drawn within this distance only
 const SMALL_AREA = 130;    // small buildings (area < this, low) sink into the ground beyond the LOD range
 const MAX_DMG = 32;
 const uniforms = { uNight: { value: 0 }, uSinkR: { value: 4500 },
@@ -207,6 +213,39 @@ function roofSides(b, eaveY) {
   return S;
 }
 
+// small oriented box (chimney, rooftop unit) in cell-local building coordinates: 4 sides + top, flat normals.
+// Drawn as a windowless wall (style 0) + a roof-coded top so the shader adds no windows / tiles to it.
+const _bx = new Float64Array(8);
+function emitBox(cx, cz, x, z, ax, az, hl, hw, y0, y1, sideCol, topCol) {
+  const vx = -az, vz = ax;
+  const c = _bx; let k = 0;
+  for (const [a, b] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { c[k++] = x + ax * a * hl + vx * b * hw; c[k++] = z + az * a * hl + vz * b * hw; }
+  let A = 0; for (let i = 0; i < 4; i++) { const j = (i + 1) & 3; A += c[2 * i] * c[2 * j + 1] - c[2 * j] * c[2 * i + 1]; }
+  const ord = A > 0 ? [3, 2, 1, 0] : [0, 1, 2, 3];   // clockwise in xz like the footprints -> outward = (-dz, dx)
+  const style = cur.style, part = cur.part;
+  cur.style = 0; cur.part = 0; cur.col = sideCol;
+  grow(20, 30);
+  for (let s = 0; s < 4; s++) {
+    const p = ord[s], q = ord[(s + 1) & 3];
+    const x0 = c[2 * p], z0 = c[2 * p + 1], x1 = c[2 * q], z1 = c[2 * q + 1], L = Math.hypot(x1 - x0, z1 - z0) || 1;
+    const nx = -(z1 - z0) / L, nz = (x1 - x0) / L;
+    const v0 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L), v1 = vtx(x1 + cx, y0, z1 + cz, nx, 0, nz, L, L);
+    const v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L), v3 = vtx(x0 + cx, y1, z0 + cz, nx, 0, nz, 0, L);
+    IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
+  }
+  cur.part = 1; cur.col = topCol;
+  const t0 = nv;
+  for (let s = 0; s < 4; s++) vtx(c[2 * ord[s]] + cx, y1, c[2 * ord[s] + 1] + cz, 0, 1, 0, 0, 0);
+  // (same up-facing test as the roof faces)
+  const e = (i, d) => c[2 * ord[i] + d];
+  const cr = (e(1, 0) - e(0, 0)) * (e(2, 1) - e(0, 1)) - (e(1, 1) - e(0, 1)) * (e(2, 0) - e(0, 0));
+  if (cr > 0) { IX[ni++] = t0; IX[ni++] = t0 + 2; IX[ni++] = t0 + 1; IX[ni++] = t0; IX[ni++] = t0 + 3; IX[ni++] = t0 + 2; }
+  else { IX[ni++] = t0; IX[ni++] = t0 + 1; IX[ni++] = t0 + 2; IX[ni++] = t0; IX[ni++] = t0 + 2; IX[ni++] = t0 + 3; }
+  cur.style = style; cur.part = part;
+}
+const NO_FURNITURE = new URLSearchParams(globalThis.location?.search || '').get('furn') === '0';   // debug: ?furn=0
+const CHIMNEY_TOP = [40, 38, 37], UNIT_SIDE = [150, 153, 156], UNIT_TOP = [118, 121, 124];   // linear 0..255
+
 // simple = far LOD: flat box at mid-roof height, no roof planes / wall splits / overhang (~40 % of the triangles)
 function emitBuilding(b, simple = false) {
   const n = b.n, L0 = locOf(b), cx = b.cx, cz = b.cz;
@@ -312,10 +351,57 @@ function emitBuilding(b, simple = false) {
   }
 }
 
+// roof furniture ('furn' variant, ~10 triangles each): a chimney near the ridge of houses / farms / town houses,
+// ventilation / AC units on larger flat roofs. Sits on the near-LOD roof (same height field as emitBuilding).
+function emitFurniture(b) {
+  if (b.flags & 8) return;
+  const cx = b.cx, cz = b.cz, g0 = b.g0, eaveY = g0 + b.eave, topY = g0 + b.h;
+  const S = roofSides(b, eaveY), pitched = S.length > 0;
+  const hf = (x, z) => {
+    if (!pitched) return topY;
+    let m = 1e9; for (const s of S) { const v = s.A + s.Bx * x + s.Bz * z; if (v < m) m = v; }
+    return Math.min(topY + 0.01, eaveY + m);
+  };
+  cur.g0 = g0; cur.eaveY = eaveY;
+  const { ux, uz, hl, hw, ocx, ocz } = b.obb, r1 = hash(b.id * 17 + 3), r2 = hash(b.id * 29 + 7);
+  const inside = (x, z, m) => inPoly(b.world, x + cx - ux * m, z + cz - uz * m) && inPoly(b.world, x + cx + ux * m, z + cz + uz * m)
+    && inPoly(b.world, x + cx + uz * m, z + cz - ux * m) && inPoly(b.world, x + cx - uz * m, z + cz + ux * m);
+  if (pitched && b.type !== 5 && b.type !== 2 && b.type !== 4 && b.area > 40 && b.area < 1400 && hw > 2.5 && r1 < 0.88) {
+    const along = (r2 - 0.5) * 1.2 * hl, across = (r1 < 0.44 ? 1 : -1) * Math.min(1.6, hw * 0.3);
+    const x = ocx + ux * along - uz * across, z = ocz + uz * along + ux * across, s = 0.32 + 0.12 * r2;
+    if (inside(x, z, s * 1.5)) {
+      let lo = 1e9, hi = -1e9;
+      for (const [a, c] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { const y = hf(x + ux * a * s - uz * c * s, z + uz * a * s + ux * c * s); lo = Math.min(lo, y); hi = Math.max(hi, y); }
+      if (hi < 1e8) emitBox(cx, cz, x, z, ux, uz, s, s, lo - 0.3, hi + 0.7 + 0.5 * r1, b.wallCol, CHIMNEY_TOP);
+    }
+  } else if (!pitched && b.area > 260 && b.type !== 5 && b.h > 5) {
+    const big = b.type === 2 || b.area > 1500, n = Math.min(4, 1 + Math.floor(r1 * (big ? 4 : 2.2)));
+    const sl = big ? 1.8 : 1.2, sw = big ? 1.1 : 0.8, sh = big ? 1.6 : 1.1;
+    for (let k = 0; k < n; k++) {
+      const a = (hash(b.id * 31 + k * 7) - 0.5) * 1.5 * (hl - sl), c = (hash(b.id * 37 + k * 11) - 0.5) * 1.5 * (hw - sw);
+      const x = ocx + ux * a - uz * c, z = ocz + uz * a + ux * c;
+      if (!inside(x, z, Math.hypot(sl, sw) + 0.8)) continue;
+      emitBox(cx, cz, x, z, ux, uz, sl, sw, topY - 0.1, topY + sh, UNIT_SIDE, UNIT_TOP);
+    }
+  }
+}
+
 // ---------------------------------------------------------------- material
+const NOISE_GLSL = /* glsl */`
+float bHash(vec3 p) { p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float bNoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(bHash(i), bHash(i + vec3(1, 0, 0)), f.x), mix(bHash(i + vec3(0, 1, 0)), bHash(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(bHash(i + vec3(0, 0, 1)), bHash(i + vec3(1, 0, 1)), f.x), mix(bHash(i + vec3(0, 1, 1)), bHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+`;
 const SHADER_VERT_PARS = /* glsl */`
 attribute vec4 bAttr; attribute vec4 bCode; uniform float uSinkR;
-varying vec4 vBA; varying vec4 vBC; varying vec3 vBW;
+varying vec4 vBA; varying vec4 vBC; varying vec3 vBW; varying float vBN;
+` + NOISE_GLSL;
+// broad weathering noise (wavelength ~9 m on walls, ~14 m on roofs): per vertex, interpolated (was 2 x 8 hashes per pixel)
+const NOISE_VERT = /* glsl */`
+vBN = mod(bCode.x, 4.0) < 0.5 ? bNoise(vBW * 0.11 + bCode.z / 255.0 * 3.0) : bNoise(vBW * 0.07 + bCode.z / 255.0 * 7.0);
 `;
 // small buildings sink smoothly into the ground towards the LOD range (no popping), the mesh is hidden beyond it
 const SINK_VERT = /* glsl */`
@@ -328,14 +414,9 @@ const SINK_VERT = /* glsl */`
 const SHADER_FRAG_PARS = /* glsl */`
 uniform float uNight;
 uniform vec4 uDmg[32]; uniform int uDmgN; uniform float uDmgNow;   // blast circles (x, z, r, t) from damage.js
-varying vec4 vBA; varying vec4 vBC; varying vec3 vBW;
-float bHash(vec3 p) { p = fract(p * 0.3183099 + vec3(0.71, 0.113, 0.419)); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+varying vec4 vBA; varying vec4 vBC; varying vec3 vBW; varying float vBN;
 float bBox(vec2 p, vec2 lo, vec2 hi, vec2 aa) { vec2 a = smoothstep(lo - aa, lo + aa, p) * (1.0 - smoothstep(hi - aa, hi + aa, p)); return a.x * a.y; }
-float bNoise(vec3 p) {
-  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(mix(bHash(i), bHash(i + vec3(1, 0, 0)), f.x), mix(bHash(i + vec3(0, 1, 0)), bHash(i + vec3(1, 1, 0)), f.x), f.y),
-             mix(mix(bHash(i + vec3(0, 0, 1)), bHash(i + vec3(1, 0, 1)), f.x), mix(bHash(i + vec3(0, 1, 1)), bHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
-}
+` + NOISE_GLSL + /* glsl */`
 // x = damage 0..1 (1 at the impact, 0 beyond ~0.6 r), y = x while the blast is fresh (fires, ~1 min)
 vec2 bDamage(vec3 w) {
   vec2 o = vec2(0.0);
@@ -399,6 +480,14 @@ const SHADER_FRAG_MAIN = /* glsl */`
     float frame = clamp(bBox(p, vec2(-hw - 0.1, wy0 - 0.12), vec2(hw + 0.1, wy1 + 0.08), aa) * ok - win, 0.0, 1.0);
     float shut = 0.0;
     if (resid && seed > 0.3 && !shop) shut = bBox(vec2(abs(px), py), vec2(hw + 0.12, wy0), vec2(hw + 0.12 + hw * 0.95, wy1), aa) * ok;
+    // ---- entrance door: one ground-floor column on some walls of houses / town houses / apartments
+    float door = 0.0, doorCol = 0.0;   // doorCol = 1 in the door's column
+    if (detail > 0.0 && (resid || style > 1.5 && style < 2.5) && !shop && L > 5.0 && fi < 0.5 && eaveH > 2.6) {
+      float wr = bHash(vec3(floor(L * 7.0), seed * 11.0, 3.0));
+      doorCol = step(abs(ci - floor(wr * nCol)), 0.5) * step(wr, 0.7);
+      door = bBox(p, vec2(-0.58, 0.0), vec2(0.58, 2.2), aa) * doorCol;
+      win *= 1.0 - door; frame *= 1.0 - door; shut *= 1.0 - door;
+    }
     // ---- Tyrolean wood: farm upper floors, gables of some houses; balconies with geraniums
     float wood = 0.0;
     if (farm && hAG > floorH + 0.05) wood = 1.0;
@@ -431,6 +520,21 @@ const SHADER_FRAG_MAIN = /* glsl */`
     c = mix(c, vec3(0.1, 0.055, 0.028) * balRail, balc);
     vec3 flowerCol = mix(vec3(0.75, 0.04, 0.03), vec3(0.85, 0.15, 0.35), step(0.75, bHash(vec3(floor(u * 5.0), 1.0, seed))));
     c = mix(c, mix(vec3(0.05, 0.15, 0.03), flowerCol, step(0.55, bHash(vec3(floor(u * 9.0), floor(hAG * 11.0), 2.0)))), flowers);
+    if (door > 0.0) {   // wood door in a light stone surround
+      float surround = clamp(bBox(p, vec2(-0.74, 0.0), vec2(0.74, 2.36), aa) * doorCol - door, 0.0, 1.0);
+      vec3 doorRGB = mix(vec3(0.09, 0.05, 0.025), vec3(0.2, 0.11, 0.05), seed) * (0.85 + 0.3 * step(0.5, fract(px * 2.2 + 0.5)));
+      c = mix(c, vec3(0.55, 0.53, 0.5), surround * step(0.4, seed));
+      c = mix(c, doorRGB, door);
+    }
+    if (style > 7.5 && detail > 0.0) {   // halls: vertical cladding ribs, roller doors at ground level
+      float rq = u / 0.55, rib = smoothstep(0.3, 0.5, abs(fract(rq) - 0.5)) * (1.0 - smoothstep(0.2, 0.45, fwidth(rq)));
+      c *= 1.0 - 0.11 * rib;
+      float roll = bBox(vec2(px, hAG), vec2(-cw * 0.42, -1.0), vec2(cw * 0.42, min(4.4, eaveH - 1.9)), aa)
+        * step(bHash(vec3(ci, 5.0, seed * 19.0)), 0.3) * step(14.0, L) * step(2.6, cw);
+      c = mix(c, vec3(0.36, 0.38, 0.4) * (0.82 + 0.18 * smoothstep(0.3, 0.5, abs(fract(hAG / 0.22) - 0.5))), roll);
+    }
+    // rain streaks / dirt under sills and ledges (vertical noise, faint)
+    if (detail > 0.0) c *= 1.0 - 0.08 * smoothstep(0.55, 0.9, bNoise(vec3(u * 1.6, hAG * 0.07, seed * 9.0)));
     // reflections in the glass
     vec3 Rv = reflect(V, wN);
     float fres = 0.04 + 0.96 * pow(1.0 - max(dot(-V, wN), 0.0), 5.0);
@@ -442,6 +546,19 @@ const SHADER_FRAG_MAIN = /* glsl */`
     far = mix(far, woodCol, wood);
     far = mix(far, vec3(0.006), cover * dmg);
     col = mix(far, c, detail);
+    // base course (darker render / stone) on houses, town houses, churches; cornice under the eaves of town buildings
+    if (style > 0.5 && style < 7.5 && !tower) {
+      float pH = farm ? 0.95 : 0.5 + 0.45 * seed;
+      float plinth = 1.0 - smoothstep(pH - 0.03 - aa.y, pH + 0.03 + aa.y, hAG);
+      col = mix(col, col * vec3(0.6, 0.58, 0.55) + vec3(0.012), plinth);
+      if ((style > 1.5 && style < 2.5) || (style > 5.5 && style < 7.5) || church) {
+        float ek = step(5.0, eaveH) * step(eRel, 0.05);
+        float cb = (smoothstep(-0.6 - aa.y, -0.6 + aa.y, eRel) - smoothstep(-0.14 - aa.y, -0.14 + aa.y, eRel)) * ek;
+        float cs = (smoothstep(-0.85 - aa.y, -0.85 + aa.y, eRel) - smoothstep(-0.6 - aa.y, -0.6 + aa.y, eRel)) * ek;
+        col = mix(col, col * 1.1 + vec3(0.015), cb); col *= 1.0 - 0.28 * cs;
+      }
+    }
+    col *= mix(1.0, 0.93 + 0.1 * vBN, detailE);   // plaster never weathers evenly
     // ---- ambient occlusion: ground contact, corners, under the eaves
     float ao = mix(0.5, 1.0, smoothstep(-0.8, 2.6, hAG));
     ao *= mix(0.7, 1.0, smoothstep(0.0, 1.1, min(u, L - u)));
@@ -487,6 +604,10 @@ const SHADER_FRAG_MAIN = /* glsl */`
     float var = mix(0.95, 1.05, bHash(floor(vBW * 0.08) + 7.0));
     col *= mix(1.0, tile * var, slope * detail);
     col *= mix(1.0, 0.94 + 0.12 * n1, (1.0 - slope) * detail);   // gravel / membranes on flat roofs
+    // single tiles a shade lighter / darker, and broad weathering (moss, soot, sun-bleached patches, water stains)
+    if (detail > 0.0) col *= mix(1.0, 0.9 + 0.2 * bHash(vec3(floor(along), floor(hAG / 0.34), seed * 3.0)), slope * detail);
+    col *= mix(1.0, 0.84 + 0.26 * vBN, detailE);
+    col *= 1.0 - 0.1 * slope * detailE * (1.0 - smoothstep(0.0, 1.6, eRel));   // grime along the gutters
     rough = mix(0.88, 0.75, slope);
     // ridge / eave lines a touch lighter/darker
     col *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.35, abs(eRel))) * slope;
@@ -528,12 +649,12 @@ function makeMaterial(sink = false) {
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\n' + SHADER_VERT_PARS)
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + SINK_VERT)
-      .replace('#include <project_vertex>', '#include <project_vertex>\nvBA = bAttr; vBC = bCode; vBW = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvBA = bAttr; vBC = bCode; vBW = (modelMatrix * vec4(transformed, 1.0)).xyz;' + NOISE_VERT);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', '#include <common>\n' + (atm ? '#define B_ATMOS\n' + atm : '') + SHADER_FRAG_PARS)
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n' + SHADER_FRAG_MAIN);
   };
-  m.customProgramCacheKey = () => 'tirol-buildings-v2' + (sink ? 's' : '');
+  m.customProgramCacheKey = () => 'tirol-buildings-v4' + (sink ? 's' : '');
   m.userData.atmWrapped = true;   // we inject the atmosphere uniforms ourselves
   return m;
 }
@@ -572,26 +693,40 @@ function buildIndex(list) {
 // The CPU copies of the attributes are dropped once uploaded (perf.preupload uploads a cell ahead of its visibility range);
 // nothing reads building geometry back (collisions / queries use the footprints).
 const freeOnUpload = function () { this.array = null; };
-function writerMesh(variant, half) {
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(P.slice(0, 3 * nv), 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(NR.slice(0, 3 * nv), 3, true));
-  g.setAttribute('color', new THREE.BufferAttribute(CL.slice(0, 3 * nv), 3, true));
-  g.setAttribute('bAttr', new THREE.BufferAttribute(AT.slice(0, 4 * nv), 4, false));
-  g.setAttribute('bCode', new THREE.BufferAttribute(CD.slice(0, 4 * nv), 4, false));
-  g.setIndex(new THREE.BufferAttribute(nv < 65536 ? new Uint16Array(IX.subarray(0, ni)) : IX.slice(0, ni), 1));
-  g.computeBoundingSphere();
+// Runs inside the REG job (generator): the attribute copies (up to ~300 k vertices = ~10 MB) are made in slices with a
+// yield between them, so they share the per-frame REG budget instead of stalling one frame. The writer arrays stay
+// untouched meanwhile (one job at a time). bb = [x0, z0, x1, z1, y0, y1] of the cell's buildings (world): the bounding
+// sphere comes from it instead of a pass over all vertices.
+const COPY_SLICE = 1 << 18;   // elements per copy slice (~1 MB of positions)
+function* copyOut(src, n, Ctor) {
+  const out = new Ctor(n);
+  for (let a = 0; a < n; a += COPY_SLICE) { out.set(src.subarray(a, Math.min(n, a + COPY_SLICE)), a); if (a + COPY_SLICE < n) yield; }
+  return out;
+}
+function* writerMesh(variant, half, bb) {
+  const n = nv, m = ni, ox = OX, oz = OZ, g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(yield* copyOut(P, 3 * n, Float32Array), 3)); yield;
+  g.setAttribute('normal', new THREE.BufferAttribute(yield* copyOut(NR, 3 * n, Int8Array), 3, true));
+  g.setAttribute('color', new THREE.BufferAttribute(yield* copyOut(CL, 3 * n, Uint8Array), 3, true)); yield;
+  g.setAttribute('bAttr', new THREE.BufferAttribute(yield* copyOut(AT, 4 * n, Int16Array), 4, false)); yield;
+  g.setAttribute('bCode', new THREE.BufferAttribute(yield* copyOut(CD, 4 * n, Uint8Array), 4, false)); yield;
+  g.setIndex(new THREE.BufferAttribute(yield* copyOut(IX, m, n < 65536 ? Uint16Array : Uint32Array), 1));
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3((bb[0] + bb[2]) / 2 - ox, (bb[4] + bb[5]) / 2, (bb[1] + bb[3]) / 2 - oz),
+    Math.hypot(bb[2] - bb[0], bb[3] - bb[1], bb[5] - bb[4]) / 2);
   for (const k in g.attributes) g.attributes[k].onUpload(freeOnUpload);
   g.index.onUpload(freeOnUpload);
   const mesh = new THREE.Mesh(g, variant === 'small' ? MAT.small : MAT.big);
-  mesh.position.set(OX, 0, OZ);
-  mesh.castShadow = mesh.receiveShadow = true;
-  mesh.userData.center = new THREE.Vector3(OX, 0, OZ); mesh.userData.variant = variant; mesh.userData.half = half;
-  mesh.userData.tris = ni / 3;
+  mesh.position.set(ox, 0, oz);
+  mesh.castShadow = variant !== 'furn';   // (chimneys / units: too small to matter in the shadow maps)
+  mesh.receiveShadow = true;
+  mesh.userData.center = new THREE.Vector3(ox, 0, oz); mesh.userData.variant = variant; mesh.userData.half = half;
+  mesh.userData.tris = m / 3;
   mesh.visible = false;   // update() decides
+  return mesh;
+}
+function addMesh(mesh) {
   ctx.scene.add(mesh); meshes.push(mesh);
   ctx.perf?.preupload?.(mesh);   // built just ahead of its range: to the GPU now (budgeted), then the CPU copy goes
-  return mesh;
 }
 
 // ---------------------------------------------------------------- Bavarian rows (north of the core map): streamed per z12 tile
@@ -602,7 +737,7 @@ function writerMesh(variant, half) {
 // Work runs in update() with a per-frame budget (one job at a time: the geometry writer is shared with the core build,
 // which finishes first). Queries: ctx.buildings.query / topAt include loaded region tiles; regionTopAt / regionHit are used by
 // environment.js for collisions north of world.CORE_Z0.
-const REG = { tiles: new Map(), list: [], job: null, scanT: 0, budget: 3, stats: { loaded: 0, dropped: 0, cells: 0, cellsDropped: 0, resident: 0, tris: 0, ms: 0 } };   // stats.tris = resident building triangles (core + Bavaria)
+const REG = { tiles: new Map(), list: [], job: null, scanT: 0, budget: 3, stats: { loaded: 0, dropped: 0, cells: 0, cellsDropped: 0, resident: 0, tris: 0, furnTris: 0, ms: 0 } };   // stats.tris = resident building triangles (core + Bavaria) without the roof furniture (furnTris)
 let RW = null, RTILE = 0;
 function regionInit(world) {
   RW = world; RTILE = world.WM / world.NCX;
@@ -673,7 +808,7 @@ function* prepareTileJob(t, raw) {
   t.cells = [];
   for (let b = 0; b < 2; b++) for (let a = 0; a < 2; a++) {
     const x0 = t.x0 + a * h, z0 = t.z0 + b * h;
-    t.cells.push({ x0, z0, x1: x0 + h, z1: z0 + h, cx: x0 + h / 2, cz: z0 + h / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9 });
+    t.cells.push({ x0, z0, x1: x0 + h, z1: z0 + h, cx: x0 + h / 2, cz: z0 + h / 2, big: [], small: [], mesh: { near: null, small: null, far: null, furn: null }, d: 1e9 });
   }
   for (const bd of list) {
     const c = t.cells[(bd.cz >= t.z0 + h ? 2 : 0) + (bd.cx >= t.x0 + h ? 1 : 0)];
@@ -682,27 +817,38 @@ function* prepareTileJob(t, raw) {
   t.state = 3; REG.stats.loaded++;
 }
 function* cellJob(t, c, variant) {
-  const bs = variant === 'small' ? c.small : c.big;
+  const furn = variant === 'furn', bs = furn ? c.big.concat(c.small) : variant === 'small' ? c.small : c.big;
+  const bb = [Infinity, Infinity, -Infinity, -Infinity, Infinity, -Infinity];
   nv = ni = 0; OX = c.cx; OZ = c.cz; cur = {};
   for (let i = 0; i < bs.length; i++) {
-    const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh; emitBuilding(b, variant === 'far');
-    if ((i & 3) === 3) { yield; OX = c.cx; OZ = c.cz; }
+    const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh;
+    if (furn) emitFurniture(b); else emitBuilding(b, variant === 'far');
+    // bounds (+ overhang / furniture / the small set's sinking): the mesh's bounding sphere without a pass over the vertices
+    if (b.x0 < bb[0]) bb[0] = b.x0; if (b.z0 < bb[1]) bb[1] = b.z0; if (b.x1 > bb[2]) bb[2] = b.x1; if (b.z1 > bb[3]) bb[3] = b.z1;
+    if (b.base < bb[4]) bb[4] = b.base; if (b.top > bb[5]) bb[5] = b.top;
+    if ((i & (furn ? 15 : 3)) === (furn ? 15 : 3)) { yield; OX = c.cx; OZ = c.cz; }
   }
-  if (ni && t.state === 3) { c.mesh[variant] = writerMesh(variant, c.half ?? RTILE / 4); REG.stats.cells++; REG.stats.tris += ni / 3; REG.stats.resident++; }
-  else c.mesh[variant] = 'empty';
+  bb[0] -= 2; bb[1] -= 2; bb[2] += 2; bb[3] += 2; bb[4] -= 4; bb[5] += 4;
+  if (!ni || t.state !== 3) { c.mesh[variant] = 'empty'; return; }
+  const mesh = yield* writerMesh(variant, c.half ?? RTILE / 4, bb);
+  if (t.state !== 3) return;   // (tile dropped meanwhile)
+  addMesh(mesh); c.mesh[variant] = mesh;
+  REG.stats.cells++; REG.stats.resident++;
+  if (furn) REG.stats.furnTris += mesh.userData.tris; else REG.stats.tris += mesh.userData.tris;
 }
 function dropCellMesh(c, v) {
   const m = c.mesh[v]; c.mesh[v] = null;
   if (!m || m === 'empty') return;
   ctx.scene.remove(m); const i = meshes.indexOf(m); if (i >= 0) meshes.splice(i, 1);
-  REG.stats.tris -= m.userData.tris; m.geometry.dispose(); REG.stats.cellsDropped++; REG.stats.resident--;
+  if (v === 'furn') REG.stats.furnTris -= m.userData.tris; else REG.stats.tris -= m.userData.tris;
+  m.geometry.dispose(); REG.stats.cellsDropped++; REG.stats.resident--;
 }
 function dropTile(t) {
-  if (t.cells) for (const c of t.cells) for (const v of ['near', 'small', 'far']) dropCellMesh(c, v);
+  if (t.cells) for (const c of t.cells) for (const v of VARS) dropCellMesh(c, v);
   t.cells = null; t.list = null; t.index = null; t.state = 0; REG.stats.dropped++;
   if (REG.job?.t === t) REG.job = null;
 }
-const VARS = ['far', 'near', 'small'];
+const VARS = NO_FURNITURE ? ['far', 'near', 'small'] : ['far', 'near', 'small', 'furn'];
 const REGION_FAR = { low: 4500, medium: 6000, high: 9000 };
 const BUDGET_TRIS = { low: 1.5e6, medium: 3.5e6, high: 6e6 };
 function regionUpdate(dt, farR, nearR, sinkR) {
@@ -711,7 +857,7 @@ function regionUpdate(dt, farR, nearR, sinkR) {
   // Bavarian tiles (Munich: 30-40 k buildings per tile): far range capped (REGION_FAR) and a triangle budget for all built
   // building geometry (BUDGET_TRIS by quality): over it, far cells beyond 4 km are neither built nor kept
   const q = ctx.quality?.level || 'medium', budget = BUDGET_TRIS[q] || BUDGET_TRIS.medium, over = REG.stats.tris > budget * 0.85, overDrop = REG.stats.tris > budget;   // (hysteresis)
-  const Rc = { far: farR, near: nearR, small: sinkR }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR };
+  const Rc = { far: farR, near: nearR, small: sinkR, furn: FURN_R }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR, furn: FURN_R };
   if ((REG.scanT -= dt) <= 0 && !REG.job) {
     REG.scanT = 0.25;
     let best = null, bestP = Infinity;
@@ -724,9 +870,10 @@ function regionUpdate(dt, farR, nearR, sinkR) {
       for (const c of t.cells) {
         c.d = Math.min(rectDist(c, cam.x, cam.z), rectDist(c, ah.x, ah.z));
         for (const v of VARS) {
-          const lim = v === 'far' && over ? 4000 : R[v];
-          if (!c.mesh[v] && c.d < lim + 1500 && !(v === 'far' && over && c.d > 4000)) { const p = c.d - (v === 'far' ? 0 : 2000); if (p < bestP) { bestP = p; best = { t, c, v, kind: 'cell' }; } }
-          else if (c.mesh[v] && c.d > (v === 'far' && overDrop ? 5500 : R[v] + 4500)) dropCellMesh(c, v);
+          // (roof furniture: built only within FURN_R + 1 km, after the buildings themselves, dropped past FURN_R + 2.5 km)
+          const lim = v === 'far' && over ? 4000 : R[v], furn = v === 'furn';
+          if (!c.mesh[v] && c.d < lim + (furn ? 1000 : 1500) && !(v === 'far' && over && c.d > 4000)) { const p = c.d - (v === 'far' ? 0 : furn ? 1000 : 2000); if (p < bestP) { bestP = p; best = { t, c, v, kind: 'cell' }; } }
+          else if (c.mesh[v] && c.d > (v === 'far' && overDrop ? 5500 : R[v] + (furn ? 2500 : 4500))) dropCellMesh(c, v);
         }
       }
     }
@@ -791,7 +938,7 @@ async function buildStreamed(world) {
   for (const b of list) {
     const i = Math.floor((b.cx - world.X0) / CELL), j = Math.floor((b.cz - world.Z0) / CELL), k = i + 10000 * j;
     let c = cells.get(k);
-    if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9, half: CELL / 2 }); }
+    if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null, furn: null }, d: 1e9, half: CELL / 2 }); }
     (b.area < SMALL_AREA && b.h < 13 && b.type !== 4 ? c.small : c.big).push(b);
   }
   REG.core = { key: 'core', core: true, state: 3, cells: [...cells.values()], x0: world.X0, x1: world.X1, z0: world.CORE_Z0, z1: world.Z1, d: 0 };
@@ -852,9 +999,38 @@ function styleAll(list) {
   }
 }
 
+// Photo-sampled roof colours (flags bit 6) are hazy, low-chroma medians: muddy brown-greys, a lilac / blue cast on grey
+// roofs, green where a tree overhangs the roof. Mapped onto real roofing materials, keeping the sampled brightness and
+// part of the hue: warm -> clay (terracotta / red-brown / brown by brightness), cool / purple / neutral -> anthracite /
+// concrete grey (tint removed), green -> sedum on flat roofs, dark brown-grey on pitched ones. Tagged colours stay as tagged.
+const CLAY = [[150, 82, 62], [132, 72, 56], [112, 68, 54], [92, 64, 54]];
+function roofMaterial(c, roof, id) {
+  const r = c[0] / 255, g = c[1] / 255, bl = c[2] / 255, mx = Math.max(r, g, bl), mn = Math.min(r, g, bl), ch = mx - mn;
+  const L = 0.299 * r + 0.587 * g + 0.114 * bl;
+  let h = 0;
+  if (ch > 1e-3) h = mx === r ? ((g - bl) / ch + 6) % 6 : mx === g ? (bl - r) / ch + 2 : (r - g) / ch + 4;
+  h *= 60;
+  const j = hash(id * 5 + 11);
+  const lum = Math.min(0.62, L * 0.92);
+  const warm = (h < 48 || h > 340) && ch > 0.05 && roof !== 0;
+  const green = h >= 60 && h < 170 && ch > 0.04;
+  if (warm) {   // clay: brighter samples -> orange terracotta, darker -> brown; blend by how clearly warm the sample is
+    const t = Math.min(1, (ch - 0.05) / 0.1), k = lum > 0.47 ? 0 : lum > 0.38 ? 1 : lum > 0.3 ? 2 : 3;
+    const m = CLAY[Math.min(3, k + (j < 0.25 ? 1 : 0))], s = lum / (0.299 * m[0] / 255 + 0.587 * m[1] / 255 + 0.114 * m[2] / 255);
+    const tgt = m.map(v => v * Math.min(1.15, Math.max(0.75, s)));
+    const grey = 255 * lum, w = 0.35 + 0.45 * t;
+    return tgt.map((v, i) => Math.round(Math.min(235, v * w + (i === 0 ? grey * 1.06 : i === 1 ? grey * 0.97 : grey * 0.9) * (1 - w))));
+  }
+  if (green && roof === 0) return [Math.round(255 * lum * 0.92), Math.round(255 * lum * 1.08), Math.round(255 * lum * 0.7)];   // sedum
+  // greys: anthracite slate / concrete tiles / gravel and membranes on flat roofs (a whisper of warmth, no blue / lilac)
+  const v = 255 * (roof === 0 ? Math.max(0.3, Math.min(0.58, lum)) : Math.max(0.16, lum * (j < 0.4 ? 0.62 : 0.85)));
+  const warmth = green ? 0.03 : j < 0.3 ? 0.05 : 0.02;   // (a canopy over a pitched roof: brown-grey)
+  return [Math.round(v * (1 + warmth)), Math.round(v), Math.round(v * (1 - 1.6 * warmth))];
+}
 function roofColours(list) {
   for (const b of list) {
     let c = b.rc;     // tagged or photo-sampled (tools/encode_buildings.py)
+    if (c && (b.flags & 64)) c = roofMaterial(c, b.roof, b.id);
     if (b.flags & 8 && !(b.flags & 2)) c = hash(b.id) < 0.5 ? [92, 140, 118] : [62, 60, 64];   // copper / slate spires
     if (!c) c = b.roof === 0 ? [128, 126, 122] : [[120, 72, 58], [110, 108, 106], [140, 84, 62], [84, 80, 80]][Math.floor(hash(b.id * 3 + 2) * 4)];
     b.roofCol = c.map(v => Math.round(s2l(v) * 255));
@@ -897,9 +1073,9 @@ export function update(dt, now) {
     const dx = Math.max(0, Math.abs(c.x - cam.position.x) - hs), dz = Math.max(0, Math.abs(c.z - cam.position.z) - hs);
     const d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
     const v = m.userData.variant;
-    m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : d >= nearR && d < farR;
+    m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : v === 'furn' ? d < FURN_R : d >= nearR && d < farR;
     // upload the cell's geometry one cell before it can become visible (perf.js budgets the bytes per frame), not in the
     // frame it first enters the view (turning towards a new town = 10+ MB of buffers in one frame)
-    if (!m.userData.pre && d < (v === 'small' ? sinkR : v === 'near' ? nearR : farR) + CELL) { m.userData.pre = true; ctx.perf?.preupload?.(m); }
+    if (!m.userData.pre && d < (v === 'small' ? sinkR : v === 'near' ? nearR : v === 'furn' ? FURN_R : farR) + CELL) { m.userData.pre = true; ctx.perf?.preupload?.(m); }
   }
 }

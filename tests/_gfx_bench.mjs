@@ -1,6 +1,10 @@
 // GPU cost attribution (headless Chrome, GPU): from a fixed low camera over the Inn valley, renders the full frame
 // (ctx.render) N times back-to-back with a sync and reports ms/frame, then the same with one feature switched off.
 // node tests/_gfx_bench.mjs <q> [extra url params]
+// env: TJ_CAMS=valley,absam,munich (default valley,absam; munich waits for the Bavarian building / terrain streaming and
+//      reports the building job's per-frame ms while it streams: regMs max / frames > 6 ms), TJ_PORT (default 8766)
+// extra 'ab=1': dynamic-resolution A/B at renderScale 0.5 (scene-target scissor on / off: clear + MSAA resolve)
+// extra 'bld=1': building breakdown (variants incl. 'furn' = chimneys / rooftop units, materials, shadow casting)
 import puppeteer from 'puppeteer-core';
 const [Q = 'medium', EXTRA = ''] = process.argv.slice(2);
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -14,10 +18,11 @@ try {
   await page.setCacheEnabled(false);   // never a stale src/*.js from the persistent profile
   page.on('pageerror', e => console.log('pageerror', String(e).slice(0, 300)));
   page.on('console', m => { if (m.type() === 'error' || m.type() === 'warning') console.log('console.' + m.type(), m.text().slice(0, 400)); });
-  await page.goto(`http://127.0.0.1:8766/?q=${Q}&hud=0${EXTRA ? '&' + EXTRA : ''}`, { waitUntil: 'load', timeout: 180000 });
+  await page.goto(`http://127.0.0.1:${process.env.TJ_PORT || 8766}/?q=${Q}&hud=0${EXTRA ? '&' + EXTRA : ''}`, { waitUntil: 'load', timeout: 180000 });
   await page.waitForFunction(() => window.__tj && window.__tj.deferredReady, { timeout: 180000, polling: 250 });
   await page.click('#btnFree');
-  const CAMS = { valley: [47.27, 11.42, 170, 70, -4], absam: [47.285, 11.49, 760, 20, -14] };
+  const ALL = { valley: [47.27, 11.42, 170, 70, -4], absam: [47.285, 11.49, 760, 20, -14], munich: [48.1374, 11.5755, 260, 200, -12] };
+  const CAMS = Object.fromEntries((process.env.TJ_CAMS || 'valley,absam').split(',').map(k => [k, ALL[k]]));
   for (const [cn, c] of Object.entries(CAMS)) {
     await page.evaluate(c => {
       const T = window.__tj, [lat, lon, agl, hdg, pitch] = c, w = T.world.ll2world(lat, lon), D = Math.PI / 180, p = T.plane;
@@ -28,6 +33,17 @@ try {
       if (!window.__r0) { window.__r0 = T.render; T.render = () => { window.__cam(); window.__r0(); }; }
     }, c);
     await sleep(8000);
+    if (cn === 'munich') {   // far from the start: wait until the building / terrain streaming has settled
+      await page.evaluate(() => { const R = window.__tj.buildings?.region, S = window.__regMs = { max: 0, over6: 0, n: 0 };
+        const f = () => { const ms = R?.stats.ms || 0; S.max = Math.max(S.max, ms); if (ms > 6) S.over6++; S.n++; if (!S.stop) requestAnimationFrame(f); }; f(); });
+      for (let i = 0, calm = 0; i < 120 && calm < 4; i++) {
+        await sleep(1000);
+        const busy = await page.evaluate(() => { const R = window.__tj.buildings?.region; return !!R?.job || R?.list?.some(t => t.state === 1 || t.state === 2); });
+        calm = busy ? 0 : calm + 1;
+      }
+      await sleep(3000);
+      console.log(Q, cn, 'regMs', await page.evaluate(() => { const S = window.__regMs; S.stop = true; return JSON.stringify({ max: +S.max.toFixed(1), over6: S.over6, frames: S.n }); }));
+    }
     const res = await page.evaluate(async () => {
       const T = window.__tj, R = T.renderer, gl = R.getContext(), px = new Uint8Array(4), q = T.quality;
       const sync = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
@@ -52,21 +68,38 @@ try {
       const sz = R.getSize(new T.THREE.Vector2()), pr = R.getPixelRatio();
       T.perf.renderScale = 0.5; out.halfRes = bench(); T.perf.renderScale = 1;
       out.again = bench();
+      { // sky A/B: after the opaque geometry with depth test (current) vs first, full screen, no depth test (old)
+        let sky = null; T.scene.traverse(o => { if (o.isMesh && o.material?.uniforms?.wxFog && o.geometry?.parameters?.radius >= 1e4) sky = o; });
+        if (sky) { const ro = sky.renderOrder;
+          for (let k = 0; k < 2; k++) {
+            sky.renderOrder = -10; sky.material.depthTest = false; bench(3); out.skyFirst = Math.min(out.skyFirst ?? 1e9, bench(24));
+            sky.renderOrder = ro; sky.material.depthTest = true; bench(3); out.skyLast = Math.min(out.skyLast ?? 1e9, bench(24)); } }
+      }
+      if (location.search.includes('ab=1')) {   // dynamic resolution at 0.5: scissor A/B
+        const P = T.post, set = sc => { P.opt.scissor = sc; P.applyScale(P.scale, true); };
+        T.perf.renderScale = 0.5;
+        for (let k = 0; k < 2; k++) for (const [n, sc] of [['rs05', true], ['rs05_noScissor', false]]) {
+          set(sc); bench(4); const v = bench(24); out[n] = Math.min(out[n] ?? 1e9, v); }
+        set(true); T.perf.renderScale = 1;
+        out.msaa = P.sceneRT.samples;
+      }
       if (location.search.includes('bld=1')) {
         const B = []; T.scene.traverse(o => { if (isBld(o)) B.push(o); });
         const vis = v => B.filter(o => o.visible && o.userData.variant === v);
-        out.bldVisible = ['near', 'small', 'far'].map(v => v + ':' + vis(v).length + '/' + Math.round(vis(v).reduce((s, o) => s + o.geometry.index.count / 3, 0) / 1000) + 'k');
-        for (const v of ['near', 'small', 'far']) { u = hide(o => isBld(o) && o.userData.variant === v); out['no_' + v] = bench(); u(); }
+        out.bldVisible = ['near', 'small', 'far', 'furn'].map(v => v + ':' + vis(v).length + '/' + Math.round(vis(v).reduce((s, o) => s + o.geometry.index.count / 3, 0) / 1000) + 'k');
+        out.bldTris = T.buildings?.region?.stats && { tris: T.buildings.region.stats.tris, furnTris: T.buildings.region.stats.furnTris };
+        for (const v of ['near', 'small', 'far', 'furn']) { u = hide(o => isBld(o) && o.userData.variant === v); out['no_' + v] = bench(); u(); }
         const basic = new T.THREE.MeshBasicMaterial({ color: 0x888888 }), saved = B.map(o => o.material);
         B.forEach(o => o.material = basic); out.bldBasicMat = bench(); B.forEach((o, i) => o.material = saved[i]);
         const tryMat = (name, m) => { B.forEach(o => o.material = m); bench(3); out[name] = bench(); B.forEach((o, i) => o.material = saved[i]); };
         tryMat('bldStdPlain', new T.THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 }));
         tryMat('bldLambert', new T.THREE.MeshLambertMaterial({ vertexColors: true }));
         tryMat('bldBasicVC', new T.THREE.MeshBasicMaterial({ vertexColors: true }));
-        { const m0 = saved.find(m => m.customProgramCacheKey().endsWith('v2')), mx = m0.clone(); const ob = m0.onBeforeCompile;
+        const bldMat = () => saved.find(m => /^tirol-buildings-v\d+$/.test(m.customProgramCacheKey()));
+        { const m0 = bldMat(), mx = m0.clone(); const ob = m0.onBeforeCompile;
           mx.onBeforeCompile = (sh, r) => { ob(sh, r); sh.fragmentShader = sh.fragmentShader.replace('#include <envmap_physical_pars_fragment>', '').replace('#include <lights_fragment_maps>', ''); };
           mx.customProgramCacheKey = () => 'xx-noenv'; tryMat('bldNoEnv', mx); }
-        { const m0 = saved.find(m => m.customProgramCacheKey().endsWith('v2')), mx = m0.clone(); const ob = m0.onBeforeCompile;
+        { const m0 = bldMat(), mx = m0.clone(); const ob = m0.onBeforeCompile;
           mx.onBeforeCompile = (sh, r) => { ob(sh, r); sh.fragmentShader = sh.fragmentShader.replace(/if \(part < 0\.5\) \{/, 'if (part < 0.5 && detail > 0.0) {'); };
           mx.customProgramCacheKey = () => 'xx-branch'; tryMat('bldBranch', mx); }
         B.forEach(o => o.castShadow = false); T.shadows.scan(); out.bldNoCast = bench(); B.forEach(o => o.castShadow = true); T.shadows.scan();

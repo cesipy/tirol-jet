@@ -169,11 +169,11 @@ uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNi
 uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto;
 varying vec2 vUv;
 float disc(vec2 p, float r, float soft) { return 1.0 - smoothstep(r * (1.0 - soft), r, length(p)); }
-vec3 RRTAndODTFit(vec3 v) { vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }
+vec3 rrtOdtFit(vec3 v) { vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }
 vec3 aces(vec3 c) {
   const mat3 I = mat3(vec3(0.59719, 0.07600, 0.02840), vec3(0.35458, 0.90834, 0.13383), vec3(0.04823, 0.01566, 0.83777));
   const mat3 O = mat3(vec3(1.60475, -0.10208, -0.00327), vec3(-0.53108, 1.10813, -0.07276), vec3(-0.07367, -0.00605, 1.07602));
-  return clamp(O * RRTAndODTFit(I * (c / 0.6)), 0.0, 1.0);
+  return clamp(O * rrtOdtFit(I * (c / 0.6)), 0.0, 1.0);
 }
 vec3 srgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c)); }
 // AO: joint-bilateral upsample of the half-res buffer (taps whose depth differs > ~3 % are ignored -> no halos)
@@ -275,6 +275,12 @@ export class PostPipeline {
     this.fxaa.vertexShader = FXAAShader.vertexShader;
     this.smaa = null;
     this.stats = { passes: 0 };
+    // dynamic resolution: the scene / cloud targets get a scissor = the drawn sub-rectangle (applyScale). It bounds the
+    // clear and, because three.js resolves MSAA (blitFramebuffer over the full size) while the target's scissor is still
+    // set and GLES3 clips blits to the scissor, the 4x colour + depth resolve too. Measured (M1 Pro, q=high, scale 0.5,
+    // 2880x1800): 15.6 / 14.6 ms with the scissor vs 16.4 / 15.2 without (Absam / Munich); a blitFramebuffer patch that
+    // clipped the resolve explicitly gained nothing on top of it and was removed. q=medium (no MSAA): no difference.
+    this.opt = { scissor: true };   // (tests/_gfx_bench.mjs ab=1 toggles it)
     this.configure(ctx.quality || {});
   }
   // quality -> features (live)
@@ -314,7 +320,8 @@ export class PostPipeline {
     this.asw = Math.max(1, Math.round(aw * s)); this.ash = Math.max(1, Math.round(ah * s));
     this.uv.set(this.sw / w, this.sh / h); this.uvMax.set((this.sw - 0.5) / w, (this.sh - 0.5) / h);
     this.aoUV.set(this.asw / aw, this.ash / ah); this.aoUVMax.set((this.asw - 0.5) / aw, (this.ash - 0.5) / ah);
-    for (const rt of [this.sceneRT, this.pingRT]) rt.viewport.set(0, 0, this.sw, this.sh);
+    // (scissor too: clear + MSAA resolve of only the drawn part, see the constructor)
+    for (const rt of [this.sceneRT, this.pingRT]) { rt.viewport.set(0, 0, this.sw, this.sh); rt.scissor.set(0, 0, this.sw, this.sh); rt.scissorTest = s < 1 && this.opt.scissor; }
     for (const rt of [this.aoRT, this.aoRT2]) rt.viewport.set(0, 0, this.asw, this.ash);
     this.aoMat.uniforms.uTexel.value.set(1 / this.sw, 1 / this.sh);   // one scene pixel in view uv
     this.clouds?.setView?.(this.uv, this.uvMax, s);

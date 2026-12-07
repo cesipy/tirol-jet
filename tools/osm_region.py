@@ -6,7 +6,7 @@ pass over each extract (Overpass is too slow / at capacity for the 46 x 126 km m
              download.geofabrik.de/europe/germany/bayern/oberbayern-latest.osm.pbf)
 
 Writes into tools/.cache/:
-  region_buildings.json  building outer rings north of the core map (y < mapframe.CORE_Y0)  -> encode_buildings.py --region
+  region_buildings.json  building outer rings (+ "holes": inner rings / courtyards) north of the core map (y < mapframe.CORE_Y0)  -> encode_buildings.py --region
   water.json             water areas (ways + assembled multipolygons as relations with outer/inner member rings),
                          river/stream/canal centrelines, bridges                         -> build_water.py
   roads.json             highways / railways / aerialways                                -> encode_roads.py, build_rail.py
@@ -80,6 +80,8 @@ def run(path):
                     if c[0] <= CORE_N or not inside(*c): continue   # core map: data/buildings.js (with laser heights)
                     oid_k = o.orig_id() if o.from_way() else f"r{o.orig_id()}_{k}"
                     out["bld"][oid_k] = {"type": "way", "id": oid_k, "tags": t, "geometry": [{"lat": a, "lon": b} for a, b in og]}
+                    if inner:   # courtyards of multipolygon buildings (encode_buildings.py: walls facing in, roof around them)
+                        out["bld"][oid_k]["holes"] = [[{"lat": a, "lon": b} for a, b in ig] for ig in inner]
                     nb += 1
             if wat:
                 mem = []

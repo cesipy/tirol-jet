@@ -13,6 +13,8 @@
 // and rooftop units (emitBox, ~10 tris each) live in their own per-cell 'furn' mesh: only within FURN_R (1.2 km), no shadow
 // casting, counted apart from the triangle budget (REG.stats.furnTris); the shader adds doors, base course, cornice,
 // weathering (broad noise per vertex), per-tile variation, cladding ribs + roller doors on halls.
+// Bavaria (data/bld, TJB2): footprints may have courtyards (inner rings); inside the LoD2 coverage the buildings carry the
+// real roof surfaces of the Bavarian LoD2 models (emitLod2: surfaces + walls under the roof edges the encoder kept).
 // Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots; the sky dome is placed before
 // this camera jump, so far from the start it shows black) · ?furn=0 = no chimneys / rooftop units.
 import { ctx, THREE, DEG } from './ctx.js';
@@ -151,6 +153,27 @@ function prepare(b, world) {
   A /= 2; cx /= n; cz /= n;
   if (Math.abs(A) < 5) return false;
   if (A > 0) for (let i = 0, j = n - 1; i < j; i++, j--) { const tx = R[2 * i], tz = R[2 * i + 1]; R[2 * i] = R[2 * j]; R[2 * i + 1] = R[2 * j + 1]; R[2 * j] = tx; R[2 * j + 1] = tz; }
+  // inner rings (courtyards): cleaned like the outer ring and oriented the other way round (signed area > 0), so the same
+  // outward rule (-dz, dx) makes their walls face into the courtyard
+  let holeA = 0;
+  if (b.holes) {
+    const HS = [];
+    for (const src of b.holes) {
+      const H = [];
+      for (let i = 0; i < src.length / 2; i++) {
+        const x = src[2 * i], z = src[2 * i + 1], m = H.length;
+        if (m && Math.abs(H[m - 2] - x) < 0.05 && Math.abs(H[m - 1] - z) < 0.05) continue;
+        H.push(x, z);
+      }
+      while (H.length >= 6 && Math.abs(H[0] - H[H.length - 2]) < 0.05 && Math.abs(H[1] - H[H.length - 1]) < 0.05) H.length -= 2;
+      const m = H.length / 2; if (m < 3) continue;
+      let a = 0; for (let i = 0; i < m; i++) { const j = (i + 1) % m; a += H[2 * i] * H[2 * j + 1] - H[2 * j] * H[2 * i + 1]; }
+      if (Math.abs(a / 2) < 1) continue;
+      if (a < 0) for (let i = 0, j = m - 1; i < j; i++, j--) { const tx = H[2 * i], tz = H[2 * i + 1]; H[2 * i] = H[2 * j]; H[2 * i + 1] = H[2 * j + 1]; H[2 * j] = tx; H[2 * j + 1] = tz; }
+      holeA += Math.abs(a / 2); HS.push(Float64Array.from(H));
+    }
+    b.holes = HS.length ? HS : null;
+  }
   const loc = new Float64Array(2 * n);
   for (let i = 0; i < n; i++) { loc[2 * i] = R[2 * i] - cx; loc[2 * i + 1] = R[2 * i + 1] - cz; }
   // oriented bounding box (min area over edge directions)
@@ -176,17 +199,100 @@ function prepare(b, world) {
   let gmin = 1e9, gsum = 0;
   for (let i = 0; i < n; i++) { const g = TH(R[2 * i], R[2 * i + 1]); gmin = Math.min(gmin, g); gsum += g; }
   const gc = TH(cx, cz); gmin = Math.min(gmin, gc);
-  b.cx = cx; b.cz = cz; b.n = n; b.area = Math.abs(A);   // (b.loc = ring relative to the centroid: made when emitted, see locOf)
+  b.cx = cx; b.cz = cz; b.n = n; b.area = Math.max(1, Math.abs(A) - holeA);   // (b.loc = ring relative to the centroid: made when emitted, see locOf)
   b.obb = { ux, uz, hl, hw, ocx, ocz };
   b.g0 = (gsum + gc) / (n + 1); b.base = gmin - 1.0;
   b.world = R;
+  // LoD2 roof surfaces: vertices relative to the centroid (float32 stays exact to < 1 mm)
+  if (b.rv) {
+    const V = b.rv, dx = b.rox - cx, dz = b.roz - cz;
+    for (let i = 0; i < V.length; i += 3) { V[i] += dx; V[i + 1] += dz; }
+    b.rox = b.roz = undefined;
+  }
   // legacy data without ext: infer roof
   if (b.roof < 0) {
     b.roof = (b.type === 0 || b.type === 3 || b.type === 4 || (b.type === 5 && b.area > 15)) && b.area < 1500 ? 1 : 0;
     b.eave = b.roof ? Math.max(2, b.h - Math.min(0.5 * hw, b.h * 0.4)) : b.h;
   }
+  // a parametric (OBB) roof over a courtyard would be wrong: flat at mid-roof height instead (LoD2 has the real surfaces)
+  if (b.holes && !b.rv && b.roof !== 0) { b.h = b.eave + 0.5 * (b.h - b.eave); b.roof = 0; }
   if (b.roof === 0) b.eave = b.h;
   return true;
+}
+
+// LoD2 buildings stand on their LoD2 ground height (DGM, metres a.s.l.) plus a smooth local offset to the game terrain
+// (mean of terrain - LoD2 ground per 200 m cell, 3 x 3 cells, bilinear between cell centres): neighbours keep their exact
+// relative heights, so the walls the encoder dropped as hidden between them stay hidden.
+function lod2Ground(list) {
+  const G = 200, S = new Map(), key = (i, j) => i * 100003 + j;
+  for (const b of list) if (b.gasl !== undefined) {
+    const k = key(Math.floor(b.cx / G), Math.floor(b.cz / G)); let c = S.get(k); if (!c) S.set(k, c = [0, 0]);
+    c[0] += b.g0 - b.gasl; c[1]++;
+  }
+  const mean = new Map(), at = (i, j) => {
+    const k = key(i, j); let v = mean.get(k);
+    if (v === undefined) { let s = 0, n = 0; for (let a = -1; a <= 1; a++) for (let c = -1; c <= 1; c++) { const e = S.get(key(i + a, j + c)); if (e) { s += e[0]; n += e[1]; } } mean.set(k, v = n ? s / n : NaN); }
+    return v;
+  };
+  for (const b of list) if (b.gasl !== undefined) {
+    const fx = b.cx / G - 0.5, fz = b.cz / G - 0.5, i = Math.floor(fx), j = Math.floor(fz), a = fx - i, c = fz - j;
+    let s = 0, w = 0;
+    for (const [di, dj, wt] of [[0, 0, (1 - a) * (1 - c)], [1, 0, a * (1 - c)], [0, 1, (1 - a) * c], [1, 1, a * c]]) { const v = at(i + di, j + dj); if (v === v) { s += v * wt; w += wt; } }
+    if (!w) continue;
+    const g = b.gasl + s / w;
+    b.base = Math.min(b.base, g - 0.5); b.g0 = g;
+  }
+}
+
+// footprint test with courtyards
+function inFoot(b, x, z) {
+  if (!inPoly(b.pts, x, z)) return false;
+  if (b.holes) for (const H of b.holes) if (inPoly(H, x, z)) return false;
+  return true;
+}
+// LoD2 roof polygons of a record, unpacked (only while emitting / for collision queries):
+// [{ rings: [vertex indices], codes: [wall code per edge i -> i+1], n: [nx, ny, nz] (up), y0 (lowest vertex) }]
+function roofPolys(b) {
+  const L = b.rp, V = b.rv, out = [];
+  let o = 1;
+  for (let p = 0; p < L[0]; p++) {
+    const nr = L[o++], rings = [], codes = [];
+    for (let r = 0; r < nr; r++) { const k = L[o++]; rings.push(L.subarray(o, o + k)); codes.push(L.subarray(o + k, o + 2 * k)); o += 2 * k; }
+    // Newell normal of the outer ring (3D), facing up
+    const R = rings[0]; let nx = 0, ny = 0, nz = 0, y0 = 1e9;
+    for (let i = 0; i < R.length; i++) {
+      const a = 3 * R[i], c = 3 * R[(i + 1) % R.length];
+      const ax = V[a], az = V[a + 1], ay = V[a + 2], cx = V[c], cz = V[c + 1], cy = V[c + 2];
+      nx += (ay - cy) * (az + cz); ny += (az - cz) * (ax + cx); nz += (ax - cx) * (ay + cy);
+      if (ay < y0) y0 = ay;
+    }
+    const l = Math.hypot(nx, ny, nz) || 1; nx /= l; ny /= l; nz /= l;
+    if (ny < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    out.push({ rings, codes, n: [nx, ny, nz], y0 });
+  }
+  return out;
+}
+// roof height (above the building's ground) at local (x, z) from the LoD2 surfaces: highest surface containing the point
+function roofY(b, polys, x, z) {
+  const V = b.rv; let best = -Infinity;
+  for (const q of polys) {
+    if (q.n[1] < 0.08) continue;
+    const R = q.rings[0]; let c = false;
+    for (let i = 0, j = R.length - 1; i < R.length; j = i++) {
+      const xi = V[3 * R[i]], zi = V[3 * R[i] + 1], xj = V[3 * R[j]], zj = V[3 * R[j] + 1];
+      if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) c = !c;
+    }
+    if (!c) continue;
+    const p0 = 3 * R[0], y = V[p0 + 2] - (q.n[0] * (x - V[p0]) + q.n[2] * (z - V[p0 + 1])) / q.n[1];
+    if (y > best) best = y;
+  }
+  return best;
+}
+// world y of the roof at (x, z) for collisions: LoD2 surfaces where present (a tower does not lift the whole block)
+function topOf(b, x, z) {
+  if (!b.rv) return b.top;
+  const y = roofY(b, b._rpoly ||= roofPolys(b), x - b.cx, z - b.cz);
+  return y > -Infinity ? b.g0 + y : b.g0 + b.eave;
 }
 
 // ring relative to the centroid (only needed while emitting: not kept per record -> less memory with 100 k+ records)
@@ -196,6 +302,16 @@ function locOf(b) {
   if (_loc.length < 2 * n) _loc = new Float64Array(4 * n);
   for (let i = 0; i < n; i++) { _loc[2 * i] = R[2 * i] - b.cx; _loc[2 * i + 1] = R[2 * i + 1] - b.cz; }
   return _loc;
+}
+function holesLoc(b) {
+  return b.holes ? b.holes.map(H => { const o = new Float64Array(H.length); for (let i = 0; i < H.length; i += 2) { o[i] = H[i] - b.cx; o[i + 1] = H[i + 1] - b.cz; } return o; }) : null;
+}
+// triangulate a flat polygon with holes (flat x/z arrays) -> indices into [contour, ...holes]
+function triangulateHoles(C, Hs) {
+  const v2 = P => { const a = []; for (let i = 0; i < P.length; i += 2) a.push(new THREE.Vector2(P[i], P[i + 1])); return a; };
+  const idx = [];
+  for (const f of THREE.ShapeUtils.triangulateShape(v2(C), Hs.map(v2))) idx.push(f[0], f[1], f[2]);
+  return idx;
 }
 function roofSides(b, eaveY) {
   const { ux, uz, hl, hw, ocx, ocz } = b.obb, rh = Math.max(0, b.h - b.eave), S = [];
@@ -261,8 +377,11 @@ function emitBuilding(b, simple = false) {
   cur.part = pitched ? 8 : 0; cur.col = b.wallCol;
   const ring = [];   // augmented ring for the roof outline: [x, z, ...]
   const ts = [];
-  for (let i = 0; i < n; i++) {
-    const j = (i + 1) % n, x0 = L0[2 * i], z0 = L0[2 * i + 1], x1 = L0[2 * j], z1 = L0[2 * j + 1];
+  const HL = holesLoc(b);   // courtyards: walls facing inwards (rings oriented by prepare()), roof triangulated around them
+  for (let r = -1; r < (HL ? HL.length : 0); r++) {
+  const LR = r < 0 ? L0 : HL[r], nr = r < 0 ? n : LR.length / 2;
+  for (let i = 0; i < nr; i++) {
+    const j = (i + 1) % nr, x0 = LR[2 * i], z0 = LR[2 * i + 1], x1 = LR[2 * j], z1 = LR[2 * j + 1];
     const dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz);
     if (L < 0.05) continue;
     const nx = -dz / L, nz = dx / L;
@@ -279,7 +398,7 @@ function emitBuilding(b, simple = false) {
     for (let k = 0; k < ts.length - 1; k++) {
       const ta = ts[k], tb = ts[k + 1];
       const ax = x0 + dx * ta, az = z0 + dz * ta, bx = x0 + dx * tb, bz = z0 + dz * tb;
-      ring.push(ax, az);
+      if (r < 0) ring.push(ax, az);
       const ya = hf(ax, az), yb = hf(bx, bz);
       grow(4, 6);
       const v0 = vtx(ax + cx, base, az + cz, nx, 0, nz, ta * L, L), v1 = vtx(bx + cx, base, bz + cz, nx, 0, nz, tb * L, L);
@@ -287,7 +406,23 @@ function emitBuilding(b, simple = false) {
       IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
     }
   }
+  }
   const m = ring.length / 2; if (m < 3) return;
+  if (HL && !pitched) {   // flat roof (or far box) with courtyards
+    cur.part = 1; cur.col = b.roofCol;
+    const tri = triangulateHoles(ring, HL); if (!tri.length) return;
+    const k0 = nv, all = [ring, ...HL]; let cnt = 0; for (const R of all) cnt += R.length / 2;
+    grow(cnt, tri.length);
+    for (const R of all) for (let i = 0; i < R.length; i += 2) vtx(R[i] + cx, topY, R[i + 1] + cz, 0, 1, 0, 0, 0);
+    const F = [].concat(...all.map(R => Array.from(R)));
+    for (let i = 0; i < tri.length; i += 3) {
+      let a = tri[i], c = tri[i + 1], d = tri[i + 2];
+      const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
+      if (cr > 0) { const t = c; c = d; d = t; }
+      IX[ni++] = k0 + a; IX[ni++] = k0 + c; IX[ni++] = k0 + d;
+    }
+    return;
+  }
   // ---- overhang ring (miter offset)
   let outline = ring;
   const ov = pitched ? Math.min(b.overhang, b.obb.hw * 0.3) : 0;
@@ -351,21 +486,80 @@ function emitBuilding(b, simple = false) {
   }
 }
 
+// LoD2 building (near / small variants): the real roof surfaces, triangulated as they are (with holes), and walls derived
+// from them: roof edges not shared by two roof polygons of the building are extruded downwards (outer walls, gable ends,
+// steps between roof parts) unless the encoder found them hidden (party walls inside a block, T-junctions). Courtyards come
+// with the roof holes / outlines. No overhang (the LoD2 roofs end at the footprint).
+function emitLod2(b) {
+  const V = b.rv, cx = b.cx, cz = b.cz, g0 = b.g0, base = b.base, polys = roofPolys(b);
+  cur.g0 = g0;
+  // ---- roof surfaces
+  cur.col = b.roofCol;
+  for (const q of polys) {
+    const [nx, ny, nz] = q.n; if (ny < 0.08) continue;   // (vertical pieces: covered by the derived walls)
+    cur.part = ny < 0.985 ? 9 : 1; cur.eaveY = g0 + q.y0;
+    const C = [], Hs = [];
+    for (let r = 0; r < q.rings.length; r++) {
+      const R = q.rings[r], F = new Float64Array(2 * R.length);
+      for (let i = 0; i < R.length; i++) { F[2 * i] = V[3 * R[i]]; F[2 * i + 1] = V[3 * R[i] + 1]; }
+      if (r === 0) C.push(F); else Hs.push(F);
+    }
+    const tri = Hs.length ? triangulateHoles(C[0], Hs) : triangulate(C[0]); if (!tri.length) continue;
+    const idx = [].concat(...q.rings.map(R => Array.from(R))), F = [].concat(...[C[0], ...Hs].map(a => Array.from(a)));
+    const k0 = nv; grow(idx.length, tri.length);
+    for (const i of idx) vtx(V[3 * i] + cx, g0 + V[3 * i + 2], V[3 * i + 1] + cz, nx, ny, nz, 0, 0);
+    for (let i = 0; i < tri.length; i += 3) {
+      let a = tri[i], c = tri[i + 1], d = tri[i + 2];
+      const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
+      if (cr > 0) { const t = c; c = d; d = t; }   // face up
+      IX[ni++] = k0 + a; IX[ni++] = k0 + c; IX[ni++] = k0 + d;
+    }
+  }
+  // ---- walls under the boundary edges of the roof surface set that need one (codes from the encoder: 0 hidden by a
+  // neighbour / another part of the roof, 1 down to the ground, 2 down to this building's own lower roof part)
+  cur.part = 0; cur.col = b.wallCol;
+  for (const q of polys) {
+    if (q.n[1] < 0.08) continue;
+    for (let r = 0; r < q.rings.length; r++) {
+      const R = q.rings[r], W = q.codes[r], m = R.length;
+      let A = 0; for (let i = 0; i < m; i++) { const a = 3 * R[i], c = 3 * R[(i + 1) % m]; A += V[a] * V[c + 1] - V[c] * V[a + 1]; }
+      const flip = (A > 0) === (r === 0);   // walk each boundary edge so that (-dz, dx) points away from the roof surface
+      for (let i = 0; i < m; i++) {
+        const code = W[i]; if (!code) continue;
+        let a = R[i], c = R[(i + 1) % m];
+        if (flip) { const t = a; a = c; c = t; }
+        const x0 = V[3 * a], z0 = V[3 * a + 1], y0 = g0 + V[3 * a + 2], x1 = V[3 * c], z1 = V[3 * c + 1], y1 = g0 + V[3 * c + 2];
+        const dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz);
+        if (L < 0.05) continue;
+        const nx = -dz / L, nz = dx / L;
+        let bot = base;
+        if (code === 2) { const y = roofY(b, polys, x0 + dx * 0.5 + nx * 0.3, z0 + dz * 0.5 + nz * 0.3); if (y > -Infinity) bot = Math.max(base, Math.min(g0 + y - 0.3, Math.min(y0, y1) - 0.2)); }
+        cur.eaveY = Math.min(y0, y1);
+        grow(4, 6);
+        const v0 = vtx(x0 + cx, bot, z0 + cz, nx, 0, nz, 0, L), v1 = vtx(x1 + cx, bot, z1 + cz, nx, 0, nz, L, L);
+        const v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L), v3 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L);
+        IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
+      }
+    }
+  }
+}
+
 // roof furniture ('furn' variant, ~10 triangles each): a chimney near the ridge of houses / farms / town houses,
 // ventilation / AC units on larger flat roofs. Sits on the near-LOD roof (same height field as emitBuilding).
 function emitFurniture(b) {
   if (b.flags & 8) return;
   const cx = b.cx, cz = b.cz, g0 = b.g0, eaveY = g0 + b.eave, topY = g0 + b.h;
-  const S = roofSides(b, eaveY), pitched = S.length > 0;
+  const S = b.rv ? null : roofSides(b, eaveY), pitched = b.rv ? b.roof !== 0 : S.length > 0, RP = b.rv ? roofPolys(b) : null;
   const hf = (x, z) => {
+    if (RP) { const y = roofY(b, RP, x, z); return y > -Infinity ? g0 + y : 1e9; }   // LoD2: the real surfaces
     if (!pitched) return topY;
     let m = 1e9; for (const s of S) { const v = s.A + s.Bx * x + s.Bz * z; if (v < m) m = v; }
     return Math.min(topY + 0.01, eaveY + m);
   };
   cur.g0 = g0; cur.eaveY = eaveY;
   const { ux, uz, hl, hw, ocx, ocz } = b.obb, r1 = hash(b.id * 17 + 3), r2 = hash(b.id * 29 + 7);
-  const inside = (x, z, m) => inPoly(b.world, x + cx - ux * m, z + cz - uz * m) && inPoly(b.world, x + cx + ux * m, z + cz + uz * m)
-    && inPoly(b.world, x + cx + uz * m, z + cz - ux * m) && inPoly(b.world, x + cx - uz * m, z + cz + ux * m);
+  const inside = (x, z, m) => inFoot(b, x + cx - ux * m, z + cz - uz * m) && inFoot(b, x + cx + ux * m, z + cz + uz * m)
+    && inFoot(b, x + cx + uz * m, z + cz - ux * m) && inFoot(b, x + cx - uz * m, z + cz + ux * m);
   if (pitched && b.type !== 5 && b.type !== 2 && b.type !== 4 && b.area > 40 && b.area < 1400 && hw > 2.5 && r1 < 0.88) {
     const along = (r2 - 0.5) * 1.2 * hl, across = (r1 < 0.44 ? 1 : -1) * Math.min(1.6, hw * 0.3);
     const x = ocx + ux * along - uz * across, z = ocz + uz * along + ux * across, s = 0.32 + 0.12 * r2;
@@ -660,9 +854,11 @@ function makeMaterial(sink = false) {
 }
 
 // ---------------------------------------------------------------- spatial index for other modules
-function buildIndex(list) {
+function buildIndex(list) { const it = buildIndexJob(list); let r; while (!(r = it.next()).done); return r.value; }
+function* buildIndexJob(list) {
   const G = 100, grid = new Map();
   for (let i = 0; i < list.length; i++) {
+    if ((i & 4095) === 4095) yield;
     const b = list[i];
     for (let gx = Math.floor(b.x0 / G); gx <= Math.floor(b.x1 / G); gx++) for (let gz = Math.floor(b.z0 / G); gz <= Math.floor(b.z1 / G); gz++) {
       const k = gx * 100003 + gz; let a = grid.get(k); if (!a) grid.set(k, a = []); a.push(i);
@@ -682,7 +878,7 @@ function buildIndex(list) {
     for (const i of grid.get(Math.floor(x / G) * 100003 + Math.floor(z / G)) || []) {
       const b = list[i];
       if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1 || b.top <= m) continue;
-      if (inPoly(b.pts, x, z)) m = b.top;
+      if (inFoot(b, x, z)) m = Math.max(m, topOf(b, x, z));
     }
     return m;
   };
@@ -768,7 +964,7 @@ function regionTopAt(x, z) { let m = -Infinity; for (const t of regionTiles(x, z
 function regionHit(x, y, z, pad = 0) {
   for (const t of regionTiles(x, z, pad)) for (const b of t.index.query(x, z, pad)) {
     if (y > b.top + pad || y < b.base - 30) continue;
-    if (inPoly(b.pts, x, z) || (pad > 0 && x >= b.x0 - pad && x <= b.x1 + pad && z >= b.z0 - pad && z <= b.z1 + pad)) return true;
+    if (inFoot(b, x, z) ? y <= topOf(b, x, z) + pad : (pad > 0 && !b.holes && x >= b.x0 - pad && x <= b.x1 + pad && z >= b.z0 - pad && z <= b.z1 + pad)) return true;
   }
   return false;
 }
@@ -780,29 +976,67 @@ function withRegion(core) {
     regionTopAt, regionHit, region: REG,
   });
 }
-// decode a tile file -> raw records (same fields as decode())
-function decodeTile(t, buf) {
-  const dv = new DataView(buf), n = dv.getUint32(4, true), ox = dv.getFloat32(8, true), oz = dv.getFloat32(12, true), out = [];
+// decode a tile file -> raw records (same fields as decode(), plus `holes` = inner rings (courtyards) and, for LoD2
+// buildings (flags & 128), `rv` = roof vertices (x, z relative to (rox, roz), y above the ground) + `rp` = roof polygons
+// as one flat Uint16Array [npoly, per polygon: nrings, per ring: k, k vertex indices, k wall codes]; `gasl` = LoD2 ground
+// height a.s.l.). A generator: decoding a dense Munich tile (~45 k buildings, 8 MB) runs inside the time-sliced tile job.
+function* decodeTile(t, buf) {
+  const dv = new DataView(buf), v2 = dv.getUint8(3) === 0x32, n = dv.getUint32(4, true), ox = dv.getFloat32(8, true), oz = dv.getFloat32(12, true), out = [];
   let o = 16;
+  const ring = np => {
+    const p = new Float64Array(2 * np);
+    for (let i = 0; i < np; i++, o += 4) { p[2 * i] = ox + dv.getInt16(o, true) / 4; p[2 * i + 1] = oz + dv.getInt16(o + 2, true) / 4; }
+    return p;
+  };
   for (let k = 0; k < n; k++) {
-    const np = dv.getUint8(o), type = dv.getUint8(o + 1), h = dv.getUint16(o + 2, true) / 10, eave = dv.getUint16(o + 4, true) / 10;
-    const roof = dv.getUint8(o + 6), flags = dv.getUint8(o + 7), levels = dv.getUint8(o + 8); o += 10;
+    let np, type, h, eave, roof, flags, levels, nh = 0;
+    if (v2) {   // TJB2: u16 npts + u8 nholes
+      np = dv.getUint16(o, true); type = dv.getUint8(o + 2); h = dv.getUint16(o + 3, true) / 10; eave = dv.getUint16(o + 5, true) / 10;
+      roof = dv.getUint8(o + 7); flags = dv.getUint8(o + 8); levels = dv.getUint8(o + 9); nh = dv.getUint8(o + 10); o += 11;
+    } else {
+      np = dv.getUint8(o); type = dv.getUint8(o + 1); h = dv.getUint16(o + 2, true) / 10; eave = dv.getUint16(o + 4, true) / 10;
+      roof = dv.getUint8(o + 6); flags = dv.getUint8(o + 7); levels = dv.getUint8(o + 8); o += 10;
+    }
     let rc = null, wc = null;
     if (flags & 2) { rc = [dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2)]; o += 3; }
     if (flags & 4) { wc = [dv.getUint8(o), dv.getUint8(o + 1), dv.getUint8(o + 2)]; o += 3; }
-    const pts = new Float64Array(2 * np);
-    for (let i = 0; i < np; i++, o += 4) { pts[2 * i] = ox + dv.getInt16(o, true) / 4; pts[2 * i + 1] = oz + dv.getInt16(o + 2, true) / 4; }
-    out.push({ pts, type, h, eave, roof, flags, levels, rc, wc, id: 3e6 + t.idx * 1e5 + k });
+    const pts = ring(np);
+    let holes = null, rv = null, rp = null;
+    for (let i = 0; i < nh; i++) { const m = dv.getUint16(o, true); o += 2; (holes ||= []).push(ring(m)); }
+    let gasl;
+    if (flags & 128) {   // LoD2: ground height (m a.s.l.), roof surfaces (+ per edge wall codes)
+      gasl = dv.getInt32(o, true) / 100;
+      const nv = dv.getUint16(o + 4, true), wide = nv > 256; o += 6;
+      if (nv) {
+        rv = new Float32Array(3 * nv);
+        for (let i = 0; i < nv; i++, o += 6) { rv[3 * i] = dv.getInt16(o, true) / 4; rv[3 * i + 1] = dv.getInt16(o + 2, true) / 4; rv[3 * i + 2] = dv.getUint16(o + 4, true) / 100; }
+        const npoly = dv.getUint16(o, true); o += 2;
+        _rpL.length = 0; _rpL.push(npoly);
+        for (let p = 0; p < npoly; p++) {
+          const nr = dv.getUint8(o++); _rpL.push(nr);
+          for (let r = 0; r < nr; r++) {
+            const kk = dv.getUint8(o++); _rpL.push(kk);
+            for (let i = 0; i < kk; i++) { _rpL.push(wide ? dv.getUint16(o, true) : dv.getUint8(o)); o += wide ? 2 : 1; }
+            for (let i = 0; i < kk; i++) _rpL.push((dv.getUint8(o + (i >> 2)) >> (2 * (i & 3))) & 3);
+            o += (kk + 3) >> 2;
+          }
+        }
+        rp = Uint16Array.from(_rpL);
+      }
+    }
+    out.push({ pts, holes, rv, rp, gasl, rox: ox, roz: oz, type, h, eave, roof, flags, levels, rc, wc, id: 3e6 + t.idx * 1e5 + k });
+    if ((k & 255) === 255) yield;
   }
   return out;
 }
-function* prepareTileJob(t, raw) {
-  const list = [];
+const _rpL = [];
+function* prepareTileJob(t, buf) {
+  const raw = yield* decodeTile(t, buf), list = [];
   for (let i = 0; i < raw.length; i++) { if (prepare(raw[i], RW)) list.push(raw[i]); if ((i & 63) === 63) yield; }
+  lod2Ground(list); yield;
   list.push(...synthTowers(list, RW)); yield;
-  styleAll(list); yield;
-  roofColours(list);
-  t.list = list; t.index = buildIndex(list); yield;
+  for (let i = 0; i < list.length; i += 4096) { const part = list.slice(i, i + 4096); styleAll(part); yield; roofColours(part); yield; }   // (dense Munich tiles: ~45 k records)
+  t.list = list; t.index = yield* buildIndexJob(list);
   // 2 x 2 cells
   const h = RTILE / 2;
   t.cells = [];
@@ -820,13 +1054,14 @@ function* cellJob(t, c, variant) {
   const furn = variant === 'furn', bs = furn ? c.big.concat(c.small) : variant === 'small' ? c.small : c.big;
   const bb = [Infinity, Infinity, -Infinity, -Infinity, Infinity, -Infinity];
   nv = ni = 0; OX = c.cx; OZ = c.cz; cur = {};
+  let tY = performance.now();
   for (let i = 0; i < bs.length; i++) {
     const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh;
-    if (furn) emitFurniture(b); else emitBuilding(b, variant === 'far');
+    if (furn) emitFurniture(b); else if (b.rv && variant !== 'far') emitLod2(b); else emitBuilding(b, variant === 'far');
     // bounds (+ overhang / furniture / the small set's sinking): the mesh's bounding sphere without a pass over the vertices
     if (b.x0 < bb[0]) bb[0] = b.x0; if (b.z0 < bb[1]) bb[1] = b.z0; if (b.x1 > bb[2]) bb[2] = b.x1; if (b.z1 > bb[3]) bb[3] = b.z1;
     if (b.base < bb[4]) bb[4] = b.base; if (b.top > bb[5]) bb[5] = b.top;
-    if ((i & (furn ? 15 : 3)) === (furn ? 15 : 3)) { yield; OX = c.cx; OZ = c.cz; }
+    if (performance.now() - tY > 1) { yield; tY = performance.now(); OX = c.cx; OZ = c.cz; }   // (LoD2 landmarks: hundreds of roof polygons)
   }
   bb[0] -= 2; bb[1] -= 2; bb[2] += 2; bb[3] += 2; bb[4] -= 4; bb[5] += 4;
   if (!ni || t.state !== 3) { c.mesh[variant] = 'empty'; return; }
@@ -880,7 +1115,7 @@ function regionUpdate(dt, farR, nearR, sinkR) {
     if (best?.kind === 'load') {
       const t = best.t; t.state = 1;
       fetch(`data/bld/${t.key}.bin`).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
-        .then(buf => { if (t.state !== 1) return; t.state = 2; t.raw = decodeTile(t, buf); })
+        .then(buf => { if (t.state !== 1) return; t.state = 2; t.raw = buf; })
         .catch(e => { console.warn('buildings tile', t.key, e); t.state = 4; });
     } else if (best) REG.job = { t: best.t, c: best.c, it: cellJob(best.t, best.c, best.v) };
     if (!REG.job) for (const t of REG.list) if (t.state === 2 && t.raw) { REG.job = { t, it: prepareTileJob(t, t.raw) }; t.raw = null; break; }

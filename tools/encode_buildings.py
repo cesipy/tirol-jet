@@ -1,4 +1,6 @@
-"""Encode OSM buildings (+ optional airborne-laser heights) into data/buildings.js.  Buildings © OpenStreetMap contributors (ODbL),
+"""Encode OSM buildings (+ optional airborne-laser heights) into data/buildings.js; --region: the Bavarian rows into data/bld/
+(OSM + courtyards, replaced by Bavarian LoD2 models where tools/encode_lod2.py parsed tiles, 3D-Gebaeudemodelle LoD2 (c)
+Bayerische Vermessungsverwaltung, CC BY 4.0).  Buildings © OpenStreetMap contributors (ODbL),
 laser heights © Land Tirol (CC BY 4.0).
 
 Inputs (no downloads here):
@@ -97,6 +99,27 @@ LASER = json.load(open(lp)) if os.path.exists(lp) else {}
 els = json.load(open(os.path.join(CACHE, "region_buildings.json" if REGION else "buildings.json")))["elements"]
 if REGION: LASER = {}
 print("osm buildings", len(els), "laser entries", len(LASER))
+
+# ---- Bavarian LoD2 (tools/fetch_lod2.py -> tools/encode_lod2.py -> .cache/lod2/parsed/E_N.json): inside every parsed 2 km
+# UTM tile the LoD2 models replace the OSM footprints; the OSM ways there are kept only to lend their tags (building type,
+# levels, colours) to the LoD2 building they overlap.
+LOD2, LOD2_COV, OSM_COV = [], set(), []
+if REGION and os.environ.get("TJ_NO_LOD2") != "1":
+    from fetch_lod2 import ll2utm
+    pdir = os.path.join(CACHE, "lod2", "parsed")
+    for f in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []:
+        if not f.endswith(".json"): continue
+        j = json.load(open(os.path.join(pdir, f)))
+        LOD2_COV.add(j["tile"]); LOD2.extend(j["buildings"])
+    if LOD2_COV:
+        keep = []
+        for el in els:
+            g = el.get("geometry") or []
+            if not g: continue
+            e, n = ll2utm(sum(p["lat"] for p in g) / len(g), sum(p["lon"] for p in g) / len(g))
+            (OSM_COV if f"{int(e // 2000) * 2}_{int(n // 2000) * 2}" in LOD2_COV else keep).append(el)
+        els = keep
+    print("LoD2 tiles", len(LOD2_COV), "buildings", len(LOD2), "- OSM buildings replaced there:", len(OSM_COV))
 
 # separate tower polygons (to know which churches already have one)
 towers = []
@@ -201,8 +224,239 @@ for el in els:
     rc = colour(t.get("roof:colour") or t.get("roof:color"))
     wc = colour(t.get("building:colour") or t.get("building:color"), wall=True)
     h = max(2.0, min(250.0, h)); eave = max(1.0, min(h, eave))
-    recs.append(dict(pts=pts, h=h, eave=eave, typ=typ, roof=roof, flags=flags, levels=levels, rc=rc, wc=wc))
+    holes = []
+    for hr in (el.get("holes") or []) if REGION else []:   # inner rings (courtyards) of multipolygon buildings (osm_region.py)
+        hp = [ll2w(p["lat"], p["lon"]) for p in hr]
+        if len(hp) > 1 and math.dist(hp[0], hp[-1]) < 0.01: hp = hp[:-1]
+        if 3 <= len(hp) <= 250 and abs(sum(hp[k][0] * hp[k - 1][1] - hp[k - 1][0] * hp[k][1] for k in range(len(hp)))) / 2 >= 4: holes.append(hp)
+    recs.append(dict(pts=pts, holes=holes, h=h, eave=eave, typ=typ, roof=roof, flags=flags, levels=levels, rc=rc, wc=wc))
     stats[roof] = stats.get(roof, 0) + 1
+
+# ---- LoD2 buildings (Bavaria): real footprints with courtyards, real eave / ridge heights, real roof surfaces
+LOD2_ROOF = {1000: 0, 2100: 5, 2200: 5, 3100: 1, 3200: 2, 3300: 6, 3400: 2, 3500: 3, 3600: 3, 3700: 4, 3800: 5, 3900: 1,
+             4000: 3, 5000: 1, 9999: 1}
+CHURCH_FN = (3041, 3042, 3043, 3046, 3047, 3048)   # ALKIS Gebaeudefunktion: Kirche, Synagoge, Kapelle, Moschee, Tempel, Kloster
+
+
+def lod2_type(fn, area, st):
+    """ALKIS function code -> renderer type (None = not specified: OSM tags / size decide)"""
+    try: grp, code = fn.split("_"); code = int(code)
+    except ValueError: return None
+    if grp == "51009": return 5                                    # Bauwerk (canopies, roofs over platforms / pumps ...)
+    if grp != "31001" or code == 9998: return None
+    if code < 2000: return 0 if st <= 2 and area < 300 else 1      # Wohngebaeude
+    if code < 3000:
+        if 2460 <= code <= 2465: return 5 if area < 250 else 2     # garages / parking
+        if 2700 <= code < 2800: return 3                           # agriculture / forestry
+        if 2500 <= code < 2600 and area < 80: return 5             # supply (transformer stations ...)
+        return 2
+    if code in CHURCH_FN: return 4
+    return 1                                                       # public (schools, offices, museums, hospitals ...)
+
+
+def ring_clean(r, q=0.25, closed=True):
+    """quantise to the tile grid (q m), drop repeated + collinear points"""
+    o = []
+    for x, z in r:
+        p = (round(x / q) * q, round(z / q) * q)
+        if not o or p != o[-1]: o.append(p)
+    while len(o) > 1 and o[0] == o[-1]: o.pop()
+    k = 0
+    while len(o) >= 3 and k < len(o):
+        a, b, c = o[k - 1], o[k], o[(k + 1) % len(o)]
+        cr = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        if abs(cr) / max(math.dist(a, c), 1e-6) < 0.05: o.pop(k)    # b closer than 5 cm to the line a-c
+        else: k += 1
+    return o
+
+
+def ring_area(r): return sum(r[k][0] * r[k - 1][1] - r[k - 1][0] * r[k][1] for k in range(len(r))) / 2
+
+
+if LOD2:
+    # OSM ways inside the LoD2 coverage: grid by bbox for the tag lookup
+    OG, OGS = {}, 40.0
+    for el in OSM_COV:
+        P = [ll2w(p["lat"], p["lon"]) for p in el["geometry"]]
+        xs = [p[0] for p in P]; zs = [p[1] for p in P]
+        o = (P, el.get("tags", {}), sum(xs) / len(xs), sum(zs) / len(zs))
+        for gx in range(int(min(xs) // OGS), int(max(xs) // OGS) + 1):
+            for gz in range(int(min(zs) // OGS), int(max(zs) // OGS) + 1): OG.setdefault((gx, gz), []).append(o)
+
+    def pip(P, x, z):
+        c = False
+        for i in range(len(P)):
+            (xi, zi), (xj, zj) = P[i], P[i - 1]
+            if (zi > z) != (zj > z) and x < (xj - xi) * (z - zi) / (zj - zi) + xi: c = not c
+        return c
+
+    def osm_tags(outer, cx, cz):
+        cand = {id(o): o for o in OG.get((int(cx // OGS), int(cz // OGS)), [])}.values()
+        best = None
+        for P, t, ox, oz in cand:
+            if pip(P, cx, cz): return t
+            if pip(outer, ox, oz) and best is None: best = t
+        return best
+
+    nl = npoly = nflat = nhole = matched = 0
+    for b in LOD2:
+        outer = ring_clean([(p[0], p[1]) for p in b["ground"][0]])
+        if len(outer) < 3 or len(outer) > 4000: continue
+        area = abs(ring_area(outer))
+        holes = [h for h in (ring_clean([(p[0], p[1]) for p in r]) for r in b["ground"][1:]) if len(h) >= 3 and abs(ring_area(h)) >= 2]
+        area -= sum(abs(ring_area(h)) for h in holes)
+        if area < 4: continue
+        # roof surfaces: vertices quantised (0.25 m in x/z like the footprints, 1 cm in y), shared vertices deduplicated
+        vid, verts, polys = {}, [], []
+        for pr in b["roofs"]:
+            pp = []
+            for r in pr:
+                ids = []
+                for x, z, y in r:
+                    k = (round(x * 4), round(z * 4), max(0, round(y * 100)))
+                    if k not in vid: vid[k] = len(verts); verts.append(k)
+                    if not ids or ids[-1] != vid[k]: ids.append(vid[k])
+                while len(ids) > 1 and ids[0] == ids[-1]: ids.pop()
+                if len(ids) >= 3 and len(ids) <= 255: pp.append(ids)
+                elif not pp: break   # (degenerate outer ring: drop the polygon)
+            if pp: polys.append(pp)
+        if not polys: continue
+        # drop vertices that are collinear (3D, 5 cm) with their ring neighbours in EVERY ring using them (footprint points
+        # where a neighbour's wall meets, split eaves): fewer roof triangles and wall quads, shared edges stay shared
+        P3 = [(kx / 4, kz / 4, ky / 100) for kx, kz, ky in verts]
+        coll = [True] * len(verts)
+        for pp in polys:
+            for ring in pp:
+                n_ = len(ring)
+                for i in range(n_):
+                    a, v, c = P3[ring[i - 1]], P3[ring[i]], P3[ring[(i + 1) % n_]]
+                    ac = (c[0] - a[0], c[1] - a[1], c[2] - a[2]); av = (v[0] - a[0], v[1] - a[1], v[2] - a[2])
+                    l2 = ac[0] ** 2 + ac[1] ** 2 + ac[2] ** 2
+                    t_ = (av[0] * ac[0] + av[1] * ac[1] + av[2] * ac[2]) / l2 if l2 > 1e-9 else -1
+                    cr = (av[1] * ac[2] - av[2] * ac[1], av[2] * ac[0] - av[0] * ac[2], av[0] * ac[1] - av[1] * ac[0])
+                    if not (0 < t_ < 1) or (cr[0] ** 2 + cr[1] ** 2 + cr[2] ** 2) > 0.0025 * l2: coll[ring[i]] = False
+        if any(coll):
+            np_ = []
+            for pp in polys:
+                q = [[i for i in ring if not coll[i]] for ring in pp]
+                if len(q[0]) < 3: q = [pp[0]] + q[1:]   # (keep a degenerate-looking ring as it was)
+                np_.append([r for k_, r in enumerate(q) if k_ == 0 or len(r) >= 3])
+            used = sorted({i for pp in np_ for r in pp for i in r}); remap = {o: k_ for k_, o in enumerate(used)}
+            verts = [verts[o] for o in used]; polys = [[[remap[i] for i in r] for r in pp] for pp in np_]
+        ys = [v[2] / 100 for v in verts]
+        top = max(ys)
+        h = max(2.0, min(250.0, top))
+        eave = b.get("eave")
+        if eave is None or not (0.5 <= eave <= h): eave = min(ys)
+        eave = max(1.0, min(h, eave))
+        rt = b.get("rt", 0); roof = LOD2_ROOF.get(rt, 1)
+        flat = top - min(ys) < 0.4
+        if flat: roof, eave = 0, h
+        cx = sum(p[0] for p in outer) / len(outer); cz = sum(p[1] for p in outer) / len(outer)
+        t = osm_tags(outer, cx, cz) or {}
+        if t: matched += 1
+        st = b.get("st") or 0
+        typ = lod2_type(b.get("fn", ""), area, st)
+        bt = t.get("building", "yes")
+        if typ is None or (typ in (0, 1, 2) and TYPES.get(bt) in (4,)):
+            typ = TYPES.get(bt) if bt != "yes" and bt in TYPES else None
+            if typ is None and t.get("amenity") == "place_of_worship" and area > 60: typ = 4
+            if typ is None: typ = 5 if area < 30 else 2 if area > 1800 and st <= 3 else 1 if st >= 3 or area > 250 else 0
+        levels = st or num(t.get("building:levels")) or 0
+        flags = 0
+        L_, W_, _ = obb(outer)
+        if (rt in (3600, 4000) or (rt == 3500 and h > 2.2 * max(W_, 1))) and area < 250 and h > 15: flags |= 8   # towers / spires
+        if typ == 4 and flags & 8 == 0 and h > 30 and area < 400: flags |= 8
+        rc = colour(t.get("roof:colour") or t.get("roof:color"))
+        wc = colour(t.get("building:colour") or t.get("building:color"), wall=True)
+        rec = dict(pts=outer, holes=holes, h=h, eave=eave, typ=typ, roof=roof, flags=flags, levels=levels, rc=rc, wc=wc, lod2=True, g=b.get("g", 0.0))
+        if not flat:   # (a single flat roof plane = the parametric flat roof: no surfaces needed)
+            rec["rv"], rec["rp"] = verts, polys; npoly += len(polys)
+        else: nflat += 1
+        nhole += len(holes)
+        recs.append(rec); nl += 1
+        stats[roof] = stats.get(roof, 0) + 1
+    print(f"LoD2 records {nl} ({nflat} flat w/o surfaces, {npoly} roof polygons, {nhole} courtyards), OSM tags matched {matched}")
+
+    # ---- which roof edges need a wall: the renderer extrudes walls under the boundary edges of a building's roof surface set.
+    # Many are hidden: party walls between the houses of a block (the neighbour's roof is as high), steps / T-junctions
+    # inside one roof. Probe 0.3 m outside each boundary edge (mid + near both ends) against every LoD2 roof (absolute
+    # heights = LoD2 ground + roof height; the renderer keeps the relative ground heights, see buildings.js lod2Ground):
+    # code 0 = no wall (covered), 1 = wall down to the ground, 2 = wall down to the building's own lower roof part there.
+    import time
+    t0 = time.time()
+    L2 = [r for r in recs if r.get("lod2")]
+    PG = 12.0; PI = {}      # probe index: grid -> [(x0, z0, x1, z1, ring xz, a, bx, bz, owner)]  height = a + bx*x + bz*z
+    def add_poly(ring, plane, owner):
+        xs = [p[0] for p in ring]; zs = [p[1] for p in ring]
+        e = (min(xs), min(zs), max(xs), max(zs), ring, *plane, owner)
+        for gx in range(int(e[0] // PG), int(e[2] // PG) + 1):
+            for gz in range(int(e[1] // PG), int(e[3] // PG) + 1): PI.setdefault((gx, gz), []).append(e)
+    def plane_of(P3):
+        nx = ny = nz = 0.0
+        for i in range(len(P3)):
+            (ax, az, ay), (cx_, cz_, cy) = P3[i], P3[(i + 1) % len(P3)]
+            nx += (ay - cy) * (az + cz_); ny += (az - cz_) * (ax + cx_); nz += (ax - cx_) * (ay + cy)
+        if abs(ny) < 1e-9: return None
+        x0, z0, y0 = P3[0]
+        return (y0 + (nx * x0 + nz * z0) / ny, -nx / ny, -nz / ny), abs(ny) / math.sqrt(nx * nx + ny * ny + nz * nz)
+    for k, r in enumerate(L2):
+        if r.get("rv"):
+            V = r["rv"]; r["_P3"] = P3 = [(kx / 4, kz / 4, r["g"] + ky / 100) for kx, kz, ky in V]
+            for pp in r["rp"]:
+                pl = plane_of([P3[i] for i in pp[0]])
+                if pl and pl[1] >= 0.08: add_poly([(P3[i][0], P3[i][1]) for i in pp[0]], pl[0], k)
+        else: add_poly(r["pts"], (r["g"] + r["h"], 0.0, 0.0), k)
+    def probe(x, z, own):
+        best, mine = -1e9, False
+        for e in PI.get((int(x // PG), int(z // PG)), ()):
+            if x < e[0] or x > e[2] or z < e[1] or z > e[3]: continue
+            R = e[4]; c = False; j = len(R) - 1
+            for i in range(len(R)):
+                xi, zi = R[i]; xj, zj = R[j]
+                if (zi > z) != (zj > z) and x < (xj - xi) * (z - zi) / (zj - zi) + xi: c = not c
+                j = i
+            if not c: continue
+            y = e[5] + e[6] * x + e[7] * z
+            if y > best: best = y
+            if e[8] == own: mine = True
+        return best, mine
+    cnt = [0, 0, 0]
+    for k, r in enumerate(L2):
+        if not r.get("rv"): continue
+        P3 = r["_P3"]; E = {}
+        for pp in r["rp"]:
+            for ring in pp:
+                for i in range(len(ring)):
+                    a, c = ring[i], ring[(i + 1) % len(ring)]; key = (a, c) if a < c else (c, a); E[key] = E.get(key, 0) + 1
+        codes = []
+        for pp in r["rp"]:
+            pc = []
+            pl = plane_of([P3[i] for i in pp[0]])
+            for ri, ring in enumerate(pp):
+                rc_ = []
+                A = sum(P3[ring[i]][0] * P3[ring[i - 1]][1] - P3[ring[i - 1]][0] * P3[ring[i]][1] for i in range(len(ring)))   # (= -signed area in the renderer's sense)
+                flip = (-A > 0) == (ri == 0)
+                for i in range(len(ring)):
+                    a, c = ring[i], ring[(i + 1) % len(ring)]
+                    if not pl or pl[1] < 0.08 or E[(a, c) if a < c else (c, a)] != 1: rc_.append(0); continue
+                    if flip: a, c = c, a
+                    (x0, z0, y0), (x1, z1, y1) = P3[a], P3[c]
+                    dx, dz = x1 - x0, z1 - z0; L = math.hypot(dx, dz)
+                    if L < 0.05: rc_.append(0); continue
+                    nx, nz = -dz / L * 0.3, dx / L * 0.3
+                    hid = mine = True
+                    for t in (0.5, 0.15, 0.85):
+                        H, m = probe(x0 + dx * t + nx, z0 + dz * t + nz, k)
+                        mine = mine and m
+                        if H < y0 + (y1 - y0) * t - 0.05: hid = False
+                        if not hid and not mine: break
+                    code = 0 if hid else 2 if mine else 1
+                    cnt[code] += 1; rc_.append(code)
+                pc.append(rc_)
+            codes.append(pc)
+        r["rw"] = codes; del r["_P3"]
+    print(f"LoD2 wall edges: {cnt[1]} to the ground, {cnt[2]} down to a lower roof part, {cnt[0]} hidden (skipped); {time.time() - t0:.0f} s")
 
 # ---- roof colours from the orthophotos (hi-res 2048^2 per z12 tile where available, else the 8 m base photo)
 from PIL import Image
@@ -254,7 +508,7 @@ for r in recs:
         while z < z1:
             x = x0 + step / 2
             while x < x1:
-                if inside(P, x, z) and (loose == 0 or edge_dist(P, x, z) > 1.0): px.append(pixel(x, z))
+                if inside(P, x, z) and not any(inside(H, x, z) for H in r.get("holes") or ()) and (loose == 0 or edge_dist(P, x, z) > 1.0): px.append(pixel(x, z))
                 x += step
             z += step
         if len(px) >= 3: break
@@ -279,27 +533,49 @@ print("roof colours sampled from the photos:", len(sampled))
 
 if REGION:
     # per-tile binary files data/bld/TX_TY.bin (src/buildings.js streams them in around the camera):
-    #   "TJB1", u32 n, f32 ox, f32 oz (tile centre, world m), then per building:
-    #   u8 npts, u8 type, u16 height_dm, u16 eave_dm, u8 roof, u8 flags, u8 levels, u8 0, [u8 rgb roof if flags&2],
-    #   [u8 rgb wall if flags&4], npts x (i16 x, i16 z) in 0.25 m units relative to (ox, oz)
+    #   "TJB2", u32 n, f32 ox, f32 oz (tile centre, world m), then per building:
+    #   u16 npts, u8 type, u16 height_dm, u16 eave_dm, u8 roof, u8 flags, u8 levels, u8 nholes,
+    #   [u8 rgb roof if flags&2], [u8 rgb wall if flags&4], npts x (i16 x, i16 z) outer ring,
+    #   nholes x (u16 n, n x (i16 x, i16 z)) inner rings (courtyards),
+    #   if flags&128 (LoD2 building): i32 ground_cm (LoD2 ground surface, m a.s.l. x 100), u16 nv (0 = flat roof at height:
+    #   no surfaces), then if nv: nv x (i16 x, i16 z, u16 y_cm above the ground), u16 npoly, per polygon u8 nrings (1 + holes),
+    #   per ring u8 k + k vertex indices (u8 if nv <= 256 else u16) + ceil(k / 4) bytes of 2-bit wall codes for the edges
+    #   i -> i+1 (LSB first; 0 no wall, 1 wall down to the ground, 2 wall down to the building's own lower roof part)
+    #   x / z in 0.25 m units relative to (ox, oz). (TJB1 = the same without nholes / holes / roof surfaces, u8 npts.)
     by = {}
     for r in recs:
         cx_, cz_ = sum(p[0] for p in r["pts"]) / len(r["pts"]), sum(p[1] for p in r["pts"]) / len(r["pts"])
         by.setdefault(MF.tile_of(cx_, cz_), []).append(r)
     os.makedirs(os.path.join(OUT, "bld"), exist_ok=True)
     index = {}
+    q16 = lambda v: max(-32767, min(32767, int(round(v))))
+    def ring_bytes(P, ox, oz):
+        return b"".join(struct.pack("<hh", q16((x - ox) * 4), q16((z - oz) * 4)) for x, z in P)
     for (tx, ty), rs in sorted(by.items()):
         ox, oz = MF.tile_centre(tx, ty)
-        b = bytearray(b"TJB1") + struct.pack("<Iff", len(rs), ox, oz)
+        b = bytearray(b"TJB2") + struct.pack("<Iff", len(rs), ox, oz)
         for r in rs:
-            flags = r["flags"] | (2 if r["rc"] else 0) | (4 if r["wc"] else 0)
-            b += struct.pack("<BBHHBBBB", len(r["pts"]), r["typ"], int(round(r["h"] * 10)), int(round(r["eave"] * 10)), r["roof"], flags, int(min(255, r["levels"] or 0)), 0)
+            holes = r.get("holes") or []
+            flags = r["flags"] | (2 if r["rc"] else 0) | (4 if r["wc"] else 0) | (128 if r.get("lod2") else 0)
+            b += struct.pack("<HBHHBBBB", len(r["pts"]), r["typ"], int(round(r["h"] * 10)), int(round(r["eave"] * 10)), r["roof"], flags, int(min(255, r["levels"] or 0)), len(holes))
             if r["rc"]: b += bytes(r["rc"])
             if r["wc"]: b += bytes(r["wc"])
-            for x, z in r["pts"]: b += struct.pack("<hh", max(-32767, min(32767, int(round((x - ox) * 4)))), max(-32767, min(32767, int(round((z - oz) * 4)))))
+            b += ring_bytes(r["pts"], ox, oz)
+            for H in holes: b += struct.pack("<H", len(H)) + ring_bytes(H, ox, oz)
+            if r.get("lod2"):
+                V = r.get("rv") or []; ix = "B" if len(V) <= 256 else "H"
+                b += struct.pack("<iH", int(round(r["g"] * 100)), len(V))
+                if V:
+                    for kx, kz, ky in V: b += struct.pack("<hhH", q16(kx - ox * 4), q16(kz - oz * 4), min(65535, ky))
+                    b += struct.pack("<H", len(r["rp"]))
+                    for pp, pc in zip(r["rp"], r["rw"]):
+                        b += struct.pack("<B", len(pp))
+                        for ring, cs in zip(pp, pc):
+                            b += struct.pack("<B", len(ring)) + struct.pack(f"<{len(ring)}{ix}", *ring)
+                            b += bytes(sum(cs[i + j] << (2 * j) for j in range(min(4, len(cs) - i))) for i in range(0, len(cs), 4))
         open(os.path.join(OUT, "bld", f"{tx}_{ty}.bin"), "wb").write(bytes(b))
         index[f"{tx}_{ty}"] = len(rs)
-    json.dump({"v": 1, "tiles": index}, open(os.path.join(OUT, "bld", "index.json"), "w"))
+    json.dump({"v": 2, "tiles": index}, open(os.path.join(OUT, "bld", "index.json"), "w"))
     print("region buildings", len(recs), "in", len(index), "tiles,", sum(os.path.getsize(os.path.join(OUT, "bld", f"{k}.bin")) for k in index) // 1024, "KB",
           "roofs", {["flat", "gabled", "hipped", "pyramidal", "dome", "skillion", "half-hipped"][k]: v for k, v in sorted(stats.items())})
     raise SystemExit(0)

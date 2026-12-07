@@ -111,14 +111,30 @@ test('Bavarian building tiles (data/bld): index matches the files, records decod
     const [tx, ty] = k.split('_').map(Number);
     assert.ok(ty >= T.ty0 && ty < T.coreTy0 && tx >= T.tx0 && tx < T.tx0 + T.w / 256, `tile ${k} in the Bavarian rows`);
     const b = readFileSync(new URL(`data/bld/${k}.bin`, ROOT)), dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    assert.equal(b.toString('latin1', 0, 4), 'TJB1');
+    const magic = b.toString('latin1', 0, 4), v2 = magic === 'TJB2';
+    assert.ok(v2 || magic === 'TJB1', `${k}: magic ${magic}`);
     const n = dv.getUint32(4, true); assert.equal(n, idx.tiles[k]);
     let o = 16, far = 0;
+    const ring = np => { for (let p = 0; p < np; p++, o += 4) if (Math.abs(dv.getInt16(o, true) / 4) > 3600 || Math.abs(dv.getInt16(o + 2, true) / 4) > 3600) far++; };
     for (let i = 0; i < n; i++) {
-      const np = dv.getUint8(o), h = dv.getUint16(o + 2, true) / 10, eave = dv.getUint16(o + 4, true) / 10, roof = dv.getUint8(o + 6), fl = dv.getUint8(o + 7); o += 10;
+      let np, h, eave, roof, fl, nh = 0;
+      if (v2) { np = dv.getUint16(o, true); h = dv.getUint16(o + 3, true) / 10; eave = dv.getUint16(o + 5, true) / 10; roof = dv.getUint8(o + 7); fl = dv.getUint8(o + 8); nh = dv.getUint8(o + 10); o += 11; }
+      else { np = dv.getUint8(o); h = dv.getUint16(o + 2, true) / 10; eave = dv.getUint16(o + 4, true) / 10; roof = dv.getUint8(o + 6); fl = dv.getUint8(o + 7); o += 10; }
       assert.ok(np >= 3 && h >= 2 && eave <= h + 0.05 && roof <= 6, `record ${i} of ${k}`);
       if (fl & 2) o += 3; if (fl & 4) o += 3;
-      for (let p = 0; p < np; p++, o += 4) if (Math.abs(dv.getInt16(o, true) / 4) > 3600 || Math.abs(dv.getInt16(o + 2, true) / 4) > 3600) far++;
+      ring(np);
+      for (let r = 0; r < nh; r++) { const m = dv.getUint16(o, true); o += 2; assert.ok(m >= 3, `${k} record ${i}: hole ring`); ring(m); }
+      if (fl & 128) {   // LoD2: ground a.s.l., roof surfaces: vertices + polygons (indices in range) + wall codes
+        const g = dv.getInt32(o, true) / 100, nv = dv.getUint16(o + 4, true), wide = nv > 256; o += 6;
+        assert.ok(g > 300 && g < 3000, `${k} record ${i}: LoD2 ground ${g} m a.s.l.`);
+        if (nv) {
+          for (let v = 0; v < nv; v++, o += 6) assert.ok(dv.getUint16(o + 4, true) / 100 <= h + 0.15, `${k} record ${i}: roof vertex above the top`);
+          const np2 = dv.getUint16(o, true); o += 2; assert.ok(np2 >= 1, `${k} record ${i}: roof polygons`);
+          for (let p = 0; p < np2; p++) { const nr = dv.getUint8(o++); for (let r = 0; r < nr; r++) { const kk = dv.getUint8(o++); assert.ok(kk >= 3);
+            for (let j = 0; j < kk; j++) { const ix = wide ? dv.getUint16(o, true) : dv.getUint8(o); o += wide ? 2 : 1; assert.ok(ix < nv, `${k} record ${i}: index`); }
+            o += (kk + 3) >> 2; } }
+        }
+      }
     }
     assert.equal(o, b.length, `${k}: no trailing bytes`);
     assert.ok(far / n < 0.01, `${k}: footprints near their tile`);

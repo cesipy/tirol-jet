@@ -791,14 +791,20 @@ float bBand(float x, float lo, float hi, float aa) { float r = 0.5 / aa; return 
 #else
 #define B_TEX(q, dx, dy) vec4(0.5)
 #endif
-// x = damage 0..1 (1 at the impact, 0 beyond ~0.6 r), y = x while the blast is fresh (fires, ~1 min)
-vec2 bDamage(vec3 w) {
-  vec2 o = vec2(0.0);
+// x = damage 0..1 (1 at the impact, 0 beyond ~0.6 r), y = x while the blast is fresh (fires, ~1 min),
+// z = power cut 0..1: every building out to ~1.15 r (ragged per building via sd) goes dark for good when the shock
+// front (343 m/s) reaches it, after a brief flicker (GP ~280 m, FAEB ~1.4 km)
+vec3 bDamage(vec3 w, float sd) {
+  vec3 o = vec3(0.0);
   for (int i = 0; i < 32; i++) {
     if (i >= uDmgN) break;
     vec4 a = uDmg[i];
-    float s = 1.0 - smoothstep(0.05, 0.6, length(w.xz - a.xy) / a.z);
-    o.x = max(o.x, s); o.y = max(o.y, s * (1.0 - smoothstep(40.0, 90.0, uDmgNow - a.w)));
+    float d = length(w.xz - a.xy), k = d / a.z, t = uDmgNow - a.w;
+    float s = 1.0 - smoothstep(0.05, 0.6, k);
+    o.x = max(o.x, s); o.y = max(o.y, s * (1.0 - smoothstep(40.0, 90.0, t)));
+    float ta = d / 343.0 + 0.15 * sd;   // shock arrival (+ a per-building lag)
+    float fl = step(ta, t) * (t < ta + 0.5 ? step(0.5, fract(sin(t * 37.0 + sd * 91.0) * 43758.5)) * 0.6 + 0.4 : 1.0);
+    o.z = max(o.z, (1.0 - smoothstep(1.08, 1.16, k + 0.22 * (sd - 0.5))) * fl);
   }
   return o;
 }
@@ -837,7 +843,8 @@ const SHADER_FRAG_MAIN = /* glsl */`
   float rough = 0.9, hAG = vBA.z * 0.1, eRel = vBA.w * 0.1;
   vec3 emis = vec3(0.0), bump = vec3(0.0);
   float day = 1.0 - uNight;
-  vec2 bDm = uDmgN > 0 ? bDamage(vBW) : vec2(0.0);
+  vec3 bDm = uDmgN > 0 ? bDamage(vBW, seed) : vec3(0.0);
+  float pwr = 1.0 - bDm.z;   // mains power (0 = blacked out by a nearby blast)
   float dmg = bDm.x, flick = uDmgN > 0 ? 0.75 + 0.25 * sin(uDmgNow * 11.0 + vBW.x * 0.7) * sin(uDmgNow * 6.3 + vBW.z * 0.9) : 1.0;
   if (part < 0.5) {
     // ================= wall =================
@@ -1093,12 +1100,12 @@ const SHADER_FRAG_MAIN = /* glsl */`
       if (glazed || com) lc = vec3(0.82, 0.88, 1.0);
       if (shop) { lit = step(lr, 0.85); bright = 2.4; lc = vec3(1.0, 0.78, 0.5); pAvg = max(pAvg, 0.5); }
       float wl = mix(cover * pAvg * 1.6, wl0 * lit * bright, detailE) * (1.0 - blown);
-      emis += lc * wl * uNight * 1.25;
-      emis += vec3(1.0, 0.5, 0.18) * (0.22 + 0.25 * float(mainSt)) * uNight * exp(-max(hAG + 0.8, 0.0) / 2.0);
-      if (church || tower) emis += diffuseColor.rgb * vec3(1.0, 0.8, 0.55) * uNight * (0.35 + 0.4 * brick) * (1.0 - smoothstep(0.0, 45.0, hAG) * 0.6);   // floodlit
+      emis += lc * wl * uNight * 1.25 * pwr;
+      emis += vec3(1.0, 0.5, 0.18) * (0.22 + 0.25 * float(mainSt)) * uNight * pwr * exp(-max(hAG + 0.8, 0.0) / 2.0);
+      if (church || tower) emis += diffuseColor.rgb * vec3(1.0, 0.8, 0.55) * uNight * pwr * (0.35 + 0.4 * brick) * (1.0 - smoothstep(0.0, 45.0, hAG) * 0.6);   // floodlit
       if (tower) {   // clock face
         vec2 cp = vec2(u - L * 0.5, eRel + 7.0);
-        emis += vec3(1.0, 0.85, 0.5) * uNight * 1.5 * (1.0 - smoothstep(1.1, 1.25, length(cp)));
+        emis += vec3(1.0, 0.85, 0.5) * uNight * pwr * 1.5 * (1.0 - smoothstep(1.1, 1.25, length(cp)));
       }
     }
     if (tower) {   // belfry openings + clock
@@ -1135,7 +1142,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
         col = mix(col, vec3(0.16, 0.16, 0.17), sf);
         col = mix(col, vec3(0.012, 0.014, 0.018), sg);
         rough = mix(rough, 0.1, sg);
-        emis += vec3(1.0, 0.62, 0.3) * sg * uNight * 1.8 * step(sr, 0.08);
+        emis += vec3(1.0, 0.62, 0.3) * sg * uNight * pwr * 1.8 * step(sr, 0.08);
       }
     }
     col *= mix(1.0, 0.84 + 0.26 * vBN, detailE);

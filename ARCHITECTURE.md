@@ -193,7 +193,9 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   (textureGrad, was 8 hashes); window sky reflection `bSky()` = cheap gradient from the atmosphere uniforms (was atmSky per
   pixel); night: per building 10–40 % lit rooms, per-floor variation, flats = 2 window columns, warm / neutral / LED tints,
   ~5 % flickering TVs (`uTime`), offices dark except a few late floors, shops lit; a cheap window mask keeps the single lit
-  windows beyond the detail range. Perf (medium, M1, buildings-only ms = full - buildings hidden, best of 2, A/B vs the plain
+  windows beyond the detail range; blackout: bDamage().z cuts the power (windows, shops, street glow, floodlights, skylights;
+  not the fires) out to ~1.15 r of every damage.js area when the shock front reaches the building, after a short flicker
+  (GP ~280 m, FAEB ~1.4 km), for good. Perf (medium, M1, buildings-only ms = full - buildings hidden, best of 2, A/B vs the plain
   previous facades): Munich 10.4 vs 10.5, Schwabing 11.1 vs 10.8, overview 8.9 vs 9.9, Marienplatz 17.1 vs 15.9.
 - Map streaming test: `tests/_map_measure.mjs <outDir> <tag> [--shots=airport,munich,...] [--run] [--q=medium] [--extra=tod=midday]`
   (boot time to menu, JS heap, fixed-camera screenshots, `--run` = 300 m/s low-level flight Innsbruck → Seefeld → Mittenwald →

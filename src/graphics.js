@@ -329,7 +329,7 @@ let terrainExt = {};
 function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
   const w = ctx.world;
   return new THREE.ShaderMaterial({
-    defines: { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) },
+    defines: { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(ctx.vdepthOn?.('ter') ? { TJ_VDEPTH: '' } : {}), ...(terrainExt.defines || {}) },
     uniforms: {
       ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
       hiOn: { value: 0 }, hiXf: { value: new THREE.Vector4(w.NCX, cx, w.NCY, w.NCY - 1 - cy) }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },

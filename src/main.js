@@ -19,6 +19,21 @@ const $ = id => document.getElementById(id);
 // multisampled canvas only costs memory/bandwidth. pixelRatio from ctx.quality (Retina at 2.0 = 2.6x the pixels of 1.25).
 const renderer = new THREE.WebGLRenderer({ antialias: quality.antialias, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(quality.pixelRatio);
+// Logarithmic depth per VERTEX for materials that opt in with the define TJ_VDEPTH (default stays three's per-fragment
+// gl_FragDepth, which is exact but switches the GPU's early depth test off: every hidden facade / ridge is fully shaded
+// and then thrown away). Per-vertex depth is exact at the vertices and reads slightly too far in between (~(dw/w)^2/4 of
+// the depth), so only classes without large triangles near the camera opt in. ctx.vdepthOn(cls): ?vd=bld,ter,... picks
+// classes for A/B runs, ?vd=0 none.
+{
+  const SC = THREE.ShaderChunk, wrap = (k, alt) => { SC[k] = '#ifdef TJ_VDEPTH\n' + alt + '\n#else\n' + SC[k] + '\n#endif'; };
+  wrap('logdepthbuf_pars_vertex', '#ifdef USE_LOGDEPTHBUF\n\tuniform float logDepthBufFC;\n#endif');
+  wrap('logdepthbuf_vertex', '#ifdef USE_LOGDEPTHBUF\n\tif ( projectionMatrix[ 2 ][ 3 ] == - 1.0 ) gl_Position.z = ( log2( max( 1e-6, 1.0 + gl_Position.w ) ) * logDepthBufFC - 1.0 ) * gl_Position.w;\n#endif');
+  wrap('logdepthbuf_pars_fragment', '');
+  wrap('logdepthbuf_fragment', '');
+  const vd = new URLSearchParams(location.search).get('vd'), VD_DEFAULT = ['bld'];
+  const on = new Set(vd === null ? VD_DEFAULT : vd.split(','));
+  ctx.vdepthOn = cls => on.has(cls);
+}
 renderer.setSize(innerWidth, innerHeight);
 renderer.domElement.id = 'gl';
 document.body.prepend(renderer.domElement);

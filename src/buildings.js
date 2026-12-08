@@ -1283,6 +1283,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
 function makeMaterial(sink = false) {
   const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0 });
   m.shadowSide = THREE.BackSide;   // closed volumes: avoids shadow acne on lit facades/roofs
+  if (ctx.vdepthOn?.('bld')) m.defines = { ...m.defines, TJ_VDEPTH: '' };   // per-vertex log depth (main.js): early-Z for the facades behind facades
   const atm = typeof SKY.ATMOS_GLSL === 'string' && SKY.ATMOS_GLSL.includes('atmSky') ? SKY.ATMOS_GLSL : null;
   m.onBeforeCompile = sh => {
     sh.uniforms.uNight = uniforms.uNight; sh.uniforms.uTime = uniforms.uTime; sh.uniforms.uSinkR = uniforms.uSinkR;

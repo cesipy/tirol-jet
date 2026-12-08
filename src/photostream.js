@@ -60,7 +60,8 @@ uniform sampler2D psHt, psHtMask, psMask; uniform vec4 psHXf, psHWin;
 // weight of the elevation ring at uv from its mask: R = valid (hard 0/1, linear filtered), G = soft weight
 float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return clamp((k.r - 0.75) * 4.0, 0.0, 1.0) * k.g; }
 `;
-  // rings finest -> coarsest into the terrain shader's extAcc / extRem (graphics.js ext.cover): same result as mixing them
+  // rings finest -> coarsest into the terrain shader's extAcc / extRem (graphics.js ext.cover; sampled at pXZ / pBlur, which
+  // groundmask.js moves off building footprints): same result as mixing them
   // coarse -> fine over the baked photo, but a ring is only sampled while something is still uncovered (near the camera the
   // finest ring covers everything: 1 anisotropic photo read instead of 4-6), and the baked photos are skipped there too
   for (let i = 0; i < SLOTS; i++) pars += `uniform sampler2D psTex${i}; uniform vec4 psXf${i}, psWin${i};\n`;
@@ -69,9 +70,9 @@ float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return cl
     // xf: uv = world.xz * xf.xy + xf.zw (uv = tile / N, relative to a multiple of N); win: window origin uv, log2(size), on
     cover += `
   if (extRem > 0.002 && psWin${i}.w > 0.0) {
-    vec2 uv = vW.xz * psXf${i}.xy + psXf${i}.zw, q = uv - psWin${i}.xy;
+    vec2 uv = pXZ * psXf${i}.xy + psXf${i}.zw, q = uv - psWin${i}.xy;
     if (min(q.x, q.y) > 0.0 && max(q.x, q.y) < 1.0) {
-      vec2 gx = dWx.xz * psXf${i}.xy, gy = dWy.xz * psXf${i}.xy;
+      vec2 gx = dWx.xz * psXf${i}.xy * pBlur, gy = dWy.xz * psXf${i}.xy * pBlur;
       float lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20)) + psWin${i}.z;
       float w = clamp((textureLod(psMask, uv, 0.0).${'rgba'[i]} - 0.5) * 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.5, 5.5, lod));
       if (w > 0.0) {
@@ -236,39 +237,88 @@ class Ring {
   }
 }
 
-// ------------------------------------------------------------------------------------------------ elevation worker
+// ------------------------------------------------------------------------------------------------ worker
+// One worker for the pixel work: Terrarium elevation PNG -> Float32, and Bavarian DOP tiles (fetch, no-data check, colour
+// correction with the dopfix field: desaturate by DOP_SAT, then x the bilinear low-frequency gain field in linear light,
+// like the baked photos) -> RGBA bytes (main thread: wrapped in an ImageData, no per-pixel work; was todo PF1).
+const DOP_SAT = 0.85;
 const WORKER_SRC = `
-let cv = null, g = null;
+let cv = null, g = null, cw = null, gw = null;
+let fix = null, fw = 0, fh = 0, P = 1, tx0 = 0, ty0 = 0;
+const SAT = ${DOP_SAT};
+const S2L = new Float32Array(256).map((_, i) => Math.pow(i / 255, 2.2)), L2S = new Uint8Array(4096).map((_, i) => Math.round(255 * Math.pow(i / 4095, 1 / 2.2)));
+const X0 = new Int32Array(256), XA = new Float32Array(256);
+function ctx2d() { if (!cv) { cv = new OffscreenCanvas(256, 256); g = cv.getContext('2d', { willReadFrequently: true }); } return g; }
+function mostlyData(bmp) {   // < 1 % no-data white (64² preview)
+  if (!cw) { cw = new OffscreenCanvas(64, 64); gw = cw.getContext('2d', { willReadFrequently: true }); }
+  gw.clearRect(0, 0, 64, 64); gw.drawImage(bmp, 0, 0, 64, 64);
+  const d = gw.getImageData(0, 0, 64, 64).data; let w = 0;
+  for (let k = 0; k < d.length; k += 4) if (d[k] > 251 && d[k + 1] > 251 && d[k + 2] > 251) w++;
+  return w < 64 * 64 * 0.01;
+}
+function dopFix(d, z, tx, ty) {
+  if (!fix) return;
+  const s = 2 ** (z - 12);
+  for (let i = 0; i < 256; i++) {
+    const fx = Math.min(fw - 1.001, Math.max(0, ((tx + (i + 0.5) / 256) / s - tx0) * P - 0.5));
+    X0[i] = fx | 0; XA[i] = fx - (fx | 0);
+  }
+  for (let j = 0; j < 256; j++) {
+    const fy = Math.min(fh - 1.001, Math.max(0, ((ty + (j + 0.5) / 256) / s - ty0) * P - 0.5)), y0 = fy | 0, b = fy - y0;
+    for (let i = 0; i < 256; i++) {
+      const a = XA[i], k00 = 3 * (y0 * fw + X0[i]), k01 = k00 + 3 * fw, q = 4 * (j * 256 + i);
+      const w00 = (1 - a) * (1 - b), w10 = a * (1 - b), w01 = (1 - a) * b, w11 = a * b;
+      const r = S2L[d[q]], gg = S2L[d[q + 1]], bl = S2L[d[q + 2]], l = 0.2126 * r + 0.7152 * gg + 0.0722 * bl;
+      let v = (l + (r - l) * SAT) * (fix[k00] * w00 + fix[k00 + 3] * w10 + fix[k01] * w01 + fix[k01 + 3] * w11);
+      d[q] = L2S[v >= 1 ? 4095 : v <= 0 ? 0 : (v * 4095) | 0];
+      v = (l + (gg - l) * SAT) * (fix[k00 + 1] * w00 + fix[k00 + 4] * w10 + fix[k01 + 1] * w01 + fix[k01 + 4] * w11);
+      d[q + 1] = L2S[v >= 1 ? 4095 : v <= 0 ? 0 : (v * 4095) | 0];
+      v = (l + (bl - l) * SAT) * (fix[k00 + 2] * w00 + fix[k00 + 5] * w10 + fix[k01 + 2] * w01 + fix[k01 + 5] * w11);
+      d[q + 2] = L2S[v >= 1 ? 4095 : v <= 0 ? 0 : (v * 4095) | 0];
+    }
+  }
+}
 self.onmessage = async (e) => {
-  const { id, url } = e.data;
+  const m = e.data;
+  if (m.fix) { ({ fix, fw, fh, P, tx0, ty0 } = m); return; }
+  const { id, url } = m;
   try {
     const r = await fetch(url);
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const blob = await r.blob();
+    if (m.kind === 'dop') {
+      const bmp = await createImageBitmap(blob);
+      if (bmp.width !== 256 || bmp.height !== 256) { bmp.close(); throw new Error('size ' + bmp.width); }
+      if (m.check && !mostlyData(bmp)) { bmp.close(); throw new Error('no data (outside Bavaria)'); }
+      const c = ctx2d(); c.clearRect(0, 0, 256, 256); c.drawImage(bmp, 0, 0); bmp.close();
+      const px = c.getImageData(0, 0, 256, 256).data;
+      dopFix(px, m.z, m.tx, m.ty);
+      self.postMessage({ id, px, bytes: blob.size }, [px.buffer]);
+      return;
+    }
     const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none', premultiplyAlpha: 'none' });
-    if (!cv) { cv = new OffscreenCanvas(256, 256); g = cv.getContext('2d', { willReadFrequently: true }); }
-    g.clearRect(0, 0, 256, 256); g.drawImage(bmp, 0, 0); bmp.close();
-    const d = g.getImageData(0, 0, 256, 256).data, f = new Float32Array(65536);
+    const c = ctx2d(); c.clearRect(0, 0, 256, 256); c.drawImage(bmp, 0, 0); bmp.close();
+    const d = c.getImageData(0, 0, 256, 256).data, f = new Float32Array(65536);
     for (let k = 0; k < 65536; k++) f[k] = d[4 * k] * 256 + d[4 * k + 1] + d[4 * k + 2] / 256 - 32768;
     self.postMessage({ id, f, bytes: blob.size }, [f.buffer]);
   } catch (err) { self.postMessage({ id, err: String(err) }); }
 };`;
 let worker = null, workerId = 0;
 const workerCb = new Map();
-function fetchElev(url) {
+function workerJob(msg) {
   return new Promise((res, rej) => {
     const id = ++workerId;
     workerCb.set(id, { res, rej });
-    worker.postMessage({ id, url });
+    worker.postMessage({ id, ...msg });
   });
 }
+const fetchElev = url => workerJob({ url });
 // ---- source per tile: basemap.at covers Austria only, the Bavarian DOP40 (WMS, geodaten.bayern.de, CC BY 4.0) Bavaria only;
 // both are white outside. data/img/bavaria.png (64 px per z12 tile, tools/build_map.py) says where the DOP has data: a tile
 // mostly in Bavaria is fetched from the DOP WMS, else from basemap.at; tiles near the border are checked and rejected when
 // > 1 % no-data white (the coarser ring / the baked photo, which is composited from both, shows there).
 // Live DOP tiles get the same colour correction as the baked photos (data/img/dopfix.png: desaturate by DOP_SAT, then a
 // per-channel low-frequency gain field towards Sentinel-2 / basemap.at tones, linear light), so they match.
-const DOP_SAT = 0.85;
 const DOP_URL = (z, x, y) => {
   const m = t => t / 2 ** z * 2 * Math.PI * 6378137 - Math.PI * 6378137;
   return `https://geoservices.bayern.de/od/wms/dop/v1/dop40?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=by_dop40c&STYLES=&SRS=EPSG:3857&WIDTH=256&HEIGHT=256&FORMAT=image/jpeg&BBOX=${m(x)},${-m(y + 1)},${m(x + 1)},${-m(y)}`;
@@ -286,6 +336,7 @@ async function loadAux() {
     const d = await px('data/img/dopfix.png'), n = d.width * d.height, f = new Float32Array(3 * n);
     for (let k = 0; k < n; k++) for (let c = 0; c < 3; c++) f[3 * k + c] = 2 ** ((d.data[4 * k + c] - 128) / 64);
     aux.fix = f; aux.fw = d.width; aux.fh = d.height;
+    sendFix();
   } catch (e) { console.warn('[ps] dopfix.png', e); }
 }
 // share of a tile that is in Bavaria (9 samples of the mask)
@@ -303,30 +354,10 @@ function photoSource(z, tx, ty) {
   const b = bavShare(z, tx, ty);
   return b >= 0.5 ? { url: DOP_URL(z, tx, ty), check: b < 1, dop: true } : { url: PHOTO_URL(z, tx, ty), check: b > 0 || !aux.bav, dop: false };
 }
-const S2L = new Float32Array(256).map((_, i) => Math.pow(i / 255, 2.2)), L2S = new Uint8Array(4096).map((_, i) => Math.round(255 * Math.pow(i / 4095, 1 / 2.2)));
-let _fc = null;
-function dopFix(bmp, z, tx, ty) {   // -> ImageData 256² (corrected like the baked photos)
-  _fc ??= new OffscreenCanvas(TS, TS).getContext('2d', { willReadFrequently: true });
-  _fc.drawImage(bmp, 0, 0); bmp.close();
-  const img = _fc.getImageData(0, 0, TS, TS), d = img.data, F = aux.fix;
-  if (!F) return img;
-  const s = 2 ** (z - 12), P = aux.fw / ((ctx.world.W / ctx.world.CHUNK) | 0), fw = aux.fw, fh = aux.fh;
-  for (let j = 0; j < TS; j++) {
-    const fy = Math.min(fh - 1.001, Math.max(0, ((ty + (j + 0.5) / TS) / s - aux.ty0) * P - 0.5)), y0 = fy | 0, b = fy - y0;
-    for (let i = 0; i < TS; i++) {
-      const fx = Math.min(fw - 1.001, Math.max(0, ((tx + (i + 0.5) / TS) / s - aux.tx0) * P - 0.5)), x0 = fx | 0, a = fx - x0;
-      const k00 = 3 * (y0 * fw + x0), k10 = k00 + 3, k01 = k00 + 3 * fw, k11 = k01 + 3, q = 4 * (j * TS + i);
-      const r = S2L[d[q]], g = S2L[d[q + 1]], bl = S2L[d[q + 2]], l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-      const w00 = (1 - a) * (1 - b), w10 = a * (1 - b), w01 = (1 - a) * b, w11 = a * b;
-      const c = [r, g, bl];
-      for (let ch = 0; ch < 3; ch++) {
-        const f = F[k00 + ch] * w00 + F[k10 + ch] * w10 + F[k01 + ch] * w01 + F[k11 + ch] * w11;
-        const v = (l + (c[ch] - l) * DOP_SAT) * f;
-        d[q + ch] = L2S[v >= 1 ? 4095 : v <= 0 ? 0 : (v * 4095) | 0];
-      }
-    }
-  }
-  return img;
+// the colour correction runs in the worker (WORKER_SRC dopFix): it gets the field once
+function sendFix() {
+  if (!worker || !aux.fix) return;
+  worker.postMessage({ fix: aux.fix, fw: aux.fw, fh: aux.fh, P: aux.fw / ((ctx.world.W / ctx.world.CHUNK) | 0), tx0: aux.tx0, ty0: aux.ty0 });
 }
 let _wc = null;
 function mostlyData(bmp) {
@@ -339,13 +370,18 @@ function mostlyData(bmp) {
   return w < S * S * 0.01;
 }
 async function fetchPhoto(src, z, tx, ty) {
+  if (src.dop && worker) {   // fetch + check + colour correction in the worker -> ImageData (uploaded like a bitmap)
+    const m = await workerJob({ kind: 'dop', url: src.url, check: src.check, z, tx, ty });
+    stats.bytes += m.bytes || 0; stats.dop++;
+    return new ImageData(new Uint8ClampedArray(m.px.buffer), TS, TS);
+  }
   const r = await fetch(src.url, { mode: 'cors' });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const blob = await r.blob();
   const bmp = await createImageBitmap(blob);
   stats.bytes += blob.size;
   if (src.check && !mostlyData(bmp)) { bmp.close(); throw new Error('no data (outside ' + (src.dop ? 'Bavaria)' : 'Austria)')); }
-  if (src.dop) { stats.dop++; return dopFix(bmp, z, tx, ty); }
+  if (src.dop) { stats.dop++; return bmp; }   // (no worker: uncorrected)
   return bmp;
 }
 
@@ -553,10 +589,13 @@ export async function init() {
       worker.onmessage = e => {
         const cb = workerCb.get(e.data.id); if (!cb) return;
         workerCb.delete(e.data.id);
-        if (e.data.err) cb.rej(e.data.err); else { stats.bytesElev += e.data.bytes || 0; cb.res(e.data.f); }
+        if (e.data.err) cb.rej(e.data.err);
+        else if (e.data.px) cb.res(e.data);
+        else { stats.bytesElev += e.data.bytes || 0; cb.res(e.data.f); }
       };
     }
   } catch (e) { worker = null; }
+  sendFix();   // (if dopfix.png was faster than this)
   ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG, pending };
   build(ctx.quality?.level || 'medium');
   ctx.terrainExt.set(shaderExt());

@@ -112,13 +112,19 @@ const DETAIL_GLSL = /* glsl */`
 //                `extRem` (share still uncovered, starts at 1) by (1 - its weight); the baked base / hi-res photos are only
 //                sampled while extRem > 0 (near the camera the finest ring usually covers everything: 2 texture reads saved),
 //   ext.albedo – may replace the photo colour `alb` afterwards, ext.defines / ext.uniforms are merged in.
+//   ext.pre    – runs before ext.cover: may move the photo sample position `pXZ` (world x/z, default vW.xz) and widen the
+//                photo filter footprint by `pBlur` (≥ 1); every photo read (streamed rings + baked photos) follows them
+//                (groundmask.js: photo colour under building footprints is taken from the ground next to them).
 // Available to the extension code: vW, dist, rd, dWx / dWy (screen derivatives of vW), nGeo (vertex normal), n, alb.
+// Several modules can extend the shader: ctx.terrainExt.set(ext) (photostream.js) + ctx.terrainExt.add(name, ext); the
+// parts are concatenated in insertion order.
 function terrainFS(ext = {}) {
   return /* glsl */`
 uniform sampler2D map, mapHi, waterMap, detA, detB;
 uniform float hiOn, uTime, detOn;
 uniform vec3 hiGain;
 uniform vec4 hiEdge;   // fade hi-res photo out towards edges whose neighbour has none: left, right, north, south
+uniform vec4 uvK;      // whole-map uv per world metre (x, z) and the per-chunk photo factor (hiXf.x, hiXf.z)
 varying vec2 vUv, vUvHi; varying vec3 vW, vN;
 #include <common>
 #include <logdepthbuf_pars_fragment>
@@ -132,13 +138,16 @@ void main() {
   vec3 nGeo = normalize(vN), n = nGeo;
   ${ext.normal || ''}
   vec3 extAcc = vec3(0.0); float extRem = 1.0;
+  vec2 pXZ = vW.xz; float pBlur = 1.0;
+  ${ext.pre || ''}
   ${ext.cover || ''}
   vec3 alb = vec3(0.0);
   vec2 uvDx = dFdx(vUv), uvDy = dFdy(vUv), hiDx = dFdx(vUvHi), hiDy = dFdy(vUvHi);   // (outside the non-uniform branch)
   if (extRem > 0.002) {
-    alb = textureGrad(map, vUv, uvDx, uvDy).rgb;
+    vec2 pd = (pXZ - vW.xz) * uvK.xy, pUv = vUv + pd, pUvHi = vUvHi + pd * uvK.zw;
+    alb = textureGrad(map, pUv, uvDx * pBlur, uvDy * pBlur).rgb;
     if (hiOn > 0.0) {
-      vec3 hi = textureGrad(mapHi, vUvHi, hiDx, hiDy).rgb * hiGain;
+      vec3 hi = textureGrad(mapHi, pUvHi, hiDx * pBlur, hiDy * pBlur).rgb * hiGain;
       float f = hiOn;
       f = min(f, mix(1.0, smoothstep(0.0, 0.035, vUvHi.x), hiEdge.x));
       f = min(f, mix(1.0, smoothstep(0.0, 0.035, 1.0 - vUvHi.x), hiEdge.y));
@@ -286,16 +295,29 @@ function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
     uniforms: {
       ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
       hiOn: { value: 0 }, hiXf: { value: new THREE.Vector4(w.NCX, cx, w.NCY, w.NCY - 1 - cy) }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
+      uvK: { value: new THREE.Vector4(1 / w.WM, -1 / w.DM, w.NCX, w.NCY) },
       detA: detAUniform, detB: detBUniform, detOn: detOnUniform, ...(terrainExt.uniforms || {}),
     },
     vertexShader: TERRAIN_VS, fragmentShader: terrainFS(terrainExt), fog: false,
   });
 }
-// photostream.js (or any module) extends the terrain shader: ctx.terrainExt.set({ pars, normal, albedo, defines, uniforms })
-// (uniform objects are shared by reference across all chunk materials; the materials recompile once)
+// photostream.js (or any module) extends the terrain shader: ctx.terrainExt.set({ pars, normal, pre, cover, albedo, defines,
+// uniforms }); further modules add their own part with ctx.terrainExt.add(name, ext) (groundmask.js). Parts are concatenated
+// in insertion order (uniform objects are shared by reference across all chunk materials; the materials recompile once).
+const extParts = new Map([['main', {}]]);
+function mergeExt() {
+  const o = { pars: '', normal: '', pre: '', cover: '', albedo: '', uniforms: {}, defines: {} };
+  for (const e of extParts.values()) {
+    for (const k of ['pars', 'normal', 'pre', 'cover', 'albedo']) o[k] += e[k] || '';
+    Object.assign(o.uniforms, e.uniforms || {}); Object.assign(o.defines, e.defines || {});
+  }
+  return o;
+}
 ctx.terrainExt = {
-  set(ext) {
-    terrainExt = ext || {};
+  set(ext) { extParts.set('main', ext || {}); this.apply(); },
+  add(name, ext) { extParts.set(name, ext || {}); this.apply(); },
+  apply() {
+    terrainExt = mergeExt();
     for (const m of terrainMats.values()) {
       Object.assign(m.uniforms, terrainExt.uniforms || {});
       m.defines = { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) };

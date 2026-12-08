@@ -115,7 +115,8 @@ const DETAIL_GLSL = /* glsl */`
 //   ext.pre    – runs before ext.cover: may move the photo sample position `pXZ` (world x/z, default vW.xz) and widen the
 //                photo filter footprint by `pBlur` (≥ 1); every photo read (streamed rings + baked photos) follows them
 //                (groundmask.js: photo colour under building footprints is taken from the ground next to them).
-// Available to the extension code: vW, dist, rd, dWx / dWy (screen derivatives of vW), nGeo (vertex normal), n, alb.
+// Available to the extension code: vW, dist, rd, dWx / dWy (screen derivatives of vW), nGeo (vertex normal), n, alb;
+// `skyOcc` (1) multiplies the ambient light (sky occlusion of the ground, set in pre / cover / albedo).
 // Several modules can extend the shader: ctx.terrainExt.set(ext) (photostream.js) + ctx.terrainExt.add(name, ext); the
 // parts are concatenated in insertion order.
 function terrainFS(ext = {}) {
@@ -123,6 +124,7 @@ function terrainFS(ext = {}) {
 uniform sampler2D map, mapHi, waterMap, detA, detB;
 uniform float hiOn, uTime, detOn;
 uniform vec3 hiGain;
+uniform vec4 uCity;    // Munich ground tone: centre x, z, full-strength radius, fade-out radius (m)
 uniform vec4 hiEdge;   // fade hi-res photo out towards edges whose neighbour has none: left, right, north, south
 uniform vec4 uvK;      // whole-map uv per world metre (x, z) and the per-chunk photo factor (hiXf.x, hiXf.z)
 varying vec2 vUv, vUvHi; varying vec3 vW, vN;
@@ -139,6 +141,7 @@ void main() {
   ${ext.normal || ''}
   vec3 extAcc = vec3(0.0); float extRem = 1.0;
   vec2 pXZ = vW.xz; float pBlur = 1.0;
+  float skyOcc = 1.0;   // share of the sky the ground sees (extensions: groundmask.js building AO), scales the ambient light
   ${ext.pre || ''}
   ${ext.cover || ''}
   vec3 alb = vec3(0.0);
@@ -158,6 +161,17 @@ void main() {
   }
   alb = alb * extRem + extAcc;
   ${ext.albedo || ''}
+  // Munich: the (colour-harmonised) DOP shows streets, squares and flat concrete as near-white beige (~200 sRGB, brighter than
+  // the grass and the facades): bright, weakly saturated ground is toned down towards asphalt / paving grey
+  if (uCity.w > 0.0) {
+    float cf = 1.0 - smoothstep(uCity.z, uCity.w, length(vW.xz - uCity.xy));
+    if (cf > 0.0) {
+      vec3 cs = sqrt(max(alb, 0.0));                                   // ~ perceptual photo colour
+      float cmx = max(cs.r, max(cs.g, cs.b)), cl = dot(cs, vec3(0.3, 0.59, 0.11));
+      float ck = cf * (1.0 - smoothstep(0.14, 0.3, (cmx - min(cs.r, min(cs.g, cs.b))) / max(cmx, 1e-3))) * smoothstep(0.55, 0.78, cl);
+      alb = mix(alb, vec3(dot(alb, vec3(0.2126, 0.7152, 0.0722))), 0.4 * ck) * (1.0 - 0.35 * ck);
+    }
+  }
   // soft mid-scale variation (breaks up the blur of the coarse photo; weak where the streamed photo is sharp)
   float fade = 1.0 - smoothstep(250.0, 2600.0, dist);
   if (fade > 0.0) {
@@ -190,6 +204,7 @@ ${DETAIL_GLSL}
   if (sv > 0.0 && ndl > -atmLight.x) sv *= tjSunShadow(vW, nGeo);   // x cascaded object shadows (shadows.js), only where the sun reaches
   vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);
   amb += atmHorSun * 0.12 * max(dot(n.xz, normalize(atmSun.xz + 1e-5)), 0.0);   // warm skylight from the sunset side
+  amb *= skyOcc;
   vec3 E = amb + atmSunCol * (lam * atmLight.y * sv) + atmBlastLight(vW, n);   // + FAEB flash (blast.js)
   vec3 col = alb * E;
   col += atmSunCol * (sparkle * sv * step(0.0, ndl));
@@ -287,6 +302,7 @@ const grey = new THREE.DataTexture(new Uint8Array([128, 128, 128, 128]), 1, 1); 
 const waterUniform = { value: black };
 const detAUniform = { value: grey }, detBUniform = { value: grey }, detOnUniform = { value: Q.get('detail') === '0' ? 0 : 1 };
 const terrainMats = new Map();   // "cx,cy" -> material
+const cityUniform = { value: new THREE.Vector4() };   // set in init (uCity, Munich ground tone)
 let terrainExt = {};
 function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
   const w = ctx.world;
@@ -296,7 +312,7 @@ function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
       ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
       hiOn: { value: 0 }, hiXf: { value: new THREE.Vector4(w.NCX, cx, w.NCY, w.NCY - 1 - cy) }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
       uvK: { value: new THREE.Vector4(1 / w.WM, -1 / w.DM, w.NCX, w.NCY) },
-      detA: detAUniform, detB: detBUniform, detOn: detOnUniform, ...(terrainExt.uniforms || {}),
+      detA: detAUniform, detB: detBUniform, detOn: detOnUniform, uCity: cityUniform, ...(terrainExt.uniforms || {}),
     },
     vertexShader: TERRAIN_VS, fragmentShader: terrainFS(terrainExt), fog: false,
   });
@@ -943,15 +959,46 @@ if (Q.get('cam')) {
 }
 
 // ------------------------------------------------------------------------------------------------ init / update
+// ground ring beyond the map edge (world.js): lit with the terrain's own model (flat normal), albedo tuned to the edge photos
+// (sRGB). The old dark Lambert ring (0x46523c), seen through the haze, read as a dark
+// blue sea band on the horizon north of Munich (the map edge is ~11 km from Marienplatz)
+const RING_VS = /* glsl */`
+varying vec3 vW;
+#include <common>
+#include <logdepthbuf_pars_vertex>
+void main() {
+  vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
+  gl_Position = projectionMatrix * viewMatrix * w;
+  #include <logdepthbuf_vertex>
+}`;
+const RING_FS = /* glsl */`
+uniform vec3 uAlb;
+varying vec3 vW;
+#include <common>
+#include <logdepthbuf_pars_fragment>
+${ATMOS_GLSL}
+void main() {
+  #include <logdepthbuf_fragment>
+  float lam = clamp((atmSun.y + atmLight.x) / (1.0 + atmLight.x), 0.0, 1.0);
+  vec3 E = atmAmbSky + atmSunCol * (lam * atmLight.y * atmWxSun(vW.y));   // (no terrain-shadow lookup: outside its texture)
+  gl_FragColor = vec4(atmApply(uAlb * E, cameraPosition, vW - cameraPosition), 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+function makeRingMaterial() {
+  return new THREE.ShaderMaterial({ defines: { ATM_U: '' }, vertexShader: RING_VS, fragmentShader: RING_FS,
+    uniforms: { ...ATM_UNIFORMS, uAlb: { value: new THREE.Color(0x8c9784) } } });   // (sRGB hex -> linear; brighter than the mean border photo 0x667263: matches the relit edge chunks)
+}
 export async function init() {
   const { world, scene } = ctx;
+  { const c = world.ll2world(48.1374, 11.5755); if (Q.get('citytone') !== '0') cityUniform.value.set(c.x, c.z, 8000, 12500); }   // Marienplatz
   // terrain materials
   for (const m of world.chunks) {
     const mat = makeTerrainMaterial(ctx.orthoTex, m.userData.cx, m.userData.cy);
     m.material.dispose(); m.material = mat;
     terrainMats.set(`${m.userData.cx},${m.userData.cy}`, mat);
   }
-  for (const c of world.terrain.children) if (!world.chunks.includes(c)) c.material = new THREE.MeshLambertMaterial({ color: 0x46523c });
+  for (const c of world.terrain.children) if (!world.chunks.includes(c)) c.material = c.name === 'groundRing' ? makeRingMaterial() : new THREE.MeshLambertMaterial({ color: 0x46523c });
   // the OSM water module (water.js, window.WATER) draws the Inn as a mesh: then no colour-based mask (waterMap stays black -> the
   // shader's water branch is never taken, no double glint)
   setTimeout(() => { try { if (!window.WATER) buildWaterMask(); } catch (e) { console.warn('water mask', e); } }, 50);

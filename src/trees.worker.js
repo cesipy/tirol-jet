@@ -9,7 +9,7 @@
 // GPU attribute layout (iPos f32x4, iData f32x4 with w = slot + 2 * newlyIncluded, iCol u8x3, iDmg u8x2), per kind
 // (0 conifer, 1 broadleaf), sent as transferables. The worker keeps a mirror of every live tile (positions + undamaged
 // colours) so new blast circles / a damage reset become per-tile colour/damage patches here as well.
-// Messages in:  init {era,FM,FW,FH,hts,W,H,cell,WM,DM,rw,photo,photoW,photoH} | bld {pts,off,box} | dmg {areas,epoch}
+// Messages in:  init {era,FM,FW,FH,hts,W,H,cell,WM,DM,rw,photo,photoW,photoH,photoBase,ptx0,pty0,coreJ} | bld {pts,off,box} | dmg {areas,epoch}
 //               gen {era,R,D0,HY,list:[{key,ti,tj,cx,cy,cz,force}]} | drop {key} | reset {era}
 //               buf {buf} (a 'tiles' buffer handed back for reuse)
 // Messages out: meta {ntx,nty,cnt,y0,y1} | tiles {era,buf,nf,nb,items:[{key,replace,n:[n0,n1],f:[..],b:[..]}]}
@@ -24,7 +24,15 @@ const thash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5
 export function createCore(post) {
   let FM = null, FW = 0, FH = 0, PX = 1, PZ = 1, hts = null, W = 0, H = 0, cell = 1, WM = 0, DM = 0, X0 = 0, Z0 = 0, rw = null;
   let photo = null, photoW = 0, photoH = 0, S2L = null;
+  // per-tile orthophotos (data/img/t/TX_TY.jpg, 768 px per z12 tile = one px per forest-mask pixel): crown colour of each
+  // tree from the photo pixel under it; in the Bavarian rows (OSM forest polygons) candidates on pixels that show no
+  // canopy (meadow, path, water, roof) are dropped. Fetched + decoded here on demand (LRU of PT_MAX tiles).
+  let photoBase = null, ptx0 = 0, pty0 = 0, coreJ = Infinity;
+  const ptiles = new Map(), PT_MAX = 10;
+  let useT = 0;
   let bld = null;            // { pts Float64Array, off Int32Array (n+1), box Float64Array 4n, grid Map }
+  const bldR = new Map();    // Bavarian building tiles: key -> { pts, ro (ring starts), bo (first ring per building), box, grid, x0, z0, x1, z1 }
+  let city = null;           // { x, z, r }: urban trees from the photo canopy within r of the centre (Bavarian rows)
   let areas = [], epoch = -1, seenId = 0, era = 0;
   const tiles = new Map();   // key -> { box:[x0,z0,x1,z1], k:[{n, xz:Float32Array, col0:Uint8Array, col:Uint8Array, dmg:Uint8Array}] x2, damaged }
 
@@ -58,8 +66,40 @@ export function createCore(post) {
       }
       if (c) return true;
     }
+    return inRegion(x, z);
+  };
+  const inRegion = (x, z) => {   // streamed Bavarian footprints (even-odd over the outer ring + courtyards)
+    for (const R of bldR.values()) {
+      if (x < R.x0 || x > R.x1 || z < R.z0 || z > R.z1) continue;
+      const a = R.grid.get(Math.floor(x / 50) * 100003 + Math.floor(z / 50)); if (!a) continue;
+      const P = R.pts, B = R.box;
+      for (let q = 0; q < a.length; q++) {
+        const b = a[q];
+        if (x < B[4 * b] || x > B[4 * b + 2] || z < B[4 * b + 1] || z > B[4 * b + 3]) continue;
+        let c = false;
+        for (let r = R.bo[b]; r < R.bo[b + 1]; r++) {
+          const s = R.ro[r], n = (R.ro[r + 1] - s) / 2;
+          for (let i = 0, j = n - 1; i < n; j = i++) {
+            const xi = P[s + 2 * i], zi = P[s + 2 * i + 1], xj = P[s + 2 * j], zj = P[s + 2 * j + 1];
+            if ((zi > z) !== (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) c = !c;
+          }
+        }
+        if (c) return true;
+      }
+    }
     return false;
   };
+  function setRegion(m) {
+    const { key, pts, ro, bo, box } = m, n = bo.length - 1, grid = new Map(), G = 50;
+    let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
+    for (let b = 0; b < n; b++) {
+      x0 = Math.min(x0, box[4 * b]); z0 = Math.min(z0, box[4 * b + 1]); x1 = Math.max(x1, box[4 * b + 2]); z1 = Math.max(z1, box[4 * b + 3]);
+      for (let gx = Math.floor(box[4 * b] / G); gx <= Math.floor(box[4 * b + 2] / G); gx++) for (let gz = Math.floor(box[4 * b + 1] / G); gz <= Math.floor(box[4 * b + 3] / G); gz++) {
+        const k = gx * 100003 + gz; let a = grid.get(k); if (!a) grid.set(k, a = []); a.push(b);
+      }
+    }
+    bldR.set(key, { pts, ro, bo, box, grid, x0, z0, x1, z1 });
+  }
 
   // ---- blast damage (same rules as before: level by u = distance / r)
   const DMG = { lv: 0, b: 0, ang: 0 };
@@ -118,6 +158,37 @@ export function createCore(post) {
     for (let k = 0; k < 2; k++) tmp[k] = { pos: new Float32Array(cap * 4), dat: new Float32Array(cap * 4), col: new Uint8Array(cap * 3), n: 0 };
   }
   const NC = TP * TP * 2;
+  const PSX = new Float64Array(6);
+  const TONE = [[1.08, 1.08, 0.86], [0.88, 0.93, 0.95], [1.04, 1.04, 1.1], [1.0, 1.0, 1.0], [0.92, 0.97, 1.08]];
+  const ptKey = (i, j) => Math.floor(j / 768) * 64 + Math.floor(i / 768);
+  function photoOf(i, j) {   // decoded photo of the z12 tile holding forest pixel (i, j), or null
+    const e = ptiles.get(ptKey(i, j)); if (!e || !e.px) return null;
+    e.t = ++useT; return e;
+  }
+  function loadPhoto(key) {   // -> promise (resolves when decoded / failed)
+    let e = ptiles.get(key);
+    if (e) { e.t = ++useT; return e.p; }
+    e = { px: null, w: 0, h: 0, t: ++useT, p: null };
+    ptiles.set(key, e);
+    const url = photoBase + (ptx0 + key % 64) + '_' + (pty0 + Math.floor(key / 64)) + '.jpg';
+    e.p = (async () => {
+      try {
+        const r = await fetch(url); if (!r.ok) return;
+        const bmp = await createImageBitmap(await r.blob());
+        const c = new OffscreenCanvas(bmp.width, bmp.height), g = c.getContext('2d', { willReadFrequently: true });
+        g.drawImage(bmp, 0, 0); if (bmp.close) bmp.close();
+        const d = g.getImageData(0, 0, c.width, c.height);
+        e.px = d.data; e.w = d.width; e.h = d.height;
+      } catch (err) { /* no photo: the coarse tint is used */ }
+    })();
+    if (ptiles.size > PT_MAX) {   // drop the least recently used decoded tile
+      let lk = -1, lt = Infinity;
+      for (const [k, x] of ptiles) if (x.px && x !== e && x.t < lt) { lt = x.t; lk = k; }
+      if (lk >= 0) ptiles.delete(lk);
+    }
+    return e.p;
+  }
+  const canPhoto = () => photoBase && typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap !== 'undefined';
   function evalTile(m, cfg, out) {
     const { key, ti, tj, cx, cy, cz } = m, { R, D0, HY } = cfg;
     const i0 = ti * TP, j0 = tj * TP, i1 = Math.min(FW, i0 + TP), j1 = Math.min(FH, j0 + TP);
@@ -141,6 +212,9 @@ export function createCore(post) {
       replace = ex >= 32 && ex >= 0.2 * n;
     }
     const inc = t.inc, ninc = replace ? new Uint8Array(NC) : inc;
+    const PT = photoOf(i0, j0), PTW = PT ? PT.w : 0, PTH = PT ? PT.h : 0, PI0 = PT ? Math.floor(i0 / 768) * 768 : 0, PJ0 = PT ? Math.floor(j0 / 768) * 768 : 0;
+    const PS = PT ? PTW / 768 : 1;
+    const UT = PT && urbanTile(i0, j0, i1, j1);
     const KU = keepUpper(D0, R), KN = KU.length - 1, D2 = D0 * 0.9, Rr = R + HY;
     ensure(NC);
     tmp[0].n = tmp[1].n = 0;
@@ -149,9 +223,15 @@ export function createCore(post) {
       if (Math.abs(z0 - cz) - PZ > Rr) continue;
       for (let i = i0; i < i1; i++) {
         const kk = j * FW + i;
-        if (!((FM[kk >> 3] >> (kk & 7)) & 1)) continue;
+        let urb = false;
+        if (!((FM[kk >> 3] >> (kk & 7)) & 1)) {   // not forest: maybe an urban tree (photo canopy)
+          if (!UT) continue;
+          if (!canopyAt(PT, Math.min(PTW - 1, Math.floor((i - PI0 + 0.5) * PS)), Math.min(PTH - 1, Math.floor((j - PJ0 + 0.5) * PS)))) continue;
+          if (Math.hypot((i + 0.5) * PX + X0 - city.x, z0 - city.z) > city.r) continue;
+          urb = true;
+        }
         const x0 = (i + 0.5) * PX + X0;
-        for (let slot = 0; slot < 2; slot++) {
+        for (let slot = 0; slot < (urb ? 1 : 2); slot++) {
           const cid = ((j - j0) * TP + (i - i0)) * 2 + slot, was = inc[cid];
           if (was && !replace) continue;
           const r = hash2(i, j, 11 + slot * 7);
@@ -173,16 +253,55 @@ export function createCore(post) {
           if (sl > 1.0) continue;                                // > 45 deg: rock
           if (inRunway(x, z)) continue;
           if (inBuilding(x, z)) continue;
+          if (urb && (inBuilding(x + 2.5, z) || inBuilding(x - 2.5, z) || inBuilding(x, z + 2.5) || inBuilding(x, z - 2.5))) continue;   // trunk clear of the walls
+          const bav = j < coreJ;
+          // the photo pixel under the tree (3 x 3 mean, sRGB 0..1 and linear)
+          let ps = null;
+          if (PT) {
+            const li = Math.min(PTW - 1, Math.floor((i - PI0 + 0.5) * PS)), lj = Math.min(PTH - 1, Math.floor((j - PJ0 + 0.5) * PS)), D = PT.px;
+            let r = 0, g = 0, b = 0, wsum = 0;
+            for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+              const qi = Math.min(PTW - 1, Math.max(0, li + di)), qj = Math.min(PTH - 1, Math.max(0, lj + dj)), q = 4 * (qj * PTW + qi), wq = di || dj ? 1 : 4;
+              r += D[q] * wq; g += D[q + 1] * wq; b += D[q + 2] * wq; wsum += wq;
+            }
+            r /= wsum; g /= wsum; b /= wsum;
+            ps = PSX; ps[0] = r / 255; ps[1] = g / 255; ps[2] = b / 255; ps[3] = S2L[r | 0]; ps[4] = S2L[g | 0]; ps[5] = S2L[b | 0];
+            if (bav) {   // OSM forest polygon: no canopy in the photo here (bright meadow / path, grey / red / blue) -> no tree
+              const L = 0.3 * ps[0] + 0.59 * ps[1] + 0.11 * ps[2], gr = ps[1] - Math.max(ps[0], ps[2]);
+              if (L > 0.46 || gr < -0.035) continue;
+            }
+          }
           ninc[cid] = 1;
-          const conP = Math.min(0.97, Math.max(0.35, 0.5 + (y - 650) / 600 + sl * 0.25));
+          // conifer share: by altitude / slope (Tyrol as before); the Bavarian lowland (Munich parks, river woods) is mostly
+          // broadleaf, and a dark blue-green photo pixel hints at spruce / pine
+          let conP = urb ? 0.06 : bav ? Math.min(0.97, Math.max(0.2, 0.22 + (y - 600) / 500 + sl * 0.25)) : Math.min(0.97, Math.max(0.35, 0.5 + (y - 650) / 600 + sl * 0.25));
+          if (bav && ps) conP = Math.min(0.97, conP + 0.4 * Math.min(1, Math.max(0, (0.25 - (0.3 * ps[0] + 0.59 * ps[1] + 0.11 * ps[2])) / 0.1)) * Math.min(1, Math.max(0, (ps[2] - ps[0] + 0.01) / 0.04)));
           const kind = hash2(i, j, 21 + slot) < conP ? 0 : 1;
           const tl = 1 - 0.55 * Math.min(1, Math.max(0, (y - 1450) / 450));   // smaller towards the tree line
-          const h = (kind ? 12 + 11 * hash2(i, j, 31 + slot) : 15 + 16 * hash2(i, j, 31 + slot)) * tl;
-          const w = h * (kind ? 0.45 + 0.15 * hash2(i, j, 41) : 0.28 + 0.07 * hash2(i, j, 41));
+          const hh = hash2(i, j, 31 + slot), hw = hash2(i, j, 41);
+          // Bavarian broadleaf: old park / riverside trees (lime, oak, beech, maple, chestnut) with broad crowns
+          // (urban: street / courtyard trees, smaller)
+          const h = (kind ? (urb ? 9 + 11 * hh : bav ? 13 + 14 * hh : 12 + 11 * hh) : (urb ? 10 + 10 * hh : 15 + 16 * hh)) * tl;
+          const w = h * (kind ? (bav ? 0.55 + 0.25 * hw : 0.45 + 0.15 * hw) : 0.28 + 0.07 * hw);
           const v = hash2(i, j, 51 + slot);
           let c0, c1, c2;
           if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
-          if (photo) {
+          if (ps) {
+            // crown colour from the photo canopy (the photo is the terrain albedo; a crown is a little brighter than the
+            // canopy average it makes with its own shade), kept in a plausible foliage range, + the species tone
+            // (photo canopy ~ albedo x its mean shading ~0.6 of the flat-ground light), saturation x 1.15
+            const k = 2.3, pl0 = 0.2126 * ps[3] + 0.7152 * ps[4] + 0.0722 * ps[5];
+            const pr = (pl0 + (ps[3] - pl0) * 1.15) * k, pg = (pl0 + (ps[4] - pl0) * 1.15) * k, pb = Math.max(0, pl0 + (ps[5] - pl0) * 1.15) * k, pl = pl0 * k;
+            const lt = Math.min(0.15, Math.max(0.026, pl)) / Math.max(pl, 1e-4);
+            const m = 0.7;   // (+ a little warmer: the photo canopy is bluish from the shade in it)
+            c0 = c0 * (1 - m) + pr * lt * m * 1.08; c1 = c1 * (1 - m) + pg * lt * m * 1.04; c2 = c2 * (1 - m) + pb * lt * m * 0.85;
+            c1 = Math.max(c1, Math.max(c0, c2) * 1.05);   // keep it green
+            // species / individual variation: yellow-green (lime, maple, robinia), dark (oak, beech, alder), silvery (willow,
+            // poplar) broadleaf, bluish spruce / pine; +-15 % brightness
+            const sv = hash2(i, j, 71 + slot), br = 0.85 + 0.3 * hash2(i, j, 81 + slot);
+            const T = kind ? (sv < 0.35 ? TONE[0] : sv < 0.75 ? TONE[1] : sv < 0.9 ? TONE[2] : TONE[3]) : TONE[4];
+            c0 *= T[0] * br; c1 *= T[1] * br; c2 *= T[2] * br;
+          } else if (photo) {
             const pi = Math.min(photoW - 1, Math.floor((x - X0) / WM * photoW)), pj = Math.min(photoH - 1, Math.floor((z - Z0) / DM * photoH)), q = 4 * (pj * photoW + pi);
             const p0 = S2L[photo[q]], p1 = S2L[photo[q + 1]], p2 = S2L[photo[q + 2]], pl = (p0 + p1 + p2) / 3;
             const cl = (c0 + c1 + c2) / 3;
@@ -225,7 +344,14 @@ export function createCore(post) {
     if (SF.n + nf > SF.a.length) { const a = new Float32Array(Math.max(SF.a.length * 2, SF.n + nf)); a.set(SF.a.subarray(0, SF.n)); SF.a = a; }
     if (SB.n + nb > SB.a.length) { const a = new Uint8Array(Math.max(SB.a.length * 2, SB.n + nb)); a.set(SB.a.subarray(0, SB.n)); SB.a = a; }
   }
-  function gen(m) {
+  async function gen(m) {
+    if (canPhoto()) {   // the photos of the requested tiles first (once per z12 tile)
+      const need = new Set();
+      for (const q of m.list) need.add(ptKey(q.ti * TP, q.tj * TP));
+      const ps = []; for (const k of need) ps.push(loadPhoto(k));
+      await Promise.all(ps);
+    }
+    if (m.era !== era) return;   // reset meanwhile
     const out = [];
     SF.n = SB.n = 0;
     for (const q of m.list) evalTile(q, m, out);
@@ -281,13 +407,36 @@ export function createCore(post) {
     bld = { pts, off, box, grid };
   }
   // per tile: forest pixel count, min / max tree base height (terrain - 0.4 over the cells under the tile + 1 pixel)
+  // tile (pixel box) within the urban zone (Bavarian rows, photos available)
+  const urbanTile = (i0, j0, i1, j1) => {
+    if (!city || !photoBase || j0 >= coreJ) return false;
+    const x = (0.5 * (i0 + i1)) * PX + X0, z = (0.5 * (j0 + j1)) * PZ + Z0;
+    return Math.hypot(x - city.x, z - city.z) < city.r + TP * PX;
+  };
+  // photo canopy test for a pixel outside the forest mask: dark-ish green, darker than its 5 x 5 surroundings or deep green
+  // (street / courtyard / park trees; lawns are brighter, shade is grey-blue, roofs are excluded by the footprints)
+  function canopyAt(PT, li, lj) {
+    const D = PT.px, w = PT.w, h = PT.h, q = 4 * (lj * w + li);
+    const R = D[q] / 255, G = D[q + 1] / 255, B = D[q + 2] / 255, l = 0.3 * R + 0.59 * G + 0.11 * B;
+    const gr = G - Math.max(R, B);
+    if (l <= 0.08 || l >= 0.38 || gr <= 0.01 || gr > 0.075) return false;   // (lawns: brighter / more saturated green)
+    if (l < 0.21) return true;
+    let m = 0;
+    for (let b = -2; b <= 2; b++) for (let a = -2; a <= 2; a++) {
+      const k = 4 * (Math.min(h - 1, Math.max(0, lj + b)) * w + Math.min(w - 1, Math.max(0, li + a)));
+      m += 0.3 * D[k] + 0.59 * D[k + 1] + 0.11 * D[k + 2];
+    }
+    return l < m / (25 * 255) - 0.03;
+  }
   function meta() {
     const ntx = Math.ceil(FW / TP), nty = Math.ceil(FH / TP), cnt = new Uint16Array(ntx * nty), y0 = new Float32Array(ntx * nty), y1 = new Float32Array(ntx * nty);
     for (let tj = 0; tj < nty; tj++) for (let ti = 0; ti < ntx; ti++) {
       const i0 = ti * TP, j0 = tj * TP, i1 = Math.min(FW, i0 + TP), j1 = Math.min(FH, j0 + TP);
       let c = 0;
       for (let j = j0; j < j1; j++) for (let i = i0; i < i1; i++) { const kk = j * FW + i; c += (FM[kk >> 3] >> (kk & 7)) & 1; }
-      const t = tj * ntx + ti; cnt[t] = c;
+      const t = tj * ntx + ti;
+      if (!c && urbanTile(i0, j0, i1, j1)) c = 1;   // urban trees from the photo possible here
+      cnt[t] = c;
       if (!c) continue;
       const xa = i0 * PX + X0 - PX, xb = i1 * PX + X0 + PX, za = j0 * PZ + Z0 - PZ, zb = j1 * PZ + Z0 + PZ;
       const ca = Math.max(0, Math.floor((xa - X0) / cell - 0.5) - 1), cb = Math.min(W - 1, Math.ceil((xb - X0) / cell - 0.5) + 1);
@@ -298,26 +447,35 @@ export function createCore(post) {
     }
     return { t: 'meta', ntx, nty, cnt, y0, y1 };
   }
+  // messages are handled strictly in order ('gen' may wait for photo tiles)
+  let chain = Promise.resolve();
   return function handle(m) {
+    if (m.t === 'gen') m = { ...m, list: m.list.slice() };   // (the main-thread fallback reuses its list)
+    chain = chain.then(() => handle0(m)).catch(err => post({ t: 'error', msg: String(err && err.stack || err) }));
+  };
+  function handle0(m) {
     switch (m.t) {
       case 'init':
         ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
+        photoBase = m.photoBase || null; ptx0 = m.ptx0 || 0; pty0 = m.pty0 || 0; coreJ = m.coreJ ?? Infinity; city = m.city || null;
         PX = WM / FW; PZ = DM / FH;
         S2L = new Float64Array(256); for (let c = 0; c < 256; c++) S2L[c] = s2l(c);
         era = m.era || 0;
         post(meta());
         break;
       case 'bld': setBuildings(m); break;
+      case 'bldR': setRegion(m); break;
+      case 'bldRdrop': bldR.delete(m.key); break;
       case 'dmg': setDamage(m); break;
-      case 'gen': gen(m); break;
+      case 'gen': return gen(m);
       case 'drop': tiles.delete(m.key); break;
       case 'buf': if (pool.length < 6) pool.push(m.buf); break;
       case 'reset': tiles.clear(); era = m.era; break;
     }
-  };
+  }
 }
 
 if (typeof WorkerGlobalScope !== 'undefined' && typeof self !== 'undefined' && self instanceof WorkerGlobalScope) {
   const core = createCore((m, tr) => self.postMessage(m, tr));
-  self.onmessage = e => { try { core(e.data); } catch (err) { self.postMessage({ t: 'error', msg: String(err && err.stack || err) }); } };
+  self.onmessage = e => core(e.data);   // (errors are reported by the core's message chain)
 }

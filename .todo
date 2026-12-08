@@ -162,7 +162,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] PF1 Bavarian photo colour fix (photostream.js dopFix, 65k-px loop, array per pixel) on the main thread → worker + OffscreenCanvas — S/M
 - [x] PF2 Sky after opaque geometry with depth test (now full-screen first, depthTest off) (part of F14) — S
 - [x] PF3 writerMesh: analytic bounding sphere, spread slice() copies over frames (5–10 ms hitch per Munich near cell); Uint16 indices below 65k verts — S
-- [ ] PF8 Cheaper building shading: over Munich the buildings cost ~8 ms of ~20 ms and almost all of it is fragment shading (plain material → ~12 ms frame); simplify far/mid facade shader, fewer noise/hash calls — M
+- [ ] PF8 Cheaper building shading: over Munich the buildings cost ~8 ms of ~20 ms and almost all of it is fragment shading (plain material → ~12 ms frame); simplify far/mid facade shader, fewer noise/hash calls — M — 2026-12 (Munich facades): new detailed facades paid for: detail branch 600-950 m, window-local work behind `nearWin`, bump only on sun-facing walls (tilted normals pulled sun-averted SIMD groups into the shadow PCF), noise texture instead of hashes, cheap sky gradient; buildings-only ms vs before: Munich 10.4/10.5, overview 8.9/9.9, Schwabing 11.1/10.8, Marienplatz 17.1/15.9 (still +1.2 there)
 - [ ] PF4 Pad Int8x3 normal / Uint8x3 colour to 4 bytes (ANGLE-Metal converts 3-byte attributes on upload) — S
 - [ ] PF5 Water LOD for far blocks (big Bavarian lakes) (F23) — M
 - [ ] PF6 = F16 reverse depth instead of log depth (log depth disables early-Z: biggest GPU cost in Munich) — L
@@ -182,8 +182,8 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [ ] F26b FAEB: remaining ~6 ms in the burst frame (first blastKill wreck FX + kill-feed text), FAEB vs threats.js SAM sites only unit-tested, audio not listened to — S
 
 ## 🏙️ Munich look (user: "Häuser in München sehen fake aus")
-- [ ] M3 Munich facade styles from LoD2 function codes + storeys: Altbau/Gründerzeit, post-war, office glass, church brick; no Tyrolean wood/geraniums north of the core — M (needs: M1)
-- [ ] M4 Landmark polish: Frauenkirche copper-green domes, Olympiaturm, Olympia tent roof, Allianz Arena, BMW four-cylinder — M/L (needs: M1)
+- [x] M3 Munich facade styles from LoD2 function codes + storeys: Altbau/Gründerzeit, post-war, office glass, church brick; no Tyrolean wood/geraniums north of the core — M (needs: M1) — done 2026-12: families 10–13 + halls, street-facing shop fronts from roads.bin, OSM building:material sidecar (data/bld/materials.json), parallax reveals, night lit fraction per building/floor
+- [ ] M4 Landmark polish: ~~Frauenkirche copper-green domes~~ (done: brick + copper domes via LANDMARKS in buildings.js), Olympiaturm, Olympia tent roof, Allianz Arena, BMW four-cylinder — M/L (needs: M1)
 - [ ] M5 Rest of the Bavarian part on LoD2 (979 tiles / 14 GB stream-and-delete, ~60–90 MB data) — L (user chose city only for now)
 
 ## 🆕 New features (review 2026-12-07)

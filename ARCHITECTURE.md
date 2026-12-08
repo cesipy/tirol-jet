@@ -74,6 +74,10 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   cover, albedo, ...})` (photostream.js) + `ctx.terrainExt.add(name, ext)` (further parts, concatenated in order): `pre` may move
   the photo sample position `pXZ` / widen the filter `pBlur` (every photo read follows, baked ones via uniform `uvK`); `cover`
   composites streamed photos into `extAcc` / `extRem` BEFORE the baked photos, which are only sampled where `extRem > 0`.
+  Munich ground tone (uniform `uCity` = Marienplatz x, z, 8 / 12.5 km fade; `?citytone=0` off): after `ext.albedo`, bright
+  weakly saturated photo ground (the DOP's near-white beige streets / squares) is desaturated 40 % and darkened ≤ 35 %.
+  The ground ring beyond the map edge (world.js `groundRing`) gets `makeRingMaterial()`: the terrain's own lighting for a flat
+  normal + atmosphere (the old dark Lambert ring hazed into a blue "sea" band on the horizon north of Munich).
 - `groundmask.js` (optional, after photostream; core `groundmask_core.js`, module worker `groundmask_worker.js`) – the photos show
   the roofs (with their lean), so between the 3D houses the ground would show roofs. A 2048² RGBA8 field at 0.8 m/texel (≈1.6 km,
   ~300 m ahead of the camera; rebuilt after 250 m or when Bavarian building tiles in it change; footprints from
@@ -85,6 +89,20 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   centre-line lateral (data/roads.bin, half width from lanes × 3–3.5 m): below ~650 m AGL within ~650 m a slightly darker
   asphalt tone, faint kerb + gutter, dashed centre line (3 m / 6 m) on 2-lane carriageways. Off on `low` and above ~2.6 km AGL.
   `?gm=0`, `?gmroads=0`, `?gmdebug` (mask red, carriageways blue). Shots: `tests/_ground_shots.mjs`.
+  Ground AO (`?gmao=0` off): the worker also builds a half-res (1.6 m) sky-view field `skyView()` from the footprints with
+  occluder heights (eave/ridge mean): V = mean cos² of the horizon elevation over 8 azimuths up to ~44 m, packed 4 values per
+  texel into N/8 extra rows of the same texture (sampler budget: the terrain has 16). The terrain multiplies its ambient
+  (sky) term by it (`skyOcc`, fades out 500–850 m from the camera): a few metres at wall feet, much darker in narrow courtyards,
+  the direct sun keeps its shadow map. The old flat "darken towards the wall" under the mask is reduced when AO is on.
+- `trees.js` + `trees.worker.js` – instanced trees, own ShaderMaterial (shared shadow-depth twin via `TREE_DEPTH`): conifers
+  = star-rimmed cone tiers, broadleaf = per-tree lobed, jittered icosphere crowns; near / far geometry share the instance
+  buffers and geomorph by distance (`uLodD`, per quality). Fragment: hemisphere ambient × crown AO (darker at the base and
+  inside), wrapped sun × shadow map, soft 3D leaf-clump noise faded by pixel size, back-lit translucency. In the photo area
+  (z12 tiles `data/img/t/`) the worker reads each tree's photo pixel: colour (warmed, clamped) per tree + species tone,
+  rejects bright / grey forest-mask pixels in Bavaria, conifer share from altitude + dark-bluish cue. Within 11 km of
+  Marienplatz it also plants urban trees on non-forest photo canopy (darker green than the 5×5 surroundings; `?urbantrees=0`),
+  2.5 m clear of footprints; streamed Bavarian building tiles are sent to the worker (`bldR`) and the tree tiles below
+  rebuilt so no tree stands in a house. `?treephoto=0`: old coarse tints.
 - graphics.js per-chunk photos: the `mapHi` sampler of each chunk material holds the chunk's own photo (2048² hi-res if any, else
   the 768² tile photo), streamed within 7 / 12 / 18 km (low / medium / high; +6 km hysteresis) of the camera or the look-ahead
   point, one upload per frame, faded in, no CPU copy kept (`ctx.chunkPhotos`). `map` = the overview photo.
@@ -141,6 +159,42 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   Munich medium: resident ~3 M triangles (was 5.65 M with 9 LoD2 tiles). Time slicing: every REG job step yields after
   `SLICE_STEP` 0.5 ms; the job loop stops `SLICE_STEP` before `REG.budget` (2.2 ms); `stats.stepMax / stepKind` = longest step.
   The OBB of a big footprint uses its convex hull's points (`hullOf`).
+- Munich look (2026-12e): Bavarian tiles are styled with `styleAll(list, city)` / `roofColours(list, city)`: LoD2 houses /
+  apartments / commercial get the muted `CITY` / `CITY_COM` render palette, every Bavarian wall is capped by `cityWall()`
+  (linear luminance ≤ 0.46–0.6, −15 % chroma; fresh-white plaster glowed brighter than the sunlit street even in shade), tagged
+  `roof:colour` values go through `tameRoof()` (warm → the clay mapping of `roofMaterial()`, others −30 % chroma, capped).
+  Shader: `bSkyOcc` = street-canyon sky occlusion of walls (multi-storey only, ~0.5 at the foot of a 16 m+ block) multiplies
+  the INDIRECT light (injected after `aomap_fragment`) and the window sky reflections; distant facades keep a sky reflection
+  in their averaged windows; pitched roofs get skylights (3.6 m × 2.6 m-rise grid, ~1 in 4 cells, a few lit at night) and are
+  matte (roughness 0.9: the 0.75 sheen made clay tiles salmon-pink); photo-grey roofs are a bit warmer (lilac cast). The
+  palette / wall cap / tag taming apply to Bavarian tiles only; skylights, roof roughness and grey warmth everywhere.
+- Munich facades (2026-12f): `styleAll` gives LoD2 city buildings a facade family (no age in the data: distance to
+  Marienplatz, roof shape, storey height from `levels`, height): 10 Gründerzeit / Altbau (stucco surrounds, hood mouldings,
+  a string course per storey, rusticated darker ground floor, 0.24 m deep reveals, casement bars), 11 post-war (paler
+  `POSTWAR` render, wide plain windows, thin reveals), 12 office ribbons (`OFFICE` spandrels, mullions every 1.35 m,
+  pilasters), 13 glass curtain walls (tinted glass, mullion grid, spandrel band, panels slightly out of plane), 8 halls.
+  Walls know whether they face a street: `loadStreets()` reads data/roads.bin once (segments north of the core in a 64 m
+  grid), `streetOf()` per emitted wall → part code +16 (street) / +32 (main street, motorway..tertiary): shop fronts (dark
+  piers, sign band, lit displays) on main streets / some side streets, office lobbies, doors only on street facades.
+  Facade materials: `tools/build_materials.py` writes OSM `building:material` (non-plaster: brick, glass, concrete, stone,
+  metal, wood; ODbL) as sample points per z12 tile into data/bld/materials.json (~47 KB); `applyMaterials(t)` (tile job, after
+  the index) restyles every building whose footprint contains a point (`setMaterial`: brick = style bit 64 + `BRICK` colour,
+  glass = 13, metal = 12, ...), then the explicit `LANDMARKS` list (lat/lon, radius, type filter: Frauenkirche brick,
+  Neues Rathaus limestone, Salvatorkirche / St. Bonifaz brick, Alter Peter plaster; `dome: [y, colour]` recolours LoD2 roof
+  polygons above y, e.g. the Frauenkirche's green copper Welsche Hauben). Shader (`SHADER_FRAG_MAIN`): the full
+  facade only within ~600-950 m (`detail`, a real dynamic branch), beyond it the average colour; inside it the window-local
+  work (opening, reveals, frames, surrounds, sills, glass) runs only for pixels near an opening (`nearWin`: most wall pixels
+  are plain render; this branch was ~8 ms of the facade cost at Marienplatz); parallax reveals (the glass
+  plane `rev` m behind the facade: where the view ray meets it outside the opening, the jamb / sill / lintel shows, shaded
+  through its own normal); a second tier `fineD` (< 450 m) gates the sub-pixel parts (parallax, casement bars, single bricks,
+  plaster grain); reliefs tilt the shading normal (`bump`, world space, written into `normal` before the light loop) only on
+  sun-facing walls: a tilted normal on a sun-averted wall passes shadows.js' `dot(geometryNormal, sunDir)` test pixel by pixel
+  and whole SIMD groups then run the shadow PCF (~7 ms at Marienplatz); AA boxes / bands are linear ramps, not smoothsteps; plaster grain + rain / sill / eave streaks from the shared `atmNoise` texture
+  (textureGrad, was 8 hashes); window sky reflection `bSky()` = cheap gradient from the atmosphere uniforms (was atmSky per
+  pixel); night: per building 10–40 % lit rooms, per-floor variation, flats = 2 window columns, warm / neutral / LED tints,
+  ~5 % flickering TVs (`uTime`), offices dark except a few late floors, shops lit; a cheap window mask keeps the single lit
+  windows beyond the detail range. Perf (medium, M1, buildings-only ms = full - buildings hidden, best of 2, A/B vs the plain
+  previous facades): Munich 10.4 vs 10.5, Schwabing 11.1 vs 10.8, overview 8.9 vs 9.9, Marienplatz 17.1 vs 15.9.
 - Map streaming test: `tests/_map_measure.mjs <outDir> <tag> [--shots=airport,munich,...] [--run] [--q=medium] [--extra=tod=midday]`
   (boot time to menu, JS heap, fixed-camera screenshots, `--run` = 300 m/s low-level flight Innsbruck → Seefeld → Mittenwald →
   Walchensee → Bad Tölz → Munich with frame-time p50/p95/p99/max, heap series; a stuck main thread is reported with its stack).

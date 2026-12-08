@@ -23,6 +23,7 @@
 import { ctx, THREE } from './ctx.js';
 import * as SKY from './sky.js';
 import { TP, createCore } from './trees.worker.js';
+import { SHADOW_GLSL } from './shadows.js';
 
 const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
 const HYST = 260;                                    // margin: trees are included for a camera HYST metres closer
@@ -36,6 +37,8 @@ const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { va
 let FM, FW, FH, PX, PZ, world, photo = null, photoW = 0, photoH = 0;
 const kinds = [];   // [conifer, broadleaf] {mesh, geo, P, D, C, M, used, low, top, cap}
 let enabled = true, seenB = null, logged = false, frame = 0;
+const QS = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
+const NOPHOTO = QS.get('treephoto') === '0', NOURBAN = QS.get('urbantrees') === '0';   // ?treephoto=0: coarse tints only, ?urbantrees=0
 
 const QO = { R: 0, D0: 0, on: true };   // reused (no per-frame garbage)
 function quality() {
@@ -52,74 +55,114 @@ const keep = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, 2.3)) * Math.min(1, Ma
 const keep2 = (d, D0) => Math.min(1, Math.max(0, (D0 * 0.9 - d) / 200));
 
 // ---------------------------------------------------------------- geometry
-function coniferGeo() {
-  const pos = [], nor = [], col = [], idx = [];
-  const tier = (y0, y1, r, shade) => {
-    const s = 7, b = pos.length / 3, ph = y0 * 1.7;
-    pos.push(0, y1, 0); nor.push(0, 1, 0); col.push(shade * 1.1, shade * 1.1, shade * 1.1);
-    for (let k = 0; k < s; k++) {
-      const a = (k / s) * Math.PI * 2 + ph, rr = r * (0.85 + 0.3 * ((k * 37) % 7) / 7);
-      pos.push(Math.cos(a) * rr, y0, Math.sin(a) * rr);
-      const n = new THREE.Vector3(Math.cos(a), 0.55, Math.sin(a)).normalize(); nor.push(n.x, n.y, n.z);
-      col.push(shade * 0.55, shade * 0.55, shade * 0.55);
-    }
-    for (let k = 0; k < s; k++) idx.push(b, b + 1 + (k + 1) % s, b + 1 + k);
-  };
-  // trunk
-  const t = pos.length / 3;
-  for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2; pos.push(Math.cos(a) * 0.05, 0, Math.sin(a) * 0.05, Math.cos(a) * 0.03, 0.3, Math.sin(a) * 0.03); nor.push(Math.cos(a), 0, Math.sin(a), Math.cos(a), 0, Math.sin(a)); col.push(0.35, 0.25, 0.2, 0.35, 0.25, 0.2); }
-  for (let k = 0; k < 3; k++) { const a = t + 2 * k, b = t + 2 * ((k + 1) % 3); idx.push(a, b, a + 1, b, b + 1, a + 1); }
-  tier(0.1, 0.68, 0.5, 0.8); tier(0.42, 1.0, 0.33, 1.08);
-  return mkGeo(pos, nor, col, idx);
+// Two LOD meshes per kind share the instance buffers: `near` (detailed crowns) draws the trees closer than uLodD.x, `far`
+// the rest (the other mesh's vertex shader moves them out of the clip volume). Between uLodD.y and uLodD.x the near
+// crown morphs into exactly the far shape (geomorph: the extra vertices slide onto the coarse surface), so the swap
+// does not pop.
+// Vertex attributes: position, normal (broadleaf crown: unit direction from the crown centre - the shape is evaluated in
+// the vertex shader per instance), aInfo = (ambient occlusion, 1 = trunk, branch id for per-tree jitter (0 none),
+// morph type: 0 none, 1 broadleaf edge midpoint of the coarse directions aPa / aPb, 2 conifer: slides to aPa).
+function geoBuilder() {
+  const B = { pos: [], nor: [], info: [], pa: [], pb: [], idx: [] };
+  B.v = (p, n, info, pa = p, pb = p) => { B.pos.push(...p); B.nor.push(...n); B.info.push(...info); B.pa.push(...pa); B.pb.push(...pb); return B.pos.length / 3 - 1; };
+  return B;
 }
-function broadleafGeo() {
-  const g = new THREE.IcosahedronGeometry(0.5, 0), p = g.attributes.position, pos = [], nor = [], col = [], idx = [];
-  // trunk
-  for (let k = 0; k < 3; k++) { const a = k / 3 * Math.PI * 2; pos.push(Math.cos(a) * 0.06, 0, Math.sin(a) * 0.06, Math.cos(a) * 0.04, 0.4, Math.sin(a) * 0.04); nor.push(Math.cos(a), 0, Math.sin(a), Math.cos(a), 0, Math.sin(a)); col.push(0.3, 0.22, 0.17, 0.3, 0.22, 0.17); }
-  for (let k = 0; k < 3; k++) { const a = 2 * k, b = 2 * ((k + 1) % 3); idx.push(a, b, a + 1, b, b + 1, a + 1); }
-  const b0 = pos.length / 3, v = new THREE.Vector3(), map = new Map();
-  for (let i = 0; i < p.count; i++) {
-    v.fromBufferAttribute(p, i);
-    const key = v.toArray().map(x => x.toFixed(3)).join(',');
-    if (!map.has(key)) {
-      const n = v.clone().normalize();
-      const lump = 1 + 0.18 * Math.sin(n.x * 7.1 + n.y * 3.3) * Math.cos(n.z * 5.7 - n.y * 2.1);
-      map.set(key, pos.length / 3);
-      pos.push(v.x * lump, 0.62 + v.y * 0.76 * lump, v.z * lump); nor.push(n.x, n.y * 0.8 + 0.25, n.z);
-      const s = 0.55 + 0.5 * (n.y * 0.5 + 0.5); col.push(s, s, s);
-    }
-    idx.push(map.get(key));
+function trunk(B, sides, r0, r1, y1, ao) {   // open tapered cylinder (the crown hides its top)
+  const b = B.pos.length / 3;
+  for (let k = 0; k < sides; k++) {
+    const a = k / sides * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+    B.v([c * r0, 0, s * r0], [c, 0, s], [ao * 0.8, 1, 0, 0]); B.v([c * r1, y1, s * r1], [c, 0, s], [ao, 1, 0, 0]);
   }
-  return mkGeo(pos, nor, col, idx);
+  for (let k = 0; k < sides; k++) { const a = b + 2 * k, c = b + 2 * ((k + 1) % sides); B.idx.push(a, c, a + 1, c, c + 1, a + 1); }
+}
+// conifer (spruce / fir): stacked drooping skirts with a star-shaped rim (branch tips low and long, notches short and
+// high). Far LOD = 2 plain cones; the 4 near tiers slide onto them (tiers 1, 2 -> cone 1, tiers 3, 4 -> cone 2).
+const CONE_FAR = [[0.1, 0.68, 0.5], [0.42, 1.0, 0.33]];   // [base y, apex y, radius]
+const CONE_NEAR = [[0.05, 0.46, 0.5, 0], [0.24, 0.66, 0.43, 0], [0.43, 0.84, 0.31, 1], [0.6, 1.0, 0.2, 1]];
+function coniferGeo(near) {
+  const B = geoBuilder(), S = 8;
+  trunk(B, near ? 5 : 3, 0.05, 0.02, 0.4, 0.5);
+  const tiers = near ? CONE_NEAR : CONE_FAR.map(t => [...t, -1]);
+  tiers.forEach(([y0, y1, r, f], ti) => {
+    const F = f >= 0 ? CONE_FAR[f] : null, top = (ti + 1) / tiers.length;
+    const apex = B.v([0, y1, 0], [0, 1, 0], [0.75 + 0.25 * top, 0, 0, F ? 2 : 0], F ? [0, F[1], 0] : undefined);
+    const ring = [];
+    for (let k = 0; k < S; k++) {
+      const a = (k / S) * Math.PI * 2 + ti * 0.9, c = Math.cos(a), s = Math.sin(a);
+      const tip = near ? k % 2 === 0 : true, rr = r * (tip ? 1 : 0.74), yy = y0 + (near ? (tip ? -0.025 : 0.03) : 0);
+      const n = new THREE.Vector3(c, tip ? 0.55 : 0.8, s).normalize();
+      const ao = (0.42 + 0.38 * top) * (tip ? 1 : 0.85);
+      ring.push(B.v([c * rr, yy, s * rr], [n.x, n.y, n.z], [ao, 0, near ? 1 + ti * S + k : 0, F ? 2 : 0], F ? [c * F[2], F[0], s * F[2]] : undefined));
+    }
+    for (let k = 0; k < S; k++) B.idx.push(apex, ring[(k + 1) % S], ring[k]);
+  });
+  return mkGeo(B);
+}
+// broadleaf crown on an icosphere (far: icosahedron, near: one subdivision = 42 directions, the 30 edge midpoints morph
+// onto the midpoint of their coarse edge); the crown shape itself (lobes, per-tree variation) is made in the vertex shader
+const ICO = (() => {
+  const t = (1 + Math.sqrt(5)) / 2, v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]]
+    .map(p => new THREE.Vector3(...p).normalize());
+  const f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
+  return { v, f };
+})();
+function broadleafGeo(near) {
+  const B = geoBuilder();
+  trunk(B, near ? 5 : 3, 0.034, 0.02, 0.44, 0.55);
+  const base = B.pos.length / 3, A = d => d.toArray();
+  ICO.v.forEach(d => B.v(A(d), A(d), [1, 0, 0, 0]));
+  if (!near) { for (const [a, b, c] of ICO.f) B.idx.push(base + a, base + b, base + c); return mkGeo(B); }
+  const mid = new Map(), M = (a, b) => {
+    const key = a < b ? a + '_' + b : b + '_' + a;
+    if (!mid.has(key)) { const d = ICO.v[a].clone().add(ICO.v[b]).normalize(); mid.set(key, B.v(A(d), A(d), [1, 0, 0, 1], A(ICO.v[a]), A(ICO.v[b]))); }
+    return mid.get(key);
+  };
+  for (const [a, b, c] of ICO.f) {
+    const ab = M(a, b), bc = M(b, c), ca = M(c, a), A0 = base + a, B0 = base + b, C0 = base + c;
+    B.idx.push(A0, ab, ca, ab, B0, bc, ca, bc, C0, ab, bc, ca);
+  }
+  return mkGeo(B);
 }
 let CAP = 0;   // pool size (instances per kind)
-function mkGeo(pos, nor, col, idx) {
+function mkGeo(B) {
   const g = new THREE.InstancedBufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-  g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  g.setIndex(idx);
+  g.setAttribute('position', new THREE.Float32BufferAttribute(B.pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(B.nor, 3));
+  g.setAttribute('aInfo', new THREE.Float32BufferAttribute(B.info, 4));
+  g.setAttribute('aPa', new THREE.Float32BufferAttribute(B.pa, 3));
+  g.setAttribute('aPb', new THREE.Float32BufferAttribute(B.pb, 3));
+  g.setIndex(B.idx);
+  g.instanceCount = 0;
+  return g;
+}
+function instAttrs() {   // one set of instance buffers per kind, shared by its near and far geometry
   const N = CAP, P = new Float32Array(N * 4);
   for (let i = 0; i < N; i++) P[4 * i + 3] = 2;   // free slot: hash 2 -> never shown
   const a = new THREE.InstancedBufferAttribute(P, 4), b = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
   const c = new THREE.InstancedBufferAttribute(new Uint8Array(N * 3), 3, true);
-  a.setUsage(THREE.DynamicDrawUsage); b.setUsage(THREE.DynamicDrawUsage); c.setUsage(THREE.DynamicDrawUsage);
-  const dm = new THREE.InstancedBufferAttribute(new Uint8Array(N * 2), 2, true); dm.setUsage(THREE.DynamicDrawUsage);
-  g.setAttribute('iPos', a); g.setAttribute('iData', b); g.setAttribute('iCol', c); g.setAttribute('iDmg', dm);
-  g.instanceCount = 0;
-  return g;
+  const dm = new THREE.InstancedBufferAttribute(new Uint8Array(N * 2), 2, true);
+  for (const x of [a, b, c, dm]) x.setUsage(THREE.DynamicDrawUsage);
+  return { iPos: a, iData: b, iCol: c, iDmg: dm };
 }
 
 // ---------------------------------------------------------------- material
+// Own shader (no PBR light loop / environment map): the same light model as the terrain shader (graphics.js: hemisphere
+// ambient + sun x terrain shadow x cascaded shadow, aerial perspective), so the crown colour taken from the orthophoto
+// (trees.worker.js) reads like the photo canopy around it. Foliage: wrapped diffuse, translucency towards the sun,
+// crown self-occlusion (darker towards the crown base and in the creases between lobes), leaf clumps from a 3D noise
+// (albedo + occlusion + bumped normal, faded out with the pixel footprint).
 const VERT_PARS = /* glsl */`
 attribute vec4 iPos;   // x y z, hash (2 = free slot)
 attribute vec4 iData;  // height, crown width, rotation, slot + 2 * birth (slot 0 = base grid, 1 = near-only extra; birth in 1/64 s)
 attribute vec3 iCol;
 attribute vec2 iDmg;   // blast damage: level/255 (1 scorched, 2 burnt snag, 3 knocked down), fall direction/(2 pi)
+attribute vec4 aInfo;
+attribute vec3 aPa, aPb;
 uniform vec3 uCam; uniform float uR, uD0, uT;
+uniform vec2 uLodD;    // LOD switch distance, morph start (m)
+uniform vec2 uLodK;    // 1 = near mesh, 1 = broadleaf
 // damaged tree shape (object space, already scaled): crowns collapse onto the stem; knocked trees tilt along the fall direction
-vec3 treeDmg(vec3 p, float lv, bool isNormal) {
-  float trunk = step(0.08, color.r - color.b);
+vec3 treeDmg(vec3 p, float lv, bool isNormal, float trunk) {
   if (!isNormal) {
     p.xz *= mix(lv > 2.5 ? 0.45 : 0.1, 1.0, trunk);
     if (lv < 2.5) p.y *= mix(0.85, 2.6, trunk);
@@ -134,72 +177,153 @@ vec3 treeDmg(vec3 p, float lv, bool isNormal) {
   }
   return p;
 }
-varying vec3 vTreeCol; varying float vTreeH;
-float treeScale() {
-  float d = distance(iPos.xyz, uCam);
+float treeScale(float d) {
   float born = floor(iData.w * 0.5), slot = iData.w - 2.0 * born;
   float k = (d < uD0 ? 1.0 : pow(uD0 / d, 2.3)) * clamp((uR - d) / 500.0, 0.0, 1.0);
   if (slot > 0.5) k = clamp((uD0 * 0.9 - d) / 200.0, 0.0, 1.0);
   return clamp((k - iPos.w) / 0.05, 0.0, 1.0) * clamp((uT - born) * (1.0 / 45.0), 0.0, 1.0);
 }
+// broadleaf crown radius along the unit direction d: 5 bulges whose sizes vary per tree (+ the tangential gradient)
+const vec3 LB0 = vec3(0.0, 0.951, 0.309), LB1 = vec3(0.928, 0.302, 0.218), LB2 = vec3(-0.531, 0.338, 0.777);
+const vec3 LB3 = vec3(-0.452, 0.191, -0.871), LB4 = vec3(0.47, 0.358, -0.807);
+float lobeR(vec3 d, vec4 a, float a4, out vec3 g) {
+  vec3 s = max(vec3(dot(d, LB0), dot(d, LB1), dot(d, LB2)), 0.0); vec2 t = max(vec2(dot(d, LB3), dot(d, LB4)), 0.0);
+  vec3 s2 = s * s; vec2 t2 = t * t;
+  g = 3.0 * (a.x * s2.x * (LB0 - s.x * d) + a.y * s2.y * (LB1 - s.y * d) + a.z * s2.z * (LB2 - s.z * d) + a.w * t2.x * (LB3 - t.x * d) + a4 * t2.y * (LB4 - t.y * d));
+  return 0.66 + dot(a.xyz, s2 * s) + a.w * t2.x * t.x + a4 * t2.y * t.y;
+}
+// per-tree twigginess: a hash of the direction (same directions in both LODs -> the morph stays exact)
+float crownJit(vec3 d, float seed) { return fract(sin(dot(d, vec3(12.99, 78.23, 37.72)) * 43758.55 + seed * 17.0)) - 0.5; }
+vec3 crownP(vec3 d, float r) {   // crown centre 0.58 x height, radii 0.5 x width / 0.42 x height, flatter underside
+  return vec3(0.0, 0.58, 0.0) + vec3(0.5, 0.42, 0.5) * vec3(d.x, d.y < 0.0 ? d.y * 0.62 : d.y, d.z) * r;
+}
 `;
+// object-space shape (+ normal / occlusion unless TREE_DEPTH), shared by the colour and the shadow-map vertex shaders
 const VERT_SHAPE = /* glsl */`
+  float dCam = distance(iPos.xyz, uCam);
+  float tS = treeScale(dCam);
+  if ((uLodK.x > 0.5) == (dCam >= uLodD.x)) tS = 0.0;       // the other LOD mesh draws this tree
+  if (tS <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }   // hidden: whole tree outside the clip volume
+  float seed = fract(iPos.w * 91.7 + iData.z * 0.37);
+  float morph = uLodK.x > 0.5 ? smoothstep(uLodD.y, uLodD.x, dCam) : 0.0;
+  float isTrunk = aInfo.y;
+  vec3 p = position, nrm = normal; float ao = aInfo.x;
+  if (uLodK.y > 0.5 && isTrunk < 0.5) {   // broadleaf crown
+    vec4 la = 0.08 + 0.42 * fract(seed * vec4(1.0, 7.31, 13.7, 29.3) + vec4(0.0, 0.31, 0.57, 0.83));
+    float la4 = 0.08 + 0.42 * fract(seed * 47.9 + 0.11);
+    vec3 g; float r = lobeR(normal, la, la4, g);
+    r *= 1.0 + 0.16 * crownJit(normal, seed);
+    p = crownP(normal, r);
+    if (aInfo.w > 0.5 && morph > 0.0) {
+      vec3 g2;
+      vec3 qa = crownP(aPa, lobeR(aPa, la, la4, g2) * (1.0 + 0.16 * crownJit(aPa, seed)));
+      vec3 qb = crownP(aPb, lobeR(aPb, la, la4, g2) * (1.0 + 0.16 * crownJit(aPb, seed)));
+      p = mix(p, 0.5 * (qa + qb), morph);
+    }
+#ifndef TREE_DEPTH
+    nrm = normalize(mix(normal, normalize((normal - g / r) / vec3(0.5, 0.42, 0.5)), 0.6));
+    ao = mix(0.34, 1.0, smoothstep(-0.85, 0.8, normal.y)) * mix(0.6, 1.08, smoothstep(0.7, 1.05, r));
+#endif
+  } else {
+    if (aInfo.z > 0.0) p.xz *= 1.0 + 0.14 * sin(seed * 40.0 + aInfo.z * 2.3);   // conifer: branch lengths per tree
+    if (aInfo.w > 1.5) p = mix(p, aPa, morph);
+  }
   float cr = cos(iData.z), sr = sin(iData.z);
-  vec3 transformed = vec3(cr * position.x - sr * position.z, position.y, sr * position.x + cr * position.z);
-  transformed *= vec3(iData.y, iData.x, iData.y) * tS;
+  vec3 sc = vec3(iData.y, iData.x, iData.y);
+  vec3 transformed = vec3(cr * p.x - sr * p.z, p.y, sr * p.x + cr * p.z) * sc * tS;
   float dLv = floor(iDmg.x * 255.0 + 0.5);
-  if (dLv > 1.5) transformed = treeDmg(transformed, dLv, false);
+  if (dLv > 1.5) transformed = treeDmg(transformed, dLv, false, isTrunk);
   transformed += iPos.xyz;
 `;
-const VERT_BEGIN = /* glsl */`
-  float tS = treeScale();
+const VERT_MAIN = /* glsl */`
+#include <common>
+#include <logdepthbuf_pars_vertex>
+${VERT_PARS}
+varying vec3 vW, vN, vQ, vCol; varying float vAO, vTrunk;
+void main() {
 ${VERT_SHAPE}
-  vTreeCol = iCol * color * (1.0 / 2.2); vTreeH = position.y;
-`;
-const VERT_NORMAL = /* glsl */`
-  float cn = cos(iData.z), sn = sin(iData.z);
-  vec3 objectNormal = normalize(vec3(cn * normal.x - sn * normal.z, normal.y, sn * normal.x + cn * normal.z));
-  if (iDmg.x * 255.0 > 2.5) objectNormal = treeDmg(objectNormal, 3.0, true);
+  vec3 n = normalize(vec3(cr * nrm.x - sr * nrm.z, nrm.y, sr * nrm.x + cr * nrm.z) / sc);
+  if (dLv > 2.5) n = treeDmg(n, 3.0, true, isTrunk);
+  vW = transformed; vN = n; vAO = ao; vTrunk = isTrunk;
+  vQ = (transformed - iPos.xyz) * (1.0 / 2.7) + vec3(iPos.w * 173.0, 0.0, seed * 91.0);   // leaf-clump noise space (1.6 m cells)
+  vCol = isTrunk > 0.5 ? vec3(0.085, 0.072, 0.058) * (dLv > 1.5 ? 0.25 : 1.0) : iCol * (1.0 / 2.2);
+  gl_Position = projectionMatrix * viewMatrix * vec4(transformed, 1.0);
+  #include <logdepthbuf_vertex>
+}
 `;
 // shadow-map depth twin: position only; hidden / free instances leave the clip volume (whole tree culled)
 const DEPTH_VS = /* glsl */`
+#define TREE_DEPTH
 #include <common>
+#include <logdepthbuf_pars_vertex>
 ${VERT_PARS}
 void main() {
-  float tS = treeScale();
-  if (tS <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
 ${VERT_SHAPE}
   gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+  #include <logdepthbuf_vertex>
 }
 `;
-const FRAG_PARS = /* glsl */`
-uniform vec3 uSun; uniform float uNight;
-varying vec3 vTreeCol; varying float vTreeH;
+const FRAG = /* glsl */`
+#include <common>
+#include <logdepthbuf_pars_fragment>
+${SKY.ATMOS_GLSL}
+${SHADOW_GLSL}
+varying vec3 vW, vN, vQ, vCol; varying float vAO, vTrunk;
+float tHash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float tNoise(vec3 p) {
+  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(tHash(i), tHash(i + vec3(1, 0, 0)), f.x), mix(tHash(i + vec3(0, 1, 0)), tHash(i + vec3(1, 1, 0)), f.x), f.y),
+             mix(mix(tHash(i + vec3(0, 0, 1)), tHash(i + vec3(1, 0, 1)), f.x), mix(tHash(i + vec3(0, 1, 1)), tHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+}
+void main() {
+  #include <logdepthbuf_fragment>
+  vec3 off = vW - cameraPosition; float dist = length(off); vec3 V = -off / dist;
+  vec3 n = normalize(vN);
+  if (!gl_FrontFacing) n = -n;
+  float leaf = 1.0 - vTrunk;
+  // leaf clumps (faded out once a 1.6 m cell is smaller than ~3 px)
+  vec3 dpx = dFdx(vW), dpy = dFdy(vW);
+  float fp = max(length(dpx), length(dpy));
+  float cf = leaf * (1.0 - smoothstep(0.35, 0.6, fp));
+  float h = tNoise(vQ) * 0.65 + tNoise(vQ * 2.3 + 7.1) * 0.35;   // (outside any branch: screen derivatives below)
+  float clump = mix(0.5, smoothstep(0.12, 0.88, h), cf * 0.85), ao = vAO;
+  { float hx = dFdx(h), hy = dFdy(h);
+    vec3 r1 = cross(dpy, n), r2 = cross(n, dpx); float det = dot(dpx, r1);
+    n = normalize(abs(det) * n - sign(det) * (hx * r1 + hy * r2) * 2.4 * cf); }
+  float top = smoothstep(0.55, 1.0, vAO);   // upper, outer crown (vAO: crown height / lobe exposure)
+  ao *= mix(mix(0.62, 0.85, top), 1.05, clump);   // clump gaps darker, mostly in the lower / inner crown
+  vec3 alb = vCol * mix(0.92, 1.06, clump);
+  // light: terrain model (graphics.js) + foliage wrap + translucency
+  float ndl = dot(n, atmSun);
+  float lam = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) * mix(0.55, 1.0, ao) * mix(mix(0.55, 0.8, top), 1.0, clump)   // (gaps between clumps: the sun reaches less)
+            * (0.9 + 0.3 * top);   // sunlit outer leaves of the crown top
+  float sv = atmSunVis(vW + vec3(0.0, 4.0, 0.0));
+  if (sv > 0.0) sv *= tjSunShadow(vW, normalize(vN));
+  vec3 amb = mix(atmAmbGround, atmAmbSky, 0.55 + 0.45 * n.y) * ao;
+  amb = mix(amb, vec3(dot(amb, vec3(0.2126, 0.7152, 0.0722))), 0.35 * leaf);   // skylight scattered among the leaves: less blue
+  float tr = pow(max(dot(-V, atmSun), 0.0), 5.0) * leaf * (0.3 + 0.7 * (1.0 - abs(dot(n, V)))) * smoothstep(-0.05, 0.12, atmSun.y);
+  vec3 E = amb + atmSunCol * (atmLight.y * sv) * (lam + tr * 0.6 * vec3(1.15, 1.25, 0.6)) + atmBlastLight(vW, n);
+  vec3 col = alb * E;
+  col = atmApply(col, cameraPosition, off);
+  gl_FragColor = vec4(col, 1.0);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
 `;
 
-function makeMaterial() {
-  const m = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0, vertexColors: true });
-  const atm = SKY.ATM_UNIFORMS;
+const LODQ = { high: [420, 260], medium: [300, 180], low: [200, 120] };
+const ULOD = { value: new THREE.Vector2(300, 180) };
+function makeMaterial(near, broad) {
+  const m = new THREE.ShaderMaterial({
+    defines: { ATM_U: '' },
+    uniforms: { ...SKY.ATM_UNIFORMS, ...U, uLodD: ULOD, uLodK: { value: new THREE.Vector2(near ? 1 : 0, broad ? 1 : 0) } },
+    vertexShader: VERT_MAIN, fragmentShader: FRAG, fog: false,
+  });
   m.onBeforeCompile = function (sh) {
-    Object.assign(sh.uniforms, U);
-    if (this !== m && this.colorWrite === false) { sh.vertexShader = DEPTH_VS; return; }   // shadows.js depth twin
-    if (atm && !sh.fragmentShader.includes('#define ATM_U')) { Object.assign(sh.uniforms, atm); sh.fragmentShader = '#define ATM_U\n' + sh.fragmentShader; }
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\n' + VERT_PARS)
-      .replace('#include <beginnormal_vertex>', VERT_NORMAL)
-      .replace('#include <begin_vertex>', VERT_BEGIN);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\n' + FRAG_PARS)
-      .replace('#include <color_fragment>', 'diffuseColor.rgb *= vTreeCol;')
-      .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
-        { // sunlit needles glow a little when looking towards a low sun (golden-hour back-light)
-          vec3 Vd = normalize(vViewPosition);
-          vec3 sv = normalize((viewMatrix * vec4(uSun, 0.0)).xyz);
-          float back = pow(max(dot(-Vd, sv), 0.0), 6.0) * smoothstep(-0.05, 0.15, uSun.y) * (1.0 - uNight);
-          totalEmissiveRadiance += vTreeCol * back * 0.6 * (0.4 + vTreeH);
-        }`);
+    Object.assign(sh.uniforms, SKY.ATM_UNIFORMS, U, { uLodD: ULOD });   // shared objects (a clone - shadows.js depth twin - copied the values)
+    if (this !== m && this.colorWrite === false) sh.vertexShader = DEPTH_VS;   // shadows.js depth twin
   };
-  m.customProgramCacheKey = () => 'tirol-trees-v3';
+  m.customProgramCacheKey = () => 'tirol-trees-v4';
   m.userData.atmWrapped = true;
   return m;
 }
@@ -217,11 +341,12 @@ function alloc(K, n, t, below = Infinity) {
   }
   if (s < 0) {
     if (below !== Infinity || K.top + n > K.cap) return -1;
-    s = K.top; K.top += n; K.geo.instanceCount = K.top;
+    s = K.top; K.top += n; setTop(K);
   }
   K.used += n; K.owner.set(s, t); K.ends.set(s + n, s);
   return s;
 }
+function setTop(K) { for (const m of K.meshes) m.geometry.instanceCount = K.top; }
 function release(K, s, n) {
   if (!n) return;
   K.used -= n; K.owner.delete(s); K.ends.delete(s + n);
@@ -237,7 +362,7 @@ function freeRange(K, s, n) {   // dead-fill, insert into the free list (coalesc
   if (i + 2 < F.length && F[i] + F[i + 1] === F[i + 2]) { F[i + 1] += F[i + 3]; F.splice(i + 2, 2); }
   if (i > 0 && F[i - 2] + F[i - 1] === F[i]) { F[i - 1] += F[i + 1]; F.splice(i, 2); }
   const L = F.length;
-  if (L && F[L - 2] + F[L - 1] === K.top) { K.top = F[L - 2]; F.length = L - 2; K.geo.instanceCount = K.top; }
+  if (L && F[L - 2] + F[L - 1] === K.top) { K.top = F[L - 2]; F.length = L - 2; setTop(K); }
 }
 // defragment (budgeted): move the tail of the segment that ends at the top of the drawn range into the lowest hole
 // that takes it (or a part of it; the tile's segment list keeps the instance order)
@@ -367,7 +492,7 @@ function applyTile(m) {
       t.cnt[k] += m.n[k];
     }
   }
-  t.cx = t.rx; t.cy = t.ry; t.cz = t.rz; t.bver = t.rbver;
+  t.cx = t.rx; t.cy = t.ry; t.cz = t.rz; t.bver = t.redo ? -1 : t.rbver; t.redo = false;   // (redo: footprints arrived meanwhile)
   live.add(t);
 }
 let fullWarned = false;
@@ -501,6 +626,37 @@ function syncBuildings() {
   bJob = null; bver++;
 }
 
+// Bavarian building tiles (buildings.js region, streamed): their footprints (with courtyards) go to the worker per tile,
+// packed in ~1 ms slices; the tree tiles under a new building tile are rebuilt (no trees inside houses, urban trees
+// next to them). Dropped building tiles are dropped in the worker as well.
+const sentR = new Map();   // region tile key -> tile
+let rJob = null;
+function syncRegion() {
+  const R = ctx.buildings?.region; if (!R?.list) return;
+  if (!rJob) {
+    for (const [k, t] of sentR) if (t.state !== 3 || !t.list) { sentR.delete(k); post({ t: 'bldRdrop', key: k }); }
+    const t = R.list.find(t => t.state === 3 && t.list && !sentR.has(t.key));
+    if (!t) return;
+    let np = 0, nr = 0;
+    for (const b of t.list) { np += b.pts.length; nr++; if (b.holes) for (const h of b.holes) { np += h.length; nr++; } }
+    rJob = { t, list: t.list, i: 0, np: 0, nr: 0, pts: new Float64Array(np), ro: new Int32Array(nr + 1), bo: new Int32Array(t.list.length + 1), box: new Float64Array(4 * t.list.length) };
+  }
+  const J = rJob, t0 = performance.now();
+  if (J.t.state !== 3 || J.t.list !== J.list) { rJob = null; return; }   // dropped meanwhile
+  while (J.i < J.list.length) {
+    const b = J.list[J.i];
+    J.bo[J.i] = J.nr;
+    for (const ring of b.holes ? [b.pts, ...b.holes] : [b.pts]) { J.ro[J.nr++] = J.np; J.pts.set(ring, J.np); J.np += ring.length; }
+    J.box[4 * J.i] = b.x0; J.box[4 * J.i + 1] = b.z0; J.box[4 * J.i + 2] = b.x1; J.box[4 * J.i + 3] = b.z1;
+    if ((++J.i & 255) === 0 && performance.now() - t0 > 1) return;
+  }
+  J.bo[J.list.length] = J.nr; J.ro[J.nr] = J.np;
+  const T = J.t;
+  post({ t: 'bldR', key: T.key, pts: J.pts, ro: J.ro, bo: J.bo, box: J.box }, sync ? [] : [J.pts.buffer, J.ro.buffer, J.bo.buffer, J.box.buffer]);
+  sentR.set(T.key, T); rJob = null;
+  for (const tt of tiles.values()) if (tt.x1 > T.x0 && tt.x0 < T.x1 && tt.z1 > T.z0 && tt.z0 < T.z1) { if (tt.pending) tt.redo = true; else tt.bver = -1; }
+}
+
 // ---------------------------------------------------------------- init / update
 function startWorker(initMsg) {
   try {
@@ -519,7 +675,7 @@ function fallback(initMsg) {
   core = createCore(m => onMsg(m));
   core(initMsg);
   resetAll();
-  seenDmgV = -1; seenB = null; bJob = null;   // resend damage + buildings
+  seenDmgV = -1; seenB = null; bJob = null; sentR.clear(); rJob = null;   // resend damage + buildings
 }
 
 export async function init() {
@@ -536,21 +692,30 @@ export async function init() {
     }
   } catch (e) { photo = null; }
   CAP = Math.ceil(MAXN * 1.25);
-  const mat = makeMaterial();
-  for (const geo of [coniferGeo(), broadleafGeo()]) {
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
-    mesh.userData.shadowLayer = 'trees';   // shadows.js: trees only go into the near cascades
-    ctx.scene.add(mesh);
-    const at = geo.attributes;
-    kinds.push({ mesh, geo, aP: at.iPos, aD: at.iData, aC: at.iCol, aM: at.iDmg, P: at.iPos.array, D: at.iData.array, C: at.iCol.array, M: at.iDmg.array, free: [], cap: CAP, top: 0, used: 0, owner: new Map(), ends: new Map() });
-    ctx.perf?.preupload?.(mesh);   // the (empty) pools go to the GPU before the trees are first drawn
+  for (const [k, mkG] of [[0, coniferGeo], [1, broadleafGeo]]) {
+    const at = instAttrs(), meshes = [];
+    for (const near of [true, false]) {   // LOD meshes sharing the instance buffers
+      const geo = mkG(near);
+      for (const n in at) geo.setAttribute(n, at[n]);
+      const mesh = new THREE.Mesh(geo, makeMaterial(near, k === 1));
+      mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
+      mesh.userData.shadowLayer = 'trees';   // shadows.js: trees only go into the near cascades
+      mesh.userData.treeLod = near ? 'near' : 'far';
+      ctx.scene.add(mesh); meshes.push(mesh);
+      ctx.perf?.preupload?.(mesh);   // the (empty) pools go to the GPU before the trees are first drawn
+    }
+    kinds.push({ meshes, aP: at.iPos, aD: at.iData, aC: at.iCol, aM: at.iDmg, P: at.iPos.array, D: at.iData.array, C: at.iCol.array, M: at.iDmg.array, free: [], cap: CAP, top: 0, used: 0, owner: new Map(), ends: new Map() });
   }
   const R = world.RUNWAY;
   let rw = null;
   if (R) { const d = R.b.clone().sub(R.a).normalize(); rw = { ax: R.a.x, az: R.a.z, dx: d.x, dz: d.z, len: R.length }; }
   // the worker gets copies (FM / photo stay here for the main-thread fallback)
-  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, X0: world.X0, Z0: world.Z0, rw, photo, photoW, photoH };
+  // per-tile photos for the crown colours (the worker fetches data/img/t/TX_TY.jpg itself; 768 px per tile = forest grid)
+  const TR = typeof TERRAIN !== 'undefined' ? TERRAIN : null, pOk = TR && FW === 768 * world.NCX && typeof location !== 'undefined' && !NOPHOTO;
+  const cc = world.ll2world?.(48.1374, 11.5755);   // Munich (Marienplatz): urban trees from the photo canopy within 11 km
+  const photoT = pOk ? { photoBase: new URL('data/img/t/', location.href).href, ptx0: TR.tx0, pty0: TR.ty0, coreJ: ((TR.coreTy0 ?? TR.ty0) - TR.ty0) * 768,
+    city: cc && !NOURBAN ? { x: cc.x, z: cc.z, r: 11000 } : null } : {};
+  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, X0: world.X0, Z0: world.Z0, rw, photo, photoW, photoH, ...photoT };
   startWorker(initMsg);
 }
 
@@ -558,14 +723,16 @@ export function update(dt) {
   if (!kinds.length) return;
   const cam = ctx.camera.position, q = quality();
   const on = q.on;
-  if (on !== enabled) { enabled = on; for (const k of kinds) k.mesh.visible = on; }
+  if (on !== enabled) { enabled = on; for (const k of kinds) for (const m of k.meshes) m.visible = on; }
   if (!on) return;
   U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0; U.uT.value = nowT();
+  const lq = LODQ[ctx.quality?.level] || LODQ.medium; ULOD.value.set(lq[0], lq[1]);
   U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
   U.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
   if (!meta) return;
   if (q.R !== qR || q.D0 !== qD0) { if (qR) resetAll(); qR = q.R; qD0 = q.D0; }
   syncBuildings();
+  if (!bJob) syncRegion();
   syncDamage();
   if (++frame % FLUSH_EVERY === 0) {
     upBytes = 0;
@@ -577,6 +744,6 @@ export function update(dt) {
   let c0 = 0, c1 = 0;
   for (const t of live) { c0 += t.cnt[0]; c1 += t.cnt[1]; }
   const T = ctx.trees || (ctx.trees = {});
-  T.count = c0 + c1; T.conifers = c0; T.broadleaf = c1; T.slots = kinds[0].geo.instanceCount + kinds[1].geo.instanceCount; T.tiles = live.size; T.pending = inflight; T.queued = queue.length - qHead; T.worker = !sync; T.stat = stat;
+  T.count = c0 + c1; T.conifers = c0; T.broadleaf = c1; T.slots = kinds[0].top + kinds[1].top; T.tiles = live.size; T.pending = inflight; T.queued = queue.length - qHead; T.worker = !sync; T.stat = stat;
   if (!logged && T.count && !inflight && T.queued === 0) { logged = true; console.log(`trees: ${T.count} instances (${c0} conifers) in ${live.size} tiles${sync ? ' (main thread)' : ''}`); }
 }

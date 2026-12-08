@@ -1,7 +1,7 @@
 // groundmask_core.js: footprint raster (+ courtyard holes, height dilation), exact nearest-free-texel transform, road fields.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { rasterBuildings, nearestFree, rasterRoads, dilationOf } from '../../src/groundmask_core.js';
+import { rasterBuildings, nearestFree, rasterRoads, dilationOf, skyView } from '../../src/groundmask_core.js';
 
 const pack = list => {   // [{ rings: [[x, z, ...]], r }]
   const a = [];
@@ -47,4 +47,23 @@ test('roads: edge distance and centre line', () => {
   assert.equal(A(10, 25), 255);                         // outside the carriageway: no line
   assert.ok(Math.abs(Math.abs(A(10, 17) - 128) - 15) <= 1);   // 1.5 m lateral
   assert.ok(dilationOf(0) >= 0.5 && dilationOf(200) <= 3.5);
+});
+
+test('skyView: wall foot ~0.5, courtyard darker, open ground 1, layout below the main field', () => {
+  const N = 256, res = 0.8, out = new Uint8Array(N * (N + N / 8) * 4);
+  // a 20 m high block (main texels 40..216 x 100..140) with a 12 x 12 m courtyard; a second low shed far away
+  const P = pack([
+    { rings: [[40, 60, 216, 60, 216, 140, 40, 140], [120, 92, 135, 92, 135, 107, 120, 107]], r: 0 },
+    { rings: [[20, 220, 30, 220, 30, 230, 20, 230]], r: 0 },
+  ]);
+  skyView(P, Float32Array.from([20, 3]), N, res, out);
+  const M = N / 2, V = (u, v) => out[4 * ((N + (v >> 2)) * N + u) + (v & 3)] / 255;   // AO texel (u, v), 1.6 m
+  const foot = V(40, 70), open = V(40, 120), yard = V(63, 49), inside = V(30, 40);
+  assert.ok(foot > 0.45 && foot < 0.7, 'wall foot ' + foot);       // 0.8 m south of the long wall (8 azimuths: ~5/8)
+  assert.ok(open > 0.97, 'open ' + open);                           // ~50 m away
+  assert.ok(yard < 0.3, 'courtyard ' + yard);                       // 12 m courtyard in a 20 m block
+  assert.ok(inside >= 0.39 && inside < 0.7, 'under the block: wall-foot value ' + inside);
+  assert.ok(V(19, 112) > 0.85 && V(19, 112) < 1, 'next to the 3 m shed ' + V(19, 112));
+  for (let k = 0; k < N * N; k++) assert.equal(out[4 * k], 0);    // main field untouched (only the AO rows written)
+  assert.equal(M, 128);
 });

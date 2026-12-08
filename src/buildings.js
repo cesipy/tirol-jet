@@ -5,7 +5,10 @@
 // (plus overhang) clipped to where its plane is the lowest -> correct roofs for any footprint shape, walls follow h(p).
 // Shader (MeshStandardMaterial + onBeforeCompile): windows per floor with frames/shutters/reflections, Tyrolean wood
 // gables + balconies with geraniums, roof tile courses, AO at the ground / corners / under the eaves, distance fade,
-// night: random lit windows + warm street glow (ctx.timeOfDay.nightFactor).
+// night: random lit windows + warm street glow (ctx.timeOfDay.nightFactor). Munich (LoD2): facade families (Gruenderzeit /
+// post-war / office ribbons / glass curtain walls) with parallax window reveals, sills, cornices, shop fronts on the streets
+// that data/roads.bin says the wall faces, brick / stone / glass from OSM building:material (data/bld/materials.json) +
+// LANDMARKS (Frauenkirche brick); see ARCHITECTURE.md "Munich facades".
 // Blast damage (cosmetic only, geometry + collisions unchanged): the latest 32 circles of ctx.damage.areas (damage.js)
 // arrive as uniforms -> soot on facades / roofs falling off with distance, blown-out dark windows (some with fire inside
 // while fresh), missing tiles and holes on the roofs closest to the impact. Roof fires / smoke are emitted by damage.js.
@@ -24,7 +27,7 @@ const CELL = 3000;
 const FURN_R = 1200;       // chimneys / rooftop units ('furn' cell meshes) are drawn within this distance only
 const SMALL_AREA = 130;    // small buildings (area < this, low) sink into the ground beyond the LOD range
 const MAX_DMG = 32;
-const uniforms = { uNight: { value: 0 }, uSinkR: { value: 4500 },
+const uniforms = { uNight: { value: 0 }, uTime: { value: 0 }, uSinkR: { value: 4500 },
   uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 } };
 const meshes = [];
 let records = [];
@@ -110,7 +113,92 @@ const PLASTER = [[246, 244, 236], [242, 235, 216], [238, 224, 188], [240, 220, 2
 const OLDTOWN = [[232, 192, 128], [222, 160, 130], [205, 214, 190], [196, 208, 222], [242, 218, 150], [236, 198, 186], [246, 241, 230], [226, 176, 110]];
 const COMMERCIAL = [[208, 207, 202], [192, 194, 197], [216, 210, 196], [178, 182, 186], [226, 224, 218]];
 const SHED = [[150, 112, 78], [128, 92, 62], [205, 200, 190], [170, 166, 158]];
-let OLDCENTRES = [];
+// Munich (LoD2 city): aged render in sand / ochre / cream / warm grey / faded salmon instead of fresh white plaster
+const CITY = [[226, 216, 194], [218, 204, 172], [230, 214, 170], [214, 196, 160], [222, 212, 198], [206, 204, 198],
+  [232, 226, 212], [220, 196, 172], [210, 206, 186], [236, 222, 188], [198, 190, 178], [228, 206, 168]];
+const CITY_COM = [[196, 196, 192], [182, 184, 186], [206, 200, 188], [170, 174, 178], [214, 212, 206], [160, 158, 154]];
+// Bavarian walls (linear 0..255, in place): city facades are weathered render, albedo ~0.45-0.6, not 0.85+ white; the
+// fresh-white palette made every block glow brighter than the sunlit street even in its own shade. Tagged CSS-like
+// colours also lose 15 % of their chroma.
+function cityWall(c, r) {
+  const Y = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255, cap = 0.46 + 0.14 * r, k = Y > cap ? cap / Y : 1;
+  for (let i = 0; i < 3; i++) c[i] = Math.round((c[i] * 0.85 + Y * 255 * 0.15) * k);
+}
+// Munich facade families (styleAll, city tiles): post-war render is paler and greyer than the Gruenderzeit ochres; office
+// spandrels = stone / metal panels; curtain walls = the mullion / spandrel colour (the glass tint comes from the shader)
+// Gruenderzeit: more colour than the generic CITY render (ochre, sand, salmon, pale green / blue-grey, yellow, a few creams)
+const ALTBAU = [[226, 204, 158], [232, 214, 170], [216, 182, 152], [204, 210, 184], [196, 200, 204], [236, 226, 204], [224, 196, 138],
+  [230, 222, 208], [208, 190, 168], [220, 174, 142], [214, 206, 176], [228, 212, 186]];
+const POSTWAR = [[224, 220, 208], [214, 212, 204], [228, 222, 202], [206, 206, 200], [232, 226, 212], [218, 208, 190], [200, 202, 198], [226, 214, 196]];
+const OFFICE = [[190, 186, 178], [168, 170, 172], [204, 198, 186], [150, 152, 156], [182, 176, 166], [120, 124, 128]];
+const CURTAIN = [[72, 78, 84], [96, 98, 100], [60, 62, 66], [110, 104, 92]];
+// facade materials (OSM building:material via data/bld/materials.json, else LANDMARKS): sRGB wall colours
+const BRICK = [[112, 58, 44], [104, 54, 42], [120, 64, 48], [98, 52, 40]];
+const MAT_STONE = [[198, 190, 172], [186, 180, 166], [208, 200, 182]], MAT_CONCRETE = [[176, 174, 168], [160, 160, 156], [188, 184, 176]];
+// explicit landmarks (lat, lon, radius m, material, optional sRGB wall colour, building type filter): used when the tile
+// has no OSM material for them (the Frauenkirche is tagged brick in OSM, kept here as a fallback); 'plaster' pins a
+// white / tagged plaster church against a wrong tag nearby
+const LANDMARKS = [
+  { ll: [48.13860, 11.57342], r: 70, mat: 1, col: [110, 56, 42], type: 4, dome: [68, [88, 128, 104]] },   // + copper domes     // Frauenkirche: red brick nave + towers
+  { ll: [48.13762, 11.57576], r: 55, mat: 4, col: [134, 126, 112] },           // Neues Rathaus: grey-beige limestone (neo-gothic)
+  { ll: [48.14166, 11.57491], r: 30, mat: 1, type: 4 },                          // Salvatorkirche (brick gothic)
+  { ll: [48.14401, 11.56414], r: 45, mat: 1, type: 4 },                          // Basilika St. Bonifaz (brick)
+  { ll: [48.13650, 11.57589], r: 30, mat: 0, col: [236, 230, 214], type: 4 },   // Alter Peter: white / cream plaster
+];
+let OLDCENTRES = [], MUC = { x: 0, z: 0 };
+
+// ---------------------------------------------------------------- streets (Bavarian tiles: which walls face a street)
+// data/roads.bin (OSM, tools/encode_roads.py) north of the core: segments in a 64 m grid. streetOf() = 0 / 1 street / 2 main
+// street (motorway..tertiary) for a wall (midpoint m, outward normal n, length L): a roughly parallel segment in front of
+// the wall within its half width + 16 m (pavement, front gardens). Written into the wall's part code (+16 / +32): shop
+// fronts on main streets, plain walls in the courtyards.
+const ST = { seg: null, cls: null, grid: null, G: 64 };
+function loadStreets(zMax) {
+  fetch('data/roads.bin').then(r => r.ok ? r.arrayBuffer() : null).then(buf => {
+    if (!buf) return;
+    const dv = new DataView(buf), magic = String.fromCharCode(...new Uint8Array(buf, 0, 4)), wide = magic === 'TJR2';
+    if (!wide && magic !== 'TJR1') return;
+    const n = dv.getUint32(4, true), seg = [], cls = [];
+    let o = 8;
+    for (let c = 0; c < n; c++) {
+      const k = dv.getUint8(o), lanes = dv.getUint8(o + 2), np = dv.getUint16(o + 4, true); o += 8;
+      const hw = Math.max(2.5, (lanes || 2) * 1.6);
+      let px = 0, pz = 0, pf = 1;
+      for (let i = 0; i < np; i++) {
+        let x, z;
+        if (wide) { x = dv.getInt32(o, true); z = dv.getInt32(o + 4, true); o += 8; } else { x = dv.getInt16(o, true); z = dv.getInt16(o + 2, true); o += 4; }
+        const f = dv.getUint8(o); o += 2;
+        if (i && k <= 7 && !(pf & 3) && (z < zMax || pz < zMax)) { seg.push(px, pz, x, z, hw); cls.push(k <= 4 ? 2 : 1); }
+        px = x; pz = z; pf = f;
+      }
+    }
+    const S = new Float32Array(seg), C = Uint8Array.from(cls), G = ST.G, grid = new Map();
+    for (let s = 0; s < C.length; s++) {
+      const a = 5 * s, x0 = Math.min(S[a], S[a + 2]), x1 = Math.max(S[a], S[a + 2]), z0 = Math.min(S[a + 1], S[a + 3]), z1 = Math.max(S[a + 1], S[a + 3]);
+      for (let i = Math.floor(x0 / G); i <= Math.floor(x1 / G); i++) for (let j = Math.floor(z0 / G); j <= Math.floor(z1 / G); j++) {
+        const key = i * 100003 + j; let l = grid.get(key); if (!l) grid.set(key, l = []); l.push(s);
+      }
+    }
+    ST.seg = S; ST.cls = C; ST.grid = grid;
+  }).catch(e => console.warn('buildings streets', e));
+}
+function streetOf(mx, mz, nx, nz, L) {
+  if (!ST.grid) return 0;
+  const S = ST.seg, G = ST.G, qx = mx + nx * 14, qz = mz + nz * 14, tx = nz, tz = -nx;
+  let best = 0;
+  for (let i = Math.floor((qx - 24) / G); i <= Math.floor((qx + 24) / G); i++) for (let j = Math.floor((qz - 24) / G); j <= Math.floor((qz + 24) / G); j++) {
+    const l = ST.grid.get(i * 100003 + j); if (!l) continue;
+    for (const s of l) {
+      if (ST.cls[s] <= best) continue;
+      const a = 5 * s, ax = S[a], az = S[a + 1], dx = S[a + 2] - ax, dz = S[a + 3] - az, l2 = dx * dx + dz * dz; if (l2 < 1) continue;
+      const sl = Math.sqrt(l2); if (Math.abs(dx * tx + dz * tz) < 0.6 * sl) continue;   // (side streets meeting the corner)
+      let t = ((mx - ax) * dx + (mz - az) * dz) / l2; t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const vx = ax + dx * t - mx, vz = az + dz * t - mz, dn = vx * nx + vz * nz;
+      if (dn > 2 && dn < S[a + 4] + 16 && Math.abs(vx * tx + vz * tz) < L * 0.5 + 6) best = ST.cls[s];
+    }
+  }
+  return best;
+}
 
 // ---------------------------------------------------------------- geometry writer
 let cap = 0, icap = 0, nv = 0, ni = 0;
@@ -435,6 +523,7 @@ function emitBuilding(b, simple = false) {
     const dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz);
     if (L < 0.05) continue;
     const nx = -dz / L, nz = dx / L;
+    cur.part = (pitched ? 8 : 0) + (b.city && !simple ? 16 * streetOf(x0 + dx * 0.5 + cx, z0 + dz * 0.5 + cz, nx, nz, L) : 0);
     ts.length = 0; ts.push(0);
     for (let s = 0; s < S.length; s++) for (let t = s + 1; t < S.length; t++) {
       const a = S[t].A - S[s].A, bx = S[t].Bx - S[s].Bx, bz = S[t].Bz - S[s].Bz;
@@ -549,6 +638,7 @@ function emitLod2(b, simple = false) {
   for (const q of polys) {
     const [nx, ny, nz] = q.n; if (ny < 0.08) continue;   // (vertical pieces: covered by the derived walls)
     cur.part = ny < 0.985 ? 9 : 1; cur.eaveY = g0 + q.y0;
+    cur.col = b.domeY !== undefined && q.y0 > b.domeY ? b.domeCol : b.roofCol;   // (Frauenkirche: green copper domes)
     const C = [], Hs = [];
     for (let r = 0; r < q.rings.length; r++) {
       const R = q.rings[r], F = new Float64Array(2 * R.length);
@@ -586,6 +676,7 @@ function emitLod2(b, simple = false) {
         let bot = base;
         if (code === 2 && !simple) { const y = roofY(b, polys, x0 + dx * 0.5 + nx * 0.3, z0 + dz * 0.5 + nz * 0.3); if (y > -Infinity) bot = Math.max(base, Math.min(g0 + y - 0.3, Math.min(y0, y1) - 0.2)); }
         cur.eaveY = Math.min(y0, y1);
+        cur.part = b.city ? 16 * streetOf(x0 + dx * 0.5 + cx, z0 + dz * 0.5 + cz, nx, nz, L) : 0;
         grow(4, 6);
         const v0 = vtx(x0 + cx, bot, z0 + cz, nx, 0, nz, 0, L), v1 = vtx(x1 + cx, bot, z1 + cz, nx, 0, nz, L, L);
         const v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L), v3 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L);
@@ -687,11 +778,19 @@ const SINK_VERT = /* glsl */`
 #endif
 `;
 const SHADER_FRAG_PARS = /* glsl */`
-uniform float uNight;
+uniform float uNight, uTime;
 uniform vec4 uDmg[32]; uniform int uDmgN; uniform float uDmgNow;   // blast circles (x, z, r, t) from damage.js
 varying vec4 vBA; varying vec4 vBC; varying vec3 vBW; varying float vBN;
-float bBox(vec2 p, vec2 lo, vec2 hi, vec2 aa) { vec2 a = smoothstep(lo - aa, lo + aa, p) * (1.0 - smoothstep(hi - aa, hi + aa, p)); return a.x * a.y; }
+// (linear ramps over lo/hi +- aa: cheaper than 4 smoothsteps, same footprint)
+float bBox(vec2 p, vec2 lo, vec2 hi, vec2 aa) { vec2 r = 0.5 / aa, a = clamp((p - lo) * r + 0.5, 0.0, 1.0) * clamp((hi - p) * r + 0.5, 0.0, 1.0); return a.x * a.y; }
+// band lo..hi of a 1D coordinate, anti-aliased
+float bBand(float x, float lo, float hi, float aa) { float r = 0.5 / aa; return clamp((x - lo) * r + 0.5, 0.0, 1.0) * clamp((hi - x) * r + 0.5, 0.0, 1.0); }
 ` + NOISE_GLSL + /* glsl */`
+#ifdef ATM_U
+#define B_TEX(q, dx, dy) textureGrad(atmNoise, q, dx, dy)
+#else
+#define B_TEX(q, dx, dy) vec4(0.5)
+#endif
 // x = damage 0..1 (1 at the impact, 0 beyond ~0.6 r), y = x while the blast is fresh (fires, ~1 min)
 vec2 bDamage(vec3 w) {
   vec2 o = vec2(0.0);
@@ -703,135 +802,271 @@ vec2 bDamage(vec3 w) {
   }
   return o;
 }
+// sky seen in window glass: a cheap gradient from the live atmosphere uniforms (horizon colour by azimuth -> zenith, ground
+// below the horizon). Was atmSky() per wall pixel (acos / pow / 2 x haze): the reflections are small and blurred anyway.
 vec3 bSky(vec3 r) {
 #ifdef B_ATMOS
-  return atmSky(r, 0.0);
+  vec2 sxz = atmSun.xz / max(length(atmSun.xz), 1e-4);
+  float az = 0.5 + 0.5 * dot(r.xz, sxz) / max(length(r.xz), 1e-4);
+  vec3 hz = mix(atmHorAnti, atmHorSun, az * az);
+  return r.y >= 0.0 ? mix(hz, atmZenith * 1.2, sqrt(r.y)) : mix(hz * 0.8, atmAmbGround * 1.4, smoothstep(0.0, -0.25, r.y));
 #else
   vec3 hz = vec3(0.55, 0.62, 0.72), zn = vec3(0.12, 0.25, 0.55);
   return r.y > 0.0 ? mix(hz, zn, sqrt(r.y)) : vec3(0.07, 0.08, 0.06);
 #endif
 }
 `;
+// Facade shading. Distance LOD: the full facade (openings with parallax reveals, frames, sills, surrounds, cornices, shop
+// fronts, brick bond, grain / staining) only inside `detail` (dynamic branch: 600-950 m; sub-pixel parts within 450 m,
+// window-local parts only near an opening), beyond it an average colour (window
+// coverage darkening + averaged sky reflection; at night a cheap window mask keeps the single lit windows out to ~6 km).
+// Reliefs (reveals, sills, string courses, cornices, rustication) tilt the shading normal (`bump`, world space) before the
+// three.js light loop, so they catch the sun / sky and cast nothing (no geometry).
 const SHADER_FRAG_MAIN = /* glsl */`
 {
-  float code = vBC.x, part = mod(code, 4.0), pitched = step(7.5, code);
-  float style = vBC.y, seed = vBC.z / 255.0, floorH = max(vBC.w * 0.1, 2.4);
+  float code = vBC.x, sfl = floor(code / 16.0 + 0.01); code -= 16.0 * sfl;   // walls: +16 street facade, +32 main street
+  float part = mod(code, 4.0), pitched = step(7.5, code);
+  float brick = step(63.5, vBC.y), style = vBC.y - 64.0 * brick;            // style bit 64 = brick (setMaterial)
+  float seed = vBC.z / 255.0, floorH = max(vBC.w * 0.1, 2.4);
   float dist = length(vViewPosition);
-  float detail = 1.0 - smoothstep(300.0, 1700.0, dist);
+  float detail = 1.0 - smoothstep(600.0, 950.0, dist);   // (windows ~2 px at 950 m: the average colour beyond)
   float detailE = 1.0 - smoothstep(1500.0, 6000.0, dist);
   vec3 wN = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
   vec3 V = normalize(vBW - cameraPosition);
   vec3 col = diffuseColor.rgb;
   float rough = 0.9, hAG = vBA.z * 0.1, eRel = vBA.w * 0.1;
-  vec3 emis = vec3(0.0);
+  vec3 emis = vec3(0.0), bump = vec3(0.0);
   float day = 1.0 - uNight;
   vec2 bDm = uDmgN > 0 ? bDamage(vBW) : vec2(0.0);
-  float dmg = bDm.x, flick = 0.75 + 0.25 * sin(uDmgNow * 11.0 + vBW.x * 0.7) * sin(uDmgNow * 6.3 + vBW.z * 0.9);
+  float dmg = bDm.x, flick = uDmgN > 0 ? 0.75 + 0.25 * sin(uDmgNow * 11.0 + vBW.x * 0.7) * sin(uDmgNow * 6.3 + vBW.z * 0.9) : 1.0;
   if (part < 0.5) {
     // ================= wall =================
     float u = vBA.x * 0.1, L = max(vBA.y * 0.1, 0.01);
     float eaveH = hAG - eRel;
+    // street canyon: the lower floors of a multi-storey block see the opposite facades / the street instead of the sky
+    // (indirect light and sky reflections only, applied after the light loop; ~0.5 at the foot of a 16 m+ block)
+    bSkyOcc = 1.0 - smoothstep(6.0, 16.0, eaveH) * 0.5 * (1.0 - smoothstep(-0.5, clamp(eaveH * 0.8, 4.0, 24.0), hAG));
     bool church = style > 2.5 && style < 3.5, tower = style > 4.5 && style < 5.5, farm = style > 3.5 && style < 4.5;
-    bool resid = (style > 0.5 && style < 1.5) || farm || (style > 5.5 && style < 6.5);
-    float colW = style > 1.5 && style < 2.5 ? 2.8 : (church ? 5.5 : (style > 6.5 ? 3.0 : 3.4));
+    bool oldT = style > 5.5 && style < 6.5, com = style > 6.5 && style < 7.5, hall = style > 7.5 && style < 8.5;
+    bool city = style > 9.5, alt = oldT || (style > 9.5 && style < 10.5), pw = style > 10.5 && style < 11.5;
+    bool office = style > 11.5 && style < 12.5, curtain = style > 12.5, glazed = office || curtain;
+    bool resid = (style > 0.5 && style < 1.5) || farm || oldT, apt = style > 1.5 && style < 2.5;
+    bool street = sfl > 0.5, mainSt = sfl > 1.5;
+    float colW = apt ? 2.8 : church ? 5.5 : com ? 3.0 : alt ? 3.2 + 0.4 * seed : pw ? 3.0 + 0.9 * seed : office ? 1.35 : curtain ? 1.5 : 3.4;
     float nCol = max(1.0, floor(L / colW)), cw = L / nCol;
     float cu = u / cw, ci = floor(cu), px = (fract(cu) - 0.5) * cw;
     float fiF = hAG / floorH, fi = floor(fiF), py = fract(fiF) * floorH;
-    float hw = 0.55, wy0 = 0.95, wy1 = 2.25;
-    if (style > 1.5 && style < 2.5) { hw = 0.72; wy0 = 0.85; wy1 = 2.35; }
-    if (style > 5.5 && style < 6.5) { hw = 0.55; wy0 = 1.0; wy1 = floorH - 0.85; }
-    if (style > 6.5 && style < 7.5) { hw = cw * 0.4; wy0 = 0.75; wy1 = floorH - 0.6; }
-    if (church) { hw = 0.75; wy0 = 2.2; wy1 = floorH - 1.0; }
-    if (style > 7.5) { hw = cw * 0.38; wy0 = floorH - 1.6; wy1 = floorH - 0.5; }
-    bool shop = (style > 5.5 && style < 7.5) && fi < 0.5;
-    if (shop) { hw = cw * 0.4; wy0 = 0.25; wy1 = min(floorH - 0.35, 3.0); }
-    vec2 p = vec2(px, py), aa = fwidth(p) * 0.8 + 0.005;
+    float hw = 0.55, wy0 = 0.95, wy1 = 2.25, rev = 0.12;
+    if (apt) { hw = 0.72; wy0 = 0.85; wy1 = 2.35; }
+    if (alt) { hw = 0.6; wy0 = 0.85; wy1 = min(floorH - 0.6, 3.1); rev = 0.24; }
+    if (pw) { hw = min(0.62 + 0.25 * seed, cw * 0.36); wy0 = 0.9; wy1 = floorH - 0.6; rev = 0.1; }
+    if (com) { hw = cw * 0.4; wy0 = 0.75; wy1 = floorH - 0.6; }
+    if (office) { hw = cw * 0.5 - 0.035; wy0 = 0.85 + 0.25 * step(0.5, seed); wy1 = floorH - 0.38; rev = 0.06; }
+    if (curtain) { hw = cw * 0.5; wy0 = -0.1; wy1 = floorH + 0.1; rev = 0.0; }
+    if (church) { hw = 0.75; wy0 = 2.2; wy1 = floorH - 1.0; rev = 0.35; }
+    if (hall) { hw = cw * 0.38; wy0 = floorH - 1.6; wy1 = floorH - 0.5; }
+    // shop fronts: Tyrolean old towns / commercial ground floors; in Munich on main streets (some side streets) and office lobbies
+    bool shop = fi < 0.5 && (((oldT || com) && !city) || ((alt || pw) && (mainSt || (street && seed < 0.3))) || (office && street));
+    if (shop) { hw = cw * 0.42; wy0 = 0.35; wy1 = min(floorH - 0.55, 3.2); rev = 0.15; }
+    vec2 p = vec2(px, py);
+    vec2 dUx = dFdx(vec2(u, hAG)), dUy = dFdy(vec2(u, hAG)), fw = abs(dUx) + abs(dUy);
+    vec2 aa = fw * 0.8 + 0.005;
     float rnd = bHash(vec3(ci, fi, seed * 97.0));
-    float ok = step(-0.01, fi) * step(fi * floorH + wy1, eaveH - 0.35) * step(2.0, L) * step(0.5, style) * step(style, 8.5) * (tower ? 0.0 : 1.0);
-    ok *= step(0.07, rnd);
-    if (style > 7.5) ok = step(1.0, fi + 1.0) * step(-2.2, eRel) * step(eRel, -0.3) * step(4.0, L);
-    float win = bBox(p, vec2(-hw, wy0), vec2(hw, wy1), aa) * ok;
-    if (church) { float ry = wy1 - hw; float arch = 1.0 - smoothstep(hw - aa.x, hw + aa.x, length(vec2(px, max(py - ry, 0.0)))); win *= arch; }
-    float frame = clamp(bBox(p, vec2(-hw - 0.1, wy0 - 0.12), vec2(hw + 0.1, wy1 + 0.08), aa) * ok - win, 0.0, 1.0);
-    float shut = 0.0;
-    if (resid && seed > 0.3 && !shop) shut = bBox(vec2(abs(px), py), vec2(hw + 0.12, wy0), vec2(hw + 0.12 + hw * 0.95, wy1), aa) * ok;
-    // ---- entrance door: one ground-floor column on some walls of houses / town houses / apartments
-    float door = 0.0, doorCol = 0.0;   // doorCol = 1 in the door's column
-    if (detail > 0.0 && (resid || style > 1.5 && style < 2.5) && !shop && L > 5.0 && fi < 0.5 && eaveH > 2.6) {
-      float wr = bHash(vec3(floor(L * 7.0), seed * 11.0, 3.0));
-      doorCol = step(abs(ci - floor(wr * nCol)), 0.5) * step(wr, 0.7);
-      door = bBox(p, vec2(-0.58, 0.0), vec2(0.58, 2.2), aa) * doorCol;
-      win *= 1.0 - door; frame *= 1.0 - door; shut *= 1.0 - door;
-    }
-    // ---- Tyrolean wood: farm upper floors, gables of some houses; balconies with geraniums
+    float ok = step(-0.01, fi) * step(fi * floorH + wy1, eaveH - 0.35) * step(2.0, L) * step(0.5, style) * (tower ? 0.0 : 1.0);
+    if (!glazed && !shop) ok *= step(0.07, rnd);
+    if (curtain) ok = step(fi * floorH + 1.0, eaveH) * step(2.0, L);
+    if (hall) ok = step(1.0, fi + 1.0) * step(-2.2, eRel) * step(eRel, -0.3) * step(4.0, L);
+    // window share of the facade (distance average), glass tint of curtain walls
+    float cover = tower || style < 0.5 ? 0.0 : curtain ? 0.88 : office ? 0.5 : hall ? 0.04 : church ? 0.1 : pw ? 0.22 : alt ? 0.2 : 0.16;
+    vec3 tint = mix(mix(vec3(0.02, 0.035, 0.04), vec3(0.035, 0.03, 0.022), step(0.6, seed)), vec3(0.03), step(0.85, seed));
     float wood = 0.0;
     if (farm && hAG > floorH + 0.05) wood = 1.0;
     if (((style > 0.5 && style < 1.5) || farm) && seed < 0.45 && eRel > 0.02) wood = 1.0;
-    vec3 woodCol = mix(vec3(0.13, 0.07, 0.035), vec3(0.24, 0.14, 0.07), min(seed / 0.45, 1.0)) * (0.85 + 0.3 * smoothstep(0.35, 0.5, abs(fract(u * 4.0) - 0.5)));
-    float balc = 0.0, flowers = 0.0;
-    if ((farm || (resid && seed < 0.6)) && wN.z > 0.3 && L > 6.0 && eaveH > floorH + 2.4) {
-      float bfi = floor((hAG - 0.0) / floorH);
-      float by = hAG - floorH;   // first-floor balcony
-      balc = bBox(vec2(u, by), vec2(0.7, -0.05), vec2(L - 0.7, 1.05), aa);
-      float fl = bBox(vec2(u, by), vec2(0.7, 0.95), vec2(L - 0.7, 1.4), aa) * step(seed, 0.5);
-      float blob = bHash(vec3(floor(u * 5.0), floor(by * 9.0), seed * 13.0));
-      flowers = fl * step(0.35, blob);
-    }
-    // ---- compose
+    vec3 woodCol = mix(vec3(0.13, 0.07, 0.035), vec3(0.24, 0.14, 0.07), min(seed / 0.45, 1.0));
+    vec3 Tw = vec3(wN.z, 0.0, -wN.x);   // along u
+    float win = 0.0, gm = 0.0, blown = 0.0, balc = 0.0, gIn = 1.0;   // gIn: lit-room brightness across the pane
     vec3 c = col;
-    c = mix(c, woodCol, wood);
-    vec3 frameCol = farm || resid ? vec3(0.8) : vec3(0.12, 0.13, 0.14);
-    if (style > 6.5 && style < 7.5) frameCol = vec3(0.2);
-    vec3 shutCol = mix(vec3(0.05, 0.12, 0.05), vec3(0.16, 0.07, 0.03), step(0.65, seed));
-    c = mix(c, shutCol, shut * (1.0 - win));
-    c = mix(c, frameCol, frame);
-    // glass: dark, glossy, reflects the sky; some curtains
-    vec3 glass = mix(vec3(0.012, 0.016, 0.02), vec3(0.25, 0.22, 0.18), step(0.8, bHash(vec3(ci + 3.1, fi, seed * 31.0))) * 0.35);
-    c = mix(c, glass, win);
-    float blown = win * step(bHash(vec3(ci + 7.3, fi + 1.7, seed * 41.0)), dmg * 1.25 - 0.1);   // blown-out windows
-    c = mix(c, vec3(0.006, 0.005, 0.004), blown);
-    emis += vec3(2.4, 0.8, 0.2) * blown * step(0.55, dmg) * step(bHash(vec3(ci, fi + 9.0, seed * 7.0)), 0.45) * bDm.y * flick * (1.0 + uNight);
-    float balRail = 0.8 + 0.4 * step(0.5, fract(u * 6.0));
-    c = mix(c, vec3(0.1, 0.055, 0.028) * balRail, balc);
-    vec3 flowerCol = mix(vec3(0.75, 0.04, 0.03), vec3(0.85, 0.15, 0.35), step(0.75, bHash(vec3(floor(u * 5.0), 1.0, seed))));
-    c = mix(c, mix(vec3(0.05, 0.15, 0.03), flowerCol, step(0.55, bHash(vec3(floor(u * 9.0), floor(hAG * 11.0), 2.0)))), flowers);
-    if (door > 0.0) {   // wood door in a light stone surround
-      float surround = clamp(bBox(p, vec2(-0.74, 0.0), vec2(0.74, 2.36), aa) * doorCol - door, 0.0, 1.0);
-      vec3 doorRGB = mix(vec3(0.09, 0.05, 0.025), vec3(0.2, 0.11, 0.05), seed) * (0.85 + 0.3 * step(0.5, fract(px * 2.2 + 0.5)));
-      c = mix(c, vec3(0.55, 0.53, 0.5), surround * step(0.4, seed));
-      c = mix(c, doorRGB, door);
+    float glassR = curtain ? 0.05 : 0.1;
+    bool fineD = dist < 450.0;   // (sub-pixel beyond: parallax, casement bars, mouldings, sills, grain, single bricks)
+    if (detail > 0.0) {
+      // ---- wall material: brick bond (Frauenkirche & co.), plaster grain, streaks under sills / eaves
+      if (brick > 0.5 && fineD) {
+        float row = hAG / 0.077, bxr = u / 0.26 + 0.5 * mod(floor(row), 2.0);
+        float bf = 1.0 - smoothstep(0.2, 0.55, fw.y / 0.077);
+        float mort = max(1.0 - smoothstep(0.0, 0.16, fract(row)), 1.0 - smoothstep(0.0, 0.06, fract(bxr)));
+        c *= mix(1.0, (0.86 + 0.28 * bHash(vec3(floor(bxr), floor(row), 5.0))) * mix(1.0, 1.45, mort), bf);
+        // course texture (noise stretched along the rows)
+        c *= 0.9 + 0.2 * B_TEX(vec2(u / 5.0, hAG / 0.45), dUx / vec2(5.0, 0.45), dUy / vec2(5.0, 0.45)).a;
+      }
+      if (brick > 0.5) {   // fired-colour patches, soot
+        vec4 np = B_TEX(vec2(u, hAG) / 40.0, dUx / 40.0, dUy / 40.0);
+        c *= (0.82 + 0.34 * np.g) * vec3(1.0, 0.97 - 0.06 * np.b, 0.95);
+      }
+      vec4 nS = B_TEX(vec2(u / 8.0, hAG / 64.0), dUx / vec2(8.0, 64.0), dUy / vec2(8.0, 64.0));
+      float streak = smoothstep(0.45, 0.85, nS.b);
+      c *= 1.0 - (0.04 + 0.14 * brick) * streak;
+      if (fineD) c *= 0.955 + 0.09 * B_TEX(vec2(u, hAG) / 3.0, dUx / 3.0, dUy / 3.0).a;   // plaster grain
+      // window-local work (opening, reveals, frames, surrounds, sills, glass) only near an opening: most wall pixels are the
+      // plain render between the windows (a real branch: ~8 ms of the facade cost at Marienplatz was spent there)
+      float xr = hw + (resid && !city && seed > 0.3 ? hw + 0.3 : 0.45);
+      bool nearWin = ok > 0.0 && abs(px) < xr && py > wy0 - 1.75 && py < wy1 + 0.45;
+      float open = 0.0, rv = 0.0, fr = 0.0, shut = 0.0;
+      vec2 pg = p;
+      if (nearWin) {
+        // ---- opening; the glass sits rev metres behind the facade: where the view ray meets the glass plane outside the
+        // opening it hits a reveal first (jamb / sill / lintel soffit), lit through its own normal
+        open = bBox(p, vec2(-hw, wy0), vec2(hw, wy1), aa) * ok;
+        if (church) { float ry = wy1 - hw; open *= 1.0 - smoothstep(hw - aa.x, hw + aa.x, length(vec2(px, max(py - ry, 0.0)))); }
+        if (!fineD) rev = 0.0;
+        pg = p + vec2(dot(V, Tw), V.y) * (rev / max(dot(-V, wN), 0.08));
+        float inG = rev > 0.0 ? bBox(pg, vec2(-hw, wy0), vec2(hw, wy1), aa) : 1.0;
+        win = open * inG;
+        rv = open - win;
+        vec3 rn = pg.y > wy1 ? vec3(0.0, -1.0, 0.0) : pg.y < wy0 ? vec3(0.0, 1.0, 0.0) : (pg.x > 0.0 ? -Tw : Tw);
+        c = mix(c, col * (rn.y < -0.5 ? 0.62 : 0.88), rv);
+        bump += (rn - wN) * rv;
+        // frames (on the glass plane) + casement bars: Altbau centre post + transom, wide post-war windows one post
+        float fwid = curtain ? 0.035 : office ? 0.045 : shop ? 0.06 : 0.07;
+        fr = win * (1.0 - bBox(pg, vec2(-hw + fwid, wy0 + fwid), vec2(hw - fwid, wy1 - fwid), aa));
+        float bar = 0.0;
+        if (alt && !shop && fineD) bar = max(1.0 - smoothstep(0.025, 0.025 + aa.x, abs(pg.x)), 1.0 - smoothstep(0.025, 0.025 + aa.y, abs(pg.y - wy0 - 0.7 * (wy1 - wy0))));
+        if (pw && hw > 0.7 && !shop) bar = 1.0 - smoothstep(0.03, 0.03 + aa.x, abs(pg.x - hw * 0.33));
+        if (curtain) bar = max(bBand(py, floorH - 0.75, floorH, aa.y), bBand(py, 0.0, 0.25, aa.y));   // spandrel band at the slab
+        fr = max(fr, bar * win);
+        if (resid && !city && seed > 0.3 && !shop) shut = bBox(vec2(abs(px), py), vec2(hw + 0.12, wy0), vec2(hw + 0.12 + hw * 0.95, wy1), aa) * ok;
+      }
+      // ---- entrance door (houses / apartments; Munich: street facades only)
+      float door = 0.0, doorCol = 0.0;
+      if ((resid || apt || ((alt || pw) && street)) && !shop && L > 5.0 && fi < 0.5 && eaveH > 2.6) {
+        float wr = bHash(vec3(floor(L * 7.0), seed * 11.0, 3.0));
+        doorCol = step(abs(ci - floor(wr * nCol)), 0.5) * step(wr, 0.7);
+        float dh = alt ? 2.7 : 2.2;
+        door = bBox(p, vec2(-0.6, 0.0), vec2(0.6, dh), aa) * doorCol;
+        win *= 1.0 - door; fr *= 1.0 - door; shut *= 1.0 - door; rv *= 1.0 - door;
+      }
+      // ---- Gruenderzeit articulation: stucco surrounds, hood mouldings, string course per storey, rusticated ground floor
+      if (alt && !shop && !church && fineD) {
+        if (nearWin) {
+          float sur = clamp(bBox(p, vec2(-hw - 0.15, wy0 - 0.02), vec2(hw + 0.15, wy1 + 0.15), aa) * ok - open, 0.0, 1.0) * (1.0 - doorCol);
+          c = mix(c, col * 1.1 + 0.015, sur);
+          float up = step(0.5, fi) * ok * (1.0 - doorCol);
+          float hood = bBox(p, vec2(-hw - 0.3, wy1 + 0.2), vec2(hw + 0.3, wy1 + 0.36), aa) * up;
+          float hoodS = bBox(p, vec2(-hw - 0.3, wy1 + 0.15), vec2(hw + 0.3, wy1 + 0.2), aa) * up;
+          c = mix(c, col * 1.14 + 0.02, hood); c *= 1.0 - 0.35 * hoodS;
+          bump.y += 0.6 * hood - 0.5 * hoodS;
+        }
+        float sc = bBand(py, 0.0, 0.22, aa.y) * step(0.5, fi) * step(hAG, eaveH - 0.9);
+        c = mix(c, col * 1.08 + 0.01, sc); bump.y += sc * (py > 0.11 ? 0.55 : -0.45);
+        if (fi < 0.5) {   // rusticated, darker ground floor: horizontal V-joints every 0.42 m, heavier cornice on top
+          float g = fract(hAG / 0.42), gr = (1.0 - smoothstep(0.0, 0.07 + fw.y * 2.4, g)) * (1.0 - doorCol * step(abs(px), 0.75));
+          c *= 0.84 * (1.0 - 0.3 * gr); bump.y += gr * (g < 0.035 ? -0.5 : 0.4);
+        }
+        float gc = bBand(hAG, floorH - 0.05, floorH + 0.32, aa.y);
+        c = mix(c, col * 1.1 + 0.015, gc); bump.y += gc * (hAG > floorH + 0.14 ? 0.6 : -0.5);
+      }
+      // ---- window sills (projecting: lit top, shadow line under it) and dirt washed down from their corners
+      if (!glazed && !hall && style > 0.5 && !shop && !church && fineD && nearWin) {
+        float sw = alt ? 0.14 : 0.08, sd = alt ? 0.1 : 0.05;
+        float sill = bBox(p, vec2(-hw - sw, wy0 - sd), vec2(hw + sw, wy0), aa) * ok * (1.0 - doorCol);
+        c = mix(c, alt ? vec3(0.5, 0.48, 0.44) : vec3(0.28, 0.29, 0.3), sill);
+        bump += sill * (vec3(0.0, 1.0, 0.0) - wN) * 0.7;
+        float under = bBox(p, vec2(-hw - sw, wy0 - sd - 0.08), vec2(hw + sw, wy0 - sd), aa) * ok * (1.0 - doorCol);
+        c *= 1.0 - 0.3 * under;
+        float stain = step(abs(px), hw + sw) * (1.0 - smoothstep(0.0, 1.5, wy0 - sd - py)) * step(py, wy0 - sd) * ok;
+        c *= 1.0 - 0.12 * stain * smoothstep(0.45, 0.8, nS.a);
+      }
+      c *= 1.0 - 0.12 * (1.0 - smoothstep(0.0, 3.0, -eRel)) * streak * step(eRel, 0.05);   // streaks under the eaves
+      // ---- shop fronts: dark stone piers, a sign band over the windows, lit-up displays
+      if (shop) {
+        c *= 0.62;
+        float fas = bBand(py, wy1 + 0.12, min(floorH - 0.15, wy1 + 0.75), aa.y) * step(0.35, bHash(vec3(ci, 7.0, seed)));
+        float sh = bHash(vec3(ci, 3.0, seed * 5.0));
+        vec3 sign = sh < 0.25 ? vec3(0.02, 0.06, 0.04) : sh < 0.5 ? vec3(0.12, 0.02, 0.02) : sh < 0.75 ? vec3(0.02, 0.03, 0.08) : vec3(0.6);
+        c = mix(c, sign, fas);
+      }
+      // ---- office ribbons: stone / metal spandrels with joints; pilasters every 4th mullion
+      if (office && !shop) {
+        c *= 1.0 - 0.18 * bBand(py, floorH - 0.03, floorH + 0.03, aa.y);
+        float pil = (1.0 - smoothstep(0.12, 0.12 + aa.x, cw * 0.5 - abs(px))) * step(mod(ci + step(0.0, px), 4.0), 0.5);
+        c = mix(c, col * 1.12, pil * (1.0 - win));
+      }
+      // ---- Tyrolean balconies with geraniums (houses / farms outside the city)
+      float flowers = 0.0;
+      if ((farm || (resid && seed < 0.6)) && !city && wN.z > 0.3 && L > 6.0 && eaveH > floorH + 2.4) {
+        float by = hAG - floorH;
+        balc = bBox(vec2(u, by), vec2(0.7, -0.05), vec2(L - 0.7, 1.05), aa);
+        float fl = bBox(vec2(u, by), vec2(0.7, 0.95), vec2(L - 0.7, 1.4), aa) * step(seed, 0.5);
+        flowers = fl * step(0.35, bHash(vec3(floor(u * 5.0), floor(by * 9.0), seed * 13.0)));
+      }
+      // ---- compose
+      c = mix(c, woodCol * (0.85 + 0.3 * smoothstep(0.35, 0.5, abs(fract(u * 4.0) - 0.5))), wood);
+      vec3 frameCol = farm || resid || alt || pw || apt ? vec3(0.78, 0.77, 0.74) : church ? vec3(0.06) : vec3(0.12, 0.13, 0.14);
+      if (com || shop) frameCol = vec3(0.16);
+      vec3 shutCol = mix(vec3(0.05, 0.12, 0.05), vec3(0.16, 0.07, 0.03), step(0.65, seed));
+      c = mix(c, shutCol, shut * (1.0 - open));
+      // glass: dark, glossy; interiors: sheer curtains, blinds half down, dark rooms; displays in shops; lintel shade at the top
+      if (win > 0.0) {
+        float wr = bHash(vec3(ci + 3.1, fi, seed * 31.0)), tY = (pg.y - wy0) / max(wy1 - wy0, 0.1);
+        vec3 glass = vec3(0.013, 0.016, 0.02);
+        if (!glazed) {
+          if (wr > 0.66) glass = mix(glass, vec3(0.3, 0.28, 0.25), 0.55);
+          else if (wr > 0.46) glass = mix(glass, vec3(0.24, 0.24, 0.23) * (0.88 + 0.12 * step(0.5, fract(pg.y * 11.0))), step(1.0 - (wr - 0.46) * 4.0, tY));
+        } else glass = tint * (0.85 + 0.3 * wr);
+        if (shop) glass = vec3(0.05, 0.045, 0.04) + vec3(0.08, 0.06, 0.04) * wr;
+        if (church) glass = vec3(0.03, 0.034, 0.04) * (0.8 + 0.4 * wr);   // leaded glass
+        glass *= 1.0 - 0.35 * smoothstep(wy1 - 0.5, wy1, pg.y) * step(0.05, rev);
+        gm = win * (1.0 - fr);
+        gIn = (1.15 - 0.4 * clamp(tY, 0.0, 1.0)) * (wr > 0.66 ? 0.75 : wr > 0.46 && step(1.0 - (wr - 0.46) * 4.0, tY) > 0.5 ? 0.45 : 1.0);
+        c = mix(c, frameCol, fr);
+        c = mix(c, glass, gm);
+        blown = gm * step(bHash(vec3(ci + 7.3, fi + 1.7, seed * 41.0)), dmg * 1.25 - 0.1);   // blown-out windows
+        c = mix(c, vec3(0.006, 0.005, 0.004), blown);
+        emis += vec3(2.4, 0.8, 0.2) * blown * step(0.55, dmg) * step(bHash(vec3(ci, fi + 9.0, seed * 7.0)), 0.45) * bDm.y * flick * (1.0 + uNight);
+        if (curtain) bump += (Tw * (wr - 0.5) + vec3(0.0, bHash(vec3(ci, fi, 3.0)) - 0.5, 0.0)) * 0.06 * gm;   // panels not quite flat
+      }
+      c = mix(c, vec3(0.1, 0.055, 0.028) * (0.8 + 0.4 * step(0.5, fract(u * 6.0))), balc);
+      if (flowers > 0.0) {
+        vec3 flowerCol = mix(vec3(0.75, 0.04, 0.03), vec3(0.85, 0.15, 0.35), step(0.75, bHash(vec3(floor(u * 5.0), 1.0, seed))));
+        c = mix(c, mix(vec3(0.05, 0.15, 0.03), flowerCol, step(0.55, bHash(vec3(floor(u * 9.0), floor(hAG * 11.0), 2.0)))), flowers);
+      }
+      if (door > 0.0) {   // wood door in a light stone surround
+        float surround = clamp(bBox(p, vec2(-0.74, 0.0), vec2(0.74, (alt ? 2.7 : 2.2) + 0.16), aa) * doorCol - door, 0.0, 1.0);
+        vec3 doorRGB = mix(vec3(0.09, 0.05, 0.025), vec3(0.2, 0.11, 0.05), seed) * (0.85 + 0.3 * step(0.5, fract(px * 2.2 + 0.5)));
+        c = mix(c, vec3(0.55, 0.53, 0.5), surround * step(0.4, seed));
+        c = mix(c, doorRGB, door);
+      }
+      if (hall) {   // halls: vertical cladding ribs, roller doors at ground level
+        float rq = u / 0.55, rib = smoothstep(0.3, 0.5, abs(fract(rq) - 0.5)) * (1.0 - smoothstep(0.2, 0.45, fw.x / 0.55));
+        c *= 1.0 - 0.11 * rib;
+        float roll = bBox(vec2(px, hAG), vec2(-cw * 0.42, -1.0), vec2(cw * 0.42, min(4.4, eaveH - 1.9)), aa)
+          * step(bHash(vec3(ci, 5.0, seed * 19.0)), 0.3) * step(14.0, L) * step(2.6, cw);
+        c = mix(c, vec3(0.36, 0.38, 0.4) * (0.82 + 0.18 * smoothstep(0.3, 0.5, abs(fract(hAG / 0.22) - 0.5))), roll);
+      }
+      rough = mix(rough, glassR, gm);
     }
-    if (style > 7.5 && detail > 0.0) {   // halls: vertical cladding ribs, roller doors at ground level
-      float rq = u / 0.55, rib = smoothstep(0.3, 0.5, abs(fract(rq) - 0.5)) * (1.0 - smoothstep(0.2, 0.45, fwidth(rq)));
-      c *= 1.0 - 0.11 * rib;
-      float roll = bBox(vec2(px, hAG), vec2(-cw * 0.42, -1.0), vec2(cw * 0.42, min(4.4, eaveH - 1.9)), aa)
-        * step(bHash(vec3(ci, 5.0, seed * 19.0)), 0.3) * step(14.0, L) * step(2.6, cw);
-      c = mix(c, vec3(0.36, 0.38, 0.4) * (0.82 + 0.18 * smoothstep(0.3, 0.5, abs(fract(hAG / 0.22) - 0.5))), roll);
+    // reflections in the glass (sky gradient; the env map adds the rest through the low roughness)
+    // (near: the panes; far: windows as an average darkening, curtain walls the tinted glass, still mirroring the sky)
+    float skyW = ((gm - blown) * (1.0 - balc) * detail + cover * (1.0 - detail) * (1.0 - wood)) * day;
+    if (skyW > 0.0) {
+      float fres = 0.04 + 0.96 * pow(1.0 - max(dot(-V, wN), 0.0), 5.0);
+      emis += bSky(reflect(V, wN)) * (0.06 + 0.5 * fres) * bSkyOcc * skyW * (curtain ? 1.4 : 1.0);
     }
-    // rain streaks / dirt under sills and ledges (vertical noise, faint)
-    if (detail > 0.0) c *= 1.0 - 0.08 * smoothstep(0.55, 0.9, bNoise(vec3(u * 1.6, hAG * 0.07, seed * 9.0)));
-    // reflections in the glass
-    vec3 Rv = reflect(V, wN);
-    float fres = 0.04 + 0.96 * pow(1.0 - max(dot(-V, wN), 0.0), 5.0);
-    emis += bSky(Rv) * (0.06 + 0.5 * fres) * (win - blown) * (1.0 - balc) * day * detail;
-    rough = mix(rough, 0.12, win);
-    // distance: windows become an average darkening
-    float cover = style > 0.5 && style < 8.5 && !tower ? 0.16 : 0.0;
-    vec3 far = mix(col, vec3(0.03), cover);
+    vec3 far = mix(col, curtain ? tint : vec3(0.03), cover);
     far = mix(far, woodCol, wood);
     far = mix(far, vec3(0.006), cover * dmg);
     col = mix(far, c, detail);
+    rough = mix(curtain ? mix(0.9, 0.2, 1.0 - detail) : 0.9, rough, detail);
     // base course (darker render / stone) on houses, town houses, churches; cornice under the eaves of town buildings
-    if (style > 0.5 && style < 7.5 && !tower) {
+    if (style > 0.5 && !tower && !hall && !glazed && !(alt && fi < 0.5)) {
       float pH = farm ? 0.95 : 0.5 + 0.45 * seed;
       float plinth = 1.0 - smoothstep(pH - 0.03 - aa.y, pH + 0.03 + aa.y, hAG);
       col = mix(col, col * vec3(0.6, 0.58, 0.55) + vec3(0.012), plinth);
-      if ((style > 1.5 && style < 2.5) || (style > 5.5 && style < 7.5) || church) {
-        float ek = step(5.0, eaveH) * step(eRel, 0.05);
-        float cb = (smoothstep(-0.6 - aa.y, -0.6 + aa.y, eRel) - smoothstep(-0.14 - aa.y, -0.14 + aa.y, eRel)) * ek;
-        float cs = (smoothstep(-0.85 - aa.y, -0.85 + aa.y, eRel) - smoothstep(-0.6 - aa.y, -0.6 + aa.y, eRel)) * ek;
-        col = mix(col, col * 1.1 + vec3(0.015), cb); col *= 1.0 - 0.28 * cs;
-      }
+    }
+    if (apt || alt || pw || com || church) {
+      float ek = step(5.0, eaveH) * step(eRel, 0.05), big = alt || church ? 1.0 : 0.6;
+      float cb = bBand(eRel, -0.6 * big, -0.14, aa.y) * ek, cs = bBand(eRel, -0.85 * big, -0.6 * big, aa.y) * ek;
+      col = mix(col, col * 1.1 + vec3(0.015), cb); col *= 1.0 - 0.28 * cs;
+      bump.y += (0.6 * cb - 0.6 * cs) * detail;
     }
     col *= mix(1.0, 0.93 + 0.1 * vBN, detailE);   // plaster never weathers evenly
     // ---- ambient occlusion: ground contact, corners, under the eaves
@@ -839,18 +1074,28 @@ const SHADER_FRAG_MAIN = /* glsl */`
     ao *= mix(0.7, 1.0, smoothstep(0.0, 1.1, min(u, L - u)));
     ao *= 1.0 - 0.35 * pitched * smoothstep(-1.8, 0.15, eRel);
     col *= ao;
-    // ---- night: lit windows, floodlit churches, warm street glow at the base
+    // ---- night: a plausible share of lit rooms (per building 10-40 %, floors vary, flats = 2 window columns), warm /
+    // neutral / cool-LED tints and a few flickering TVs; offices mostly dark with a few late floors; shops lit
     if (uNight > 0.001) {
-      float lr = bHash(vec3(ci + 0.37, fi + 5.1, seed * 53.0));
-      float litP = church ? 0.25 : (style > 6.5 && style < 7.5 ? 0.3 : 0.42);
-      float lit = step(lr, litP);
-      vec3 lc = mix(vec3(1.0, 0.55, 0.22), vec3(1.0, 0.8, 0.52), bHash(vec3(ci, fi * 3.0, seed)));
-      if (bHash(vec3(ci, fi, seed + 4.0)) > 0.93) lc = vec3(0.45, 0.6, 1.0);
-      float wl = mix(cover * litP * 1.4, win * lit, detailE) * (1.0 - blown);
-      if (shop) wl = win * 0.9;
-      emis += lc * wl * uNight * (1.6 + 1.6 * lr / litP);
-      emis += vec3(1.0, 0.5, 0.18) * 0.22 * uNight * exp(-max(hAG + 0.8, 0.0) / 2.0);
-      if (church || tower) emis += diffuseColor.rgb * vec3(1.0, 0.8, 0.55) * uNight * 0.35 * (1.0 - smoothstep(0.0, 45.0, hAG) * 0.6);
+      float wl0 = gm * gIn;   // (frames / casement bars stay dark against the lit room)
+      if (detail <= 0.0) wl0 = bBox(p, vec2(-hw, wy0), vec2(hw, wy1), aa) * ok;   // (cheap mask for the distant single windows)
+      float occ = mix(0.1, 0.4, fract(seed * 7.13 + 0.3));
+      float lf = bHash(vec3(fi + 0.5, seed * 13.0, 2.0));
+      float pF = occ * (0.35 + 1.3 * lf), pAvg = occ;
+      if (glazed || com) { pF = lf > 0.86 ? 0.75 : 0.04 + 0.08 * occ; pAvg = 0.14; }
+      if (church) { pF = 0.15; pAvg = 0.15; }
+      if (hall) { pF = 0.1; pAvg = 0.1; }
+      float fc = (alt || pw || resid || apt) ? floor(ci * 0.5) : ci;
+      float lr = bHash(vec3(fc + 0.37, fi + 5.1, seed * 53.0)), th = bHash(vec3(fc, fi * 3.0, seed));
+      float lit = step(lr, pF), bright = 1.3 + 1.5 * bHash(vec3(fc, fi, seed + 9.0));
+      vec3 lc = th < 0.55 ? vec3(1.0, 0.55, 0.23) : th < 0.82 ? vec3(1.0, 0.7, 0.42) : th < 0.95 ? vec3(0.75, 0.8, 0.95)
+        : vec3(0.3, 0.45, 1.0) * (0.6 + 0.4 * sin(uTime * 9.0 + th * 50.0) * sin(uTime * 2.7 + fc));
+      if (glazed || com) lc = vec3(0.82, 0.88, 1.0);
+      if (shop) { lit = step(lr, 0.85); bright = 2.4; lc = vec3(1.0, 0.78, 0.5); pAvg = max(pAvg, 0.5); }
+      float wl = mix(cover * pAvg * 1.6, wl0 * lit * bright, detailE) * (1.0 - blown);
+      emis += lc * wl * uNight * 1.25;
+      emis += vec3(1.0, 0.5, 0.18) * (0.22 + 0.25 * float(mainSt)) * uNight * exp(-max(hAG + 0.8, 0.0) / 2.0);
+      if (church || tower) emis += diffuseColor.rgb * vec3(1.0, 0.8, 0.55) * uNight * (0.35 + 0.4 * brick) * (1.0 - smoothstep(0.0, 45.0, hAG) * 0.6);   // floodlit
       if (tower) {   // clock face
         vec2 cp = vec2(u - L * 0.5, eRel + 7.0);
         emis += vec3(1.0, 0.85, 0.5) * uNight * 1.5 * (1.0 - smoothstep(1.1, 1.25, length(cp)));
@@ -868,24 +1113,35 @@ const SHADER_FRAG_MAIN = /* glsl */`
   } else if (part < 1.5) {
     // ================= roof =================
     float slope = 1.0 - smoothstep(0.93, 0.99, wN.y);
-    float row = fract(hAG / 0.34);
-    float aaR = fwidth(hAG / 0.34) * 1.5;
-    float tile = mix(0.72, 1.0, smoothstep(0.0, 0.22 + aaR, row));
     vec2 te = normalize(vec2(-wN.z, wN.x) + 1e-5);
     float along = dot(vBW.xz, te) / 0.3 + 0.5 * mod(floor(hAG / 0.34), 2.0);
-    float aaC = fwidth(along) * 1.5;
-    tile *= mix(0.86, 1.0, smoothstep(0.0, 0.12 + aaC, fract(along)));
-    float n1 = bHash(floor(vBW * vec3(0.5, 0.5, 0.5)));
-    float var = mix(0.95, 1.05, bHash(floor(vBW * 0.08) + 7.0));
-    col *= mix(1.0, tile * var, slope * detail);
-    col *= mix(1.0, 0.94 + 0.12 * n1, (1.0 - slope) * detail);   // gravel / membranes on flat roofs
-    // single tiles a shade lighter / darker, and broad weathering (moss, soot, sun-bleached patches, water stains)
-    if (detail > 0.0) col *= mix(1.0, 0.9 + 0.2 * bHash(vec3(floor(along), floor(hAG / 0.34), seed * 3.0)), slope * detail);
+    float aaR = fwidth(hAG / 0.34) * 1.5, aaC = fwidth(along) * 1.5;
+    vec2 sq = vec2(dot(vBW.xz, te) / 3.6, (eRel - 1.0) / 2.6);
+    vec2 saa = fwidth(sq) * vec2(2.9, 2.1) + 0.005;
+    if (detail > 0.0) {   // (tile courses, gravel, skylights: near only)
+      float tile = mix(0.72, 1.0, smoothstep(0.0, 0.22 + aaR, fract(hAG / 0.34)));
+      tile *= mix(0.86, 1.0, smoothstep(0.0, 0.12 + aaC, fract(along)));
+      float var = mix(0.95, 1.05, bHash(floor(vBW * 0.08) + 7.0));
+      col *= mix(1.0, tile * var * (0.9 + 0.2 * bHash(vec3(floor(along), floor(hAG / 0.34), seed * 3.0))), slope * detail);
+      col *= mix(1.0, 0.94 + 0.12 * bHash(floor(vBW * 0.5)), (1.0 - slope) * detail);   // gravel / membranes on flat roofs
+      // roof windows (skylights in a loose 3.6 m x 2.6 m-rise grid, ~1 in 4 cells, from 1 m above the eave up to 8 m): almost
+      // every lived-in pitched roof has them; glass = dark + glossy (the env map supplies the sky), a few lit at night
+      vec2 sc = floor(sq);
+      float sr = bHash(vec3(sc, seed * 37.0 + 5.0));
+      if (slope > 0.5 && eRel > 0.6 && sr < 0.26 && sc.y > -0.5 && sc.y < 2.5) {
+        vec2 sp = (fract(sq) - 0.5) * vec2(3.6, 2.6);
+        float sg = bBox(sp, vec2(-0.5, -0.38), vec2(0.5, 0.38), saa) * detail;
+        float sf = clamp(bBox(sp, vec2(-0.6, -0.47), vec2(0.6, 0.47), saa) * detail - sg, 0.0, 1.0);
+        col = mix(col, vec3(0.16, 0.16, 0.17), sf);
+        col = mix(col, vec3(0.012, 0.014, 0.018), sg);
+        rough = mix(rough, 0.1, sg);
+        emis += vec3(1.0, 0.62, 0.3) * sg * uNight * 1.8 * step(sr, 0.08);
+      }
+    }
     col *= mix(1.0, 0.84 + 0.26 * vBN, detailE);
     col *= 1.0 - 0.1 * slope * detailE * (1.0 - smoothstep(0.0, 1.6, eRel));   // grime along the gutters
-    rough = mix(0.88, 0.75, slope);
-    // ridge / eave lines a touch lighter/darker
-    col *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.35, abs(eRel))) * slope;
+    rough = mix(0.88, 0.9, slope);   // matte clay / slate (0.75 gave every pitched roof a sky-blue sheen: salmon-pink tiles)
+    col *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.35, abs(eRel))) * slope;   // ridge / eave lines
     if (dmg > 0.35) {   // missing tiles (battens showing) and a few holes on the roofs nearest the impact
       float hn = bNoise(vBW * 0.45 + seed * 17.0);
       float bare = step(1.0 - (dmg - 0.35) * 0.9, hn + 0.1);
@@ -906,6 +1162,16 @@ const SHADER_FRAG_MAIN = /* glsl */`
   }
   diffuseColor.rgb = col;
   roughnessFactor = rough;
+  // reliefs: tilt the shading normal - only on walls facing the sun: there the light loop runs the shadow lookup anyway; on
+  // the others a tilted pixel would pull its whole SIMD group into the shadow-map PCF (shadows.js skips faces turned away)
+  if (dot(bump, bump) > 1e-6) {
+#ifdef B_ATMOS
+    bump *= step(0.0, dot(wN, atmSun));
+#else
+    bump = vec3(0.0);
+#endif
+    normal = normalize((viewMatrix * vec4(normalize(wN + bump * detail), 0.0)).xyz);
+  }
 #ifdef B_ATMOS
   emis += col * atmBlastLight(vBW, vec3(0.0));   // FAEB flash (blast.js, shared uniform: no scene light added)
 #endif
@@ -918,7 +1184,7 @@ function makeMaterial(sink = false) {
   m.shadowSide = THREE.BackSide;   // closed volumes: avoids shadow acne on lit facades/roofs
   const atm = typeof SKY.ATMOS_GLSL === 'string' && SKY.ATMOS_GLSL.includes('atmSky') ? SKY.ATMOS_GLSL : null;
   m.onBeforeCompile = sh => {
-    sh.uniforms.uNight = uniforms.uNight; sh.uniforms.uSinkR = uniforms.uSinkR;
+    sh.uniforms.uNight = uniforms.uNight; sh.uniforms.uTime = uniforms.uTime; sh.uniforms.uSinkR = uniforms.uSinkR;
     sh.uniforms.uDmg = uniforms.uDmg; sh.uniforms.uDmgN = uniforms.uDmgN; sh.uniforms.uDmgNow = uniforms.uDmgNow;
     if (sink) sh.vertexShader = '#define B_SINK\n' + sh.vertexShader;
     if (SKY.ATM_UNIFORMS && atm && !sh.fragmentShader.includes('#define ATM_U')) {   // live time-of-day atmosphere uniforms
@@ -930,9 +1196,10 @@ function makeMaterial(sink = false) {
       .replace('#include <project_vertex>', '#include <project_vertex>\nvBA = bAttr; vBC = bCode; vBW = (modelMatrix * vec4(transformed, 1.0)).xyz;' + NOISE_VERT);
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', '#include <common>\n' + (atm ? '#define B_ATMOS\n' + atm : '') + SHADER_FRAG_PARS)
-      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\n' + SHADER_FRAG_MAIN);
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat bSkyOcc = 1.0;\n' + SHADER_FRAG_MAIN)
+      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= bSkyOcc; reflectedLight.indirectSpecular *= bSkyOcc;');
   };
-  m.customProgramCacheKey = () => 'tirol-buildings-v4' + (sink ? 's' : '');
+  m.customProgramCacheKey = () => 'tirol-buildings-v5' + (sink ? 's' : '');
   m.userData.atmWrapped = true;   // we inject the atmosphere uniforms ourselves
   return m;
 }
@@ -1021,6 +1288,8 @@ const REG = { tiles: new Map(), list: [], job: null, phase: '', scanT: 0, budget
 let RW = null, RTILE = 0;
 function regionInit(world) {
   RW = world; RTILE = world.WM / world.NCX;
+  loadStreets(world.CORE_Z0 + 200);
+  fetch('data/bld/materials.json').then(r => r.ok ? r.json() : null).then(j => { if (j?.tiles) MATS = j.tiles; }).catch(() => {});
   fetch('data/bld/index.json').then(r => r.ok ? r.json() : null).then(j => {
     if (!j) return;
     for (const [k, n] of Object.entries(j.tiles)) {
@@ -1030,6 +1299,39 @@ function regionInit(world) {
       REG.tiles.set(k, t); REG.list.push(t);
     }
   }).catch(e => console.warn('buildings region index', e));
+}
+// facade materials of a prepared tile: OSM building:material sample points (data/bld/materials.json, tools/build_materials.py)
+// and the explicit LANDMARKS; restyles the buildings whose footprint contains a point (before the cells are built)
+let MATS = null;
+function applyMaterials(t) {
+  const P = MATS?.[t.key];
+  if (P) for (let i = 0; i < P.length; i += 3) for (const b of t.index.query(P[i], P[i + 1], 0)) if (inFoot(b, P[i], P[i + 1])) setMaterial(b, P[i + 2]);
+  for (const L of LANDMARKS) {
+    const p = L.w ||= RW.ll2world(L.ll[0], L.ll[1]);
+    if (p.x < t.x0 - L.r || p.x > t.x1 + L.r || p.z < t.z0 - L.r || p.z > t.z1 + L.r) continue;
+    for (const b of t.index.query(p.x, p.z, L.r)) {
+      if (L.type !== undefined && b.type !== L.type) continue;
+      if (Math.hypot(b.cx - p.x, b.cz - p.z) > L.r && !inFoot(b, p.x, p.z)) continue;
+      setMaterial(b, L.mat, L.col, L.dome);
+    }
+  }
+}
+// material code (1 brick, 2 glass, 3 concrete, 4 stone, 5 metal, 0 plaster) -> style / wall colour (b.style bit 64 = brick)
+function setMaterial(b, m, col, dome) {
+  if (dome) { b.domeY = dome[0]; b.domeCol = dome[1].map(v => Math.round(s2l(v) * 255)); }   // LoD2 roof parts above domeY
+  if (b.flags & 8 || b.type === 5) return;
+  const r = hash(b.id * 13 + 5), st = b.style & 63;
+  let w = null;
+  if (m === 1) { w = BRICK[Math.floor(r * BRICK.length)]; b.style = st | 64; }
+  else if (m === 2) { if (b.type !== 4) { b.style = 13; w = CURTAIN[Math.floor(r * CURTAIN.length)]; } }
+  else if (m === 3) { w = MAT_CONCRETE[Math.floor(r * 3)]; if (st === 10) b.style = 11; }
+  else if (m === 4) { w = MAT_STONE[Math.floor(r * 3)]; b.style = st; }
+  else if (m === 5) { if (b.type !== 4 && st !== 8) b.style = 12; w = OFFICE[3 + Math.floor(r * 3)]; }
+  else if (m === 0) b.style = st;
+  if (col) w = col;
+  if (!w) return;
+  b.wallCol = w.map(v => Math.round(s2l(v) * 255));
+  cityWall(b.wallCol, r);
 }
 const rectDist = (o, x, z) => Math.hypot(Math.max(o.x0 - x, 0, x - o.x1), Math.max(o.z0 - z, 0, z - o.z1));
 function tileAt(x, z) {
@@ -1188,8 +1490,9 @@ function* prepareTileJob(t, buf) {
   REG.phase = 'towers';
   list.push(...synthTowers(list, RW)); yield;
   REG.phase = 'style';
-  for (let i = 0; i < list.length; i += 128) { const part = list.slice(i, i + 128); styleAll(part); if (sliceOver()) yield; roofColours(part); if (sliceOver()) yield; }   // (dense Munich tiles: ~45 k records)
+  for (let i = 0; i < list.length; i += 128) { const part = list.slice(i, i + 128); styleAll(part, true); if (sliceOver()) yield; roofColours(part, true); if (sliceOver()) yield; }   // (dense Munich tiles: ~45 k records)
   REG.phase = 'index'; t.list = list; t.index = yield* buildIndexJob(list);
+  REG.phase = 'materials'; applyMaterials(t);
   REG.phase = 'cells';
   // 2 x 2 cells, LoD2 tiles FINE x FINE (smaller cells: the full LoD2 detail is resident / drawn only close to the camera)
   const nl2 = list.reduce((s, b) => s + (b.gasl !== undefined ? 1 : 0), 0);
@@ -1316,6 +1619,7 @@ export async function init() {
   const q = new URLSearchParams(location.search).get('bcam');
   if (q) { const a = q.split(',').map(Number); if (a.length >= 4 && a.every(Number.isFinite)) bcam = a; }
   OLDCENTRES = [world.ll2world(47.2687, 11.3933), world.ll2world(47.2809, 11.5078), world.ll2world(48.1374, 11.5755)];   // Innsbruck, Hall, München
+  MUC = OLDCENTRES[2];
   regionInit(world);
   const ready = buildStreamed(world).catch(e => console.error('buildings', e));
   ctx.buildingsReady = ready;
@@ -1381,8 +1685,8 @@ function synthTowers(list, world) {
   return extra;
 }
 
-function styleAll(list) {
-  // ---- per-building appearance
+function styleAll(list, city = false) {
+  // ---- per-building appearance (city = a Bavarian tile: Munich palette for the LoD2 city, every wall tamed by cityWall())
   for (const b of list) {
     const r = hash(b.id * 7 + 1), r2 = hash(b.id * 13 + 5);
     b.seed = Math.floor(r * 255);
@@ -1399,10 +1703,30 @@ function styleAll(list) {
     }
     if (old && (b.type === 0 || b.type === 1)) { style = 6; fh = 3.6; wall = OLDTOWN[Math.floor(r2 * OLDTOWN.length)]; }
     if (tower) style = 5;
-    if (b.levels && b.eave > 3) fh = Math.max(2.5, Math.min(6, b.eave / b.levels));
+    const fhL = b.levels && b.eave > 3 ? b.eave / b.levels : 0;
+    if (city && b.gasl !== undefined && !tower && b.type !== 4 && b.type !== 5) {
+      // Munich LoD2: facade family from the location, roof, height and storey height (no age in the data). Gruenderzeit /
+      // Altbau (10: tall storeys, stucco surrounds, cornices, rusticated ground floor) dominates the inner districts, post-war
+      // (11: plain render, wide windows, ~2.9 m storeys) the rest and flat roofs; commercial = office ribbons (12), tall or
+      // some smaller ones glass curtain walls (13), big low ones halls (8)
+      const r3 = hash(b.id * 19 + 3), dC = Math.hypot(b.cx - MUC.x, b.cz - MUC.z);
+      if (b.type === 2 && b.roof === 0) {   // (pitched commercial = old town houses with shops: residential families below)
+        if (b.area > 2500 && b.eave < 11) { style = 8; fh = 6; wall = CITY_COM[Math.floor(r2 * CITY_COM.length)]; }
+        else { style = r3 < (b.eave > 30 ? 0.55 : 0.16) ? 13 : 12; fh = 3.7; wall = style === 13 ? CURTAIN[Math.floor(r2 * CURTAIN.length)] : OFFICE[Math.floor(r2 * OFFICE.length)]; }
+      } else {
+        let pAlt = old ? 0.75 : dC < 1500 ? 0.55 : dC < 3500 ? 0.5 : dC < 6000 ? 0.22 : 0.08;
+        if (b.roof === 0) pAlt *= 0.25;
+        if (fhL >= 3.35) pAlt = Math.min(0.95, pAlt + 0.35); else if (fhL && fhL < 3.0) pAlt *= 0.4;
+        if (b.eave > 26 || b.eave < 7) pAlt *= 0.2;
+        style = r3 < pAlt ? 10 : 11; fh = style === 10 ? 3.7 : 2.95;
+        wall = style === 10 ? (old ? OLDTOWN[Math.floor(r2 * OLDTOWN.length)] : ALTBAU[Math.floor(r2 * ALTBAU.length)]) : POSTWAR[Math.floor(r2 * POSTWAR.length)];
+      }
+    }
+    if (fhL) fh = Math.max(2.5, Math.min(6, fhL));
     if (b.wc) wall = b.wc;
-    b.style = style; b.fh = Math.round(fh * 10);
+    b.style = style; b.fh = Math.round(fh * 10); b.city = city;
     b.wallCol = wall.map(v => Math.round(s2l(v) * 255));
+    if (city) cityWall(b.wallCol, r);
     b.overhang = b.type === 0 || b.type === 3 ? 0.9 : b.type === 1 ? 0.5 : b.type === 5 ? 0.3 : 0.4;
     if (tower || b.area < 20) b.overhang = 0;
     b.soffitCol = b.type === 0 || b.type === 3 ? [26, 14, 7] : b.wallCol;
@@ -1437,13 +1761,24 @@ function roofMaterial(c, roof, id) {
   if (green && roof === 0) return [Math.round(255 * lum * 0.92), Math.round(255 * lum * 1.08), Math.round(255 * lum * 0.7)];   // sedum
   // greys: anthracite slate / concrete tiles / gravel and membranes on flat roofs (a whisper of warmth, no blue / lilac)
   const v = 255 * (roof === 0 ? Math.max(0.3, Math.min(0.58, lum)) : Math.max(0.16, lum * (j < 0.4 ? 0.62 : 0.85)));
-  const warmth = green ? 0.03 : j < 0.3 ? 0.05 : 0.02;   // (a canopy over a pitched roof: brown-grey)
+  const warmth = green ? 0.04 : j < 0.3 ? 0.07 : 0.045;   // (a canopy over a pitched roof: brown-grey; neutral greys read lilac under the blue skylight)
   return [Math.round(v * (1 + warmth)), Math.round(v), Math.round(v * (1 - 1.6 * warmth))];
 }
-function roofColours(list) {
+// Tagged roof:colour values are CSS-like names (orange = 230,150,70, cyan = 150,210,210): in the city they glowed as
+// flat orange / cyan patches. Warm tags go through the same clay mapping as the photo colours, others lose 30 % chroma
+// and are capped in brightness (a white membrane stays light, a cyan copper roof becomes a patina green-grey).
+function tameRoof(c, b) {
+  const r = c[0], g = c[1], bl = c[2], mx = Math.max(r, g, bl), mn = Math.min(r, g, bl);
+  const warm = mx === r && (r - Math.max(g, bl)) > 0.02 * 255 && g >= bl && (mx - mn) > 13;
+  if (warm && b.roof !== 0) return roofMaterial(c, b.roof, b.id);
+  const Y = 0.299 * r + 0.587 * g + 0.114 * bl, k = Math.min(1, 185 / Math.max(Y, 1));
+  return [r, g, bl].map(v => Math.round((Y + (v - Y) * 0.7) * k));
+}
+function roofColours(list, city = false) {
   for (const b of list) {
     let c = b.rc;     // tagged or photo-sampled (tools/encode_buildings.py)
     if (c && (b.flags & 64)) c = roofMaterial(c, b.roof, b.id);
+    else if (c && city && !(b.flags & 8)) c = tameRoof(c, b);
     if (b.flags & 8 && !(b.flags & 2)) c = hash(b.id) < 0.5 ? [92, 140, 118] : [62, 60, 64];   // copper / slate spires
     if (!c) c = b.roof === 0 ? [128, 126, 122] : [[120, 72, 58], [110, 108, 106], [140, 84, 62], [84, 80, 80]][Math.floor(hash(b.id * 3 + 2) * 4)];
     b.roofCol = c.map(v => Math.round(s2l(v) * 255));
@@ -1463,6 +1798,7 @@ export function update(dt, now) {
     cam.up.set(0, 1, 0); cam.lookAt(_v); cam.updateMatrixWorld();
   }
   uniforms.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
+  uniforms.uTime.value = (now ?? performance.now() / 1000) % 3600;
   // LOD range for small buildings from ctx.quality (performance module, optional)
   const q = ctx.quality, lod = q?.buildingLodDist;
   const lvl = typeof q === 'string' ? q : q?.level;

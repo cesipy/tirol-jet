@@ -21,6 +21,8 @@ import { dilationOf } from './groundmask_core.js';
 
 const Q = new URLSearchParams(location.search);
 const N = 2048, RES = 0.8, W = N * RES;
+const AO = Q.get('gmao') !== '0';            // building sky occlusion of the ground (groundmask_core.js skyView): N / 8 extra rows
+const NT = AO ? N + N / 8 : N, VS = N / NT;  // texture rows, main-field v scale
 const MOVE = 250, AHEAD = 300, SUB = 8, ROWS = 128;   // SUB² query frames, ROWS per upload frame
 const U = { gmTex: { value: null }, gmXf: { value: new THREE.Vector4() }, gmP: { value: new THREE.Vector4(0, RES, 0, 0) } };
 
@@ -28,8 +30,21 @@ const PRE = /* glsl */`
   // ground mask (groundmask.js): photo colour under building footprints from the ground next to them
   vec4 gmS = vec4(0.5, 0.5, 1.0, 1.0); float gmM = 0.0, gmD = 0.0, gmW = 0.0;
   if (gmP.x > 0.0) {
-    vec2 guv = vW.xz * gmXf.xy + gmXf.zw, ge = abs(guv - 0.5);
+    vec2 guv = vW.xz * gmXf.xy + gmXf.zw, g01 = vec2(guv.x, guv.y * (1.0 / GM_VS)), ge = abs(g01 - 0.5);
     gmW = (1.0 - smoothstep(0.43, 0.495, max(ge.x, ge.y))) * gmP.x;
+    #ifdef GM_AO
+    // sky view of the ground (below the main field: 4 AO rows per texel row, one per channel; filtered here in v)
+    float aoF = gmW * (1.0 - smoothstep(500.0, 850.0, dist));
+    if (aoF > 0.0) {
+      vec2 a = g01 * GM_M - 0.5;
+      float v0 = clamp(floor(a.y), 0.0, GM_M - 2.0), fv = clamp(a.y - v0, 0.0, 1.0);
+      float u = (clamp(a.x, 0.0, GM_M - 1.0) + 0.5) / GM_N;
+      int r0 = int(v0) / 4, c0 = int(v0) - r0 * 4;
+      vec4 t0 = textureLod(gmTex, vec2(u, (GM_N + float(r0) + 0.5) / GM_NT), 0.0);
+      float s1 = c0 < 3 ? t0[c0 + 1] : textureLod(gmTex, vec2(u, (GM_N + float(r0) + 1.5) / GM_NT), 0.0).r;
+      skyOcc = mix(1.0, mix(t0[c0], s1, fv), aoF);
+    }
+    #endif
     if (gmW > 0.0) {
       gmS = textureLod(gmTex, guv, 0.0);
       vec2 off = (gmS.rg * 255.0 - 128.0) * gmP.y;                  // metres to the nearest free ground
@@ -51,7 +66,11 @@ const ALBEDO = /* glsl */`
   if (gmM > 0.0) {
     float gmL = dot(alb, vec3(0.2126, 0.7152, 0.0722));
     alb = mix(alb, vec3(gmL), 0.2 * gmM);                              // leftover roof colour: a little less saturated
+    #ifdef GM_AO
+    alb *= 1.0 - gmM * (0.04 + 0.06 * smoothstep(0.8, 4.0, gmD));    // a little darker towards the wall (+ skyOcc: ambient)
+    #else
     alb *= 1.0 - gmM * (0.05 + 0.15 * smoothstep(0.8, 4.0, gmD));    // darker towards the wall (shadowed street / yard)
+    #endif
   }
   #ifdef GM_DEBUG
   alb = mix(alb, vec3(1.0, 0.1, 0.1), 0.5 * gmM);
@@ -102,7 +121,7 @@ const _f = new THREE.Vector3();
 function makeTex() {
   const st = ctx.renderer.state, t = gl.createTexture();
   st.bindTexture(gl.TEXTURE_2D, t);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, N, N);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, N, NT);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -119,7 +138,7 @@ function sigOf(ox, oz) {
 }
 function startJob(cx, cz) {
   const ox = Math.round((cx - W / 2) / RES) * RES, oz = Math.round((cz - W / 2) / RES) * RES;   // texel-aligned windows
-  job = { phase: 'query', ox, oz, sub: 0, seen: new Set(), parts: [], len: 0, n: 0, sig: sigOf(ox, oz), t0: performance.now() };
+  job = { phase: 'query', ox, oz, sub: 0, seen: new Set(), parts: [], len: 0, n: 0, hs: [], sig: sigOf(ox, oz), t0: performance.now() };
 }
 // one sub-rectangle of the window per frame: footprints -> packed rings in texels relative to the window origin
 function stepQuery() {
@@ -131,6 +150,7 @@ function stepQuery() {
     j.seen.add(b);
     const rings = b.holes ? [b.pts, ...b.holes] : [b.pts];
     a.push(rings.length, dilationOf(b.h || 0) / RES);
+    if (AO) j.hs.push(b.eave > 0 && b.h > b.eave ? 0.5 * (b.eave + b.h) : 0.85 * (b.h || 0));   // occluder: eave + half the roof
     for (const R of rings) {
       a.push(R.length / 2);
       for (let q = 0; q < R.length; q += 2) a.push((R[q] - j.ox) / RES, (R[q + 1] - j.oz) / RES);
@@ -142,8 +162,9 @@ function stepQuery() {
   if (++j.sub < SUB * SUB) return;
   const P = new Float32Array(j.len); let o = 0;
   for (const p of j.parts) { P.set(p, o); o += p.length; }
-  j.parts = null; j.seen = null; j.phase = 'worker'; j.id = ++jobId;
-  worker.postMessage({ id: j.id, N, res: RES, ox: j.ox, oz: j.oz, P, roadsUrl: new URL('data/roads.bin', location.href).href }, [P.buffer]);
+  const H = AO ? Float32Array.from(j.hs) : null;
+  j.parts = null; j.seen = null; j.hs = null; j.phase = 'worker'; j.id = ++jobId;
+  worker.postMessage({ id: j.id, N, res: RES, ox: j.ox, oz: j.oz, P, H, roadsUrl: new URL('data/roads.bin', location.href).href }, H ? [P.buffer, H.buffer] : [P.buffer]);
 }
 function onWorker(e) {
   const j = job; if (!j || e.data.id !== j.id) return;
@@ -156,14 +177,14 @@ function stepUpload() {
   ctx.renderer.state.bindTexture(gl.TEXTURE_2D, tex[back].glTex);
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4); gl.pixelStorei(gl.UNPACK_ROW_LENGTH, 0); gl.pixelStorei(gl.UNPACK_SKIP_ROWS, 0); gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, 0);
-  const rows = Math.min(ROWS, N - j.row);
+  const rows = Math.min(ROWS, NT - j.row);
   gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, j.row, N, rows, gl.RGBA, gl.UNSIGNED_BYTE, j.px, j.row * N * 4);
   j.row += rows;
   stats.uploadMsMax = Math.max(stats.uploadMsMax, performance.now() - t0);
-  if (j.row < N) return;
+  if (j.row < NT) return;
   // swap: the shader now samples the new window
   front = back; U.gmTex.value = tex[front].t;
-  U.gmXf.value.set(1 / W, 1 / W, -j.ox / W, -j.oz / W);
+  U.gmXf.value.set(1 / W, VS / W, -j.ox / W, -j.oz / W * VS);   // world -> uv (v scaled into the main field rows)
   win = { ox: j.ox, oz: j.oz, sig: j.sig };
   stats.builds++; stats.buildings = j.n; stats.lastMs = performance.now() - j.t0;
   job = null;
@@ -179,7 +200,9 @@ export async function init() {
   worker.onerror = e => { console.warn('[groundmask] worker error', e.message); enabled = false; job = null; };
   const black = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1); black.needsUpdate = true;
   U.gmTex.value = black;
-  ctx.terrainExt.add('groundmask', { pars: PARS, pre: PRE, albedo: ALBEDO, uniforms: U, defines: { ...(Q.get('gmroads') === '0' ? {} : { GM_ROADS: '' }), ...(Q.has('gmdebug') ? { GM_DEBUG: '' } : {}) } });
+  const f = x => x.toFixed(1);   // (GLSL float literals)
+  ctx.terrainExt.add('groundmask', { pars: PARS, pre: PRE, albedo: ALBEDO, uniforms: U, defines: { GM_VS: VS.toFixed(9), ...(AO ? { GM_AO: '', GM_N: f(N), GM_M: f(N / 2), GM_NT: f(NT) } : {}),
+    ...(Q.get('gmroads') === '0' ? {} : { GM_ROADS: '' }), ...(Q.has('gmdebug') ? { GM_DEBUG: '' } : {}) } });
   ctx.groundmask = { stats, busy: () => !!job || (enabled && active && !win), get window() { return win; } };
   active = true;
 }

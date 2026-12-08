@@ -6,7 +6,7 @@
 //   ctx.hudHidden  true while H has the HUD switched off (CSS class body.hud-off; #msg / #warn stay visible)
 // Settings in the save profile (save.js, 'tiroljet.v1'; migrated from the old tiroljet_* keys): settings.difficulty (easy|normal|hard
 // -> ctx.game.difficulty), settings.invert, settings.sound (false = off; also written by main.js on M), settings.killcam (shared with
-// combat.js), hints.gputipDismissed, settings.start (free-flight start point: 'lowi' | 'muc' -> ctx.game.start, flight.js STARTS).
+// combat.js), settings.fuel ('real' | 'unlimited'; unset = by difficulty, fuel.js), hints.gputipDismissed, settings.start (free-flight start point: 'lowi' | 'muc' -> ctx.game.start, flight.js STARTS).
 // Spielstand row of the settings sheet: export (download .json) / import (file picker -> save.importJSON -> reload).
 // Key handlers here run before main.js's (optional modules are initialised first); a handled Escape sets e.tjHandled.
 import { ctx, THREE } from './ctx.js';
@@ -33,6 +33,8 @@ function syncSettings() {
   const g = ctx.game;
   for (const b of document.querySelectorAll('#setDifficulty [data-v]')) b.classList.toggle('on', b.dataset.v === (g.difficulty || 'normal'));
   for (const b of document.querySelectorAll('#setStart [data-v]')) b.classList.toggle('on', b.dataset.v === (g.start || 'lowi'));
+  const fuel = ctx.fuel?.setting?.() || (save.get('settings.fuel') ?? (g.difficulty === 'easy' ? 'unlimited' : 'real'));
+  for (const b of document.querySelectorAll('#setFuel [data-v]')) b.classList.toggle('on', b.dataset.v === fuel);
   const ks = ctx.combat?.state;
   $('setKillcam')?.setAttribute('aria-pressed', String(ks ? !!ks.killcam : save.get('settings.killcam', true) !== false));
   $('setInvert')?.setAttribute('aria-pressed', String(!!g.invert));
@@ -40,7 +42,14 @@ function syncSettings() {
 }
 function setDifficulty(v) {
   if (!DIFFS.includes(v)) return;
-  ctx.game.difficulty = v; save.set('settings.difficulty', v); syncSettings();
+  ctx.game.difficulty = v; save.set('settings.difficulty', v);
+  save.del('settings.fuel');   // the difficulty picks the fuel default again (easy: unbegrenzt); the Treibstoff switch overrides it
+  syncSettings();
+}
+// Treibstoff: 'real' (fuel burns, bingo, refuel at LOWI) | 'unlimited'; settings.fuel, read by fuel.js
+function setFuel(v) {
+  if (v !== 'real' && v !== 'unlimited') return;
+  save.set('settings.fuel', v); syncSettings();
 }
 function setStart(v) {
   if (!STARTS.includes(v)) return;
@@ -211,6 +220,7 @@ export function init() {
   }
   $('setDifficulty')?.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) setDifficulty(b.dataset.v); });
   $('setStart')?.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) setStart(b.dataset.v); });
+  $('setFuel')?.addEventListener('click', e => { const b = e.target.closest('[data-v]'); if (b) setFuel(b.dataset.v); });
   $('setKillcam')?.addEventListener('click', e => setKillcam(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setInvert')?.addEventListener('click', e => setInvert(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setSound')?.addEventListener('click', e => setSound(e.currentTarget.getAttribute('aria-pressed') !== 'true'));

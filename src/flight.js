@@ -12,6 +12,7 @@
 //              onGround (bool), parkBrake (bool, released when throttle is advanced),
 //              gHdg / gPitch / gSpeed (ground roll: heading rad, pitch rad, speed m/s along heading),
 //              ctl {pitch, roll, yaw} (lagged stick), airT (s airborne), landRoll (bool, rolling out after a landing)
+//              mass (kg, default FM.mass; fuel.js keeps it live), flameout (bool: engines out, thrust spools to 0)
 //              Outputs written every step: fwd, up, right, speed (airspeed m/s), aoa (deg), beta (deg),
 //              gLoad (body-normal load factor), mach, vs (vertical speed m/s), stall (bool), thrust (N), brake (bool)
 //   controls — { pitch, roll, yaw, throttleDelta, brake, airbrake } each in -1..1 (brake/airbrake 0..1),
@@ -76,6 +77,7 @@ export function makeState() {
     ctl: { pitch: 0, roll: 0, yaw: 0 }, bankHold: NaN, _pr: 0, _agl: 1e9,
     speed: 0, aoa: 0, beta: 0, gLoad: 1, mach: 0, vs: 0, stall: false, thrust: 0, brake: false,
     cobra: { active: false, aoa: 0, t: 0, rec: false, block: '', latch: false, phi0: 0 },
+    mass: FM.mass, flameout: false,   // live mass (kg; fuel.js: empty + fuel + stores) · engines out (no fuel): spool down to 0 thrust
   };
 }
 
@@ -140,7 +142,7 @@ function common(s, c, h) {
   // engine / throttle
   s.throttle = clamp(s.throttle + (c.throttleDelta || 0) * 0.5 * h, 0, 1);
   if ((c.throttleDelta || 0) > 0) s.parkBrake = false;
-  const tgt = s.throttle <= 0.9 ? FM.idle + (1 - FM.idle) * s.throttle / 0.9 : 1 + (FM.abFactor - 1) * (s.throttle - 0.9) / 0.1;
+  const tgt = s.flameout ? 0 : s.throttle <= 0.9 ? FM.idle + (1 - FM.idle) * s.throttle / 0.9 : 1 + (FM.abFactor - 1) * (s.throttle - 0.9) / 0.1;
   s.engine += (tgt - s.engine) * (1 - Math.exp(-h / (tgt > 1.05 && s.engine > 0.95 ? 0.35 : FM.spoolTau)));
   // surfaces
   const ab = clamp(c.airbrake || 0, 0, 1);
@@ -155,7 +157,7 @@ function common(s, c, h) {
 
 function airStep(s, c, env, h) {
   axes(s); s._agl = s.pos.y - env.heightAt(s.pos.x, s.pos.z); forces(s, env);
-  const { V, qbar, alpha, beta } = aero, m = FM.mass, W = m * FM.g;
+  const { V, qbar, alpha, beta } = aero, m = s.mass || FM.mass, W = m * FM.g;
   _a.copy(_F).divideScalar(m); _a.y -= FM.g;
   s.gLoad = (_F.dot(s.up)) / W;
   // ---- fly-by-wire pitch: G command with neutral stick = flight-path hold (bank compensated), α limiter
@@ -276,7 +278,7 @@ function airStep(s, c, env, h) {
 function crashOut(s, reason) { events.crashed = reason; return true; }
 
 function groundStep(s, c, env, h) {
-  const m = FM.mass, W = m * FM.g;
+  const m = s.mass || FM.mass, W = m * FM.g;
   const cb = s.cobra; cb.active = cb.rec = false; cb.t = 0; cb.block = c.cobra ? 'GND' : ''; cb.latch = !!c.cobra;
   // steering: nose wheel (Q/E, and A/D at low speed) + rudder at speed
   const Vg = s.gSpeed, low = clamp(1 - Vg / 35, 0, 1);
@@ -374,7 +376,7 @@ export function resetPlane(pos, hdg, speed = 200) {
   plane.pos.copy(pos);
   plane.q.setFromEuler(_e.set(0, -hdg * DEG, 0));
   // trim angle of attack for 1 G so the jet doesn't pitch on spawn
-  const qbar = 0.5 * density(pos.y) * speed * speed, a0 = clamp((FM.mass * FM.g / (qbar * FM.S) - FM.CL0) / FM.CLa, 0, 0.3);
+  const qbar = 0.5 * density(pos.y) * speed * speed, a0 = clamp(((plane.mass || FM.mass) * FM.g / (qbar * FM.S) - FM.CL0) / FM.CLa, 0, 0.3);
   plane.q.multiply(_q.setFromAxisAngle(_t.set(1, 0, 0), a0));
   axes(plane);
   plane.vel.set(Math.sin(hdg * DEG), 0, -Math.cos(hdg * DEG)).multiplyScalar(speed);

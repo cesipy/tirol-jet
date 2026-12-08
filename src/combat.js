@@ -65,7 +65,7 @@
 // Player feedback: kill feed (top right), combo multiplier (kills within 8 s), hit markers at the gun cross, score + best
 // (localStorage 'tiroljet_combat_best'), kill cam (U, default on): on a missile kill of an air unit 1.2 s of slow motion
 // (ctx.timeScale, multiplied into the simulation dt by main.js) with the camera on the explosion; never below 150 m AGL.
-// Rearm / repair: stop on the Innsbruck runway (onGround, < 5 m/s) after a sortie.
+// Rearm / repair: stop on the Innsbruck runway after a sortie (fuel.js ground service; own fallback rearm() without it).
 // 3 losses -> game over debrief card; Esc -> menu.
 // ctx.combatIntensity 0..1 (enemies engaged, shots / missiles at the player) for audio / music.
 //
@@ -1916,7 +1916,10 @@ function trackShots(dt) {   // accuracy statistics: rounds fired (Space held, 0.
   const bs = ctx.bombs?.bombs || [];
   for (let i = 0; i < bs.length && i < 32; i++) { const a = bs[i].alive ? 1 : 0; if (a && !bmbPrev[i]) S.bmbDropped++; bmbPrev[i] = a; }
 }
-function rearm() {   // Innsbruck runway, stopped: refill through the modules' hooks (if present) + full health
+// Innsbruck runway, stopped: refill through the modules' hooks (if present) + full health. With fuel.js its ground service
+// (refuel + rearm + repair, every mode) does this; combat only resets its own health copy on the 'refuel' event (init).
+function rearm() {
+  if (ctx.fuel) return;
   const P = ctx.plane, R = ctx.world.RUNWAY;
   if (!P.onGround) { if (P.airT > 5) S.rearmed = false; return; }
   if (S.rearmed || !P.alive || (P.gSpeed ?? P.speed) > 5 || runwayDist(P.pos) > 250) return;
@@ -2015,6 +2018,7 @@ export async function init() {
     ctx.showMsg(`<span style="font-size:22px">Kill-Cam ${S.killcam ? 'an' : 'aus'}</span>`, 1.2);
   });
   ctx.resetHooks.push(resetAll);
+  ctx.on('refuel', () => { if (ctx.game.mode === 'combat') { S.health = 100; S.rearmed = true; } });   // fuel.js ground service at LOWI
   ctx.hudHooks.push(drawHud);
   ctx.miniHooks.push(drawMini);
   ctx.statHooks.push(() => {

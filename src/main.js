@@ -61,7 +61,7 @@ perf.mark('core modules');
 // optional modules (added by feature work); each exports init() and update(dt, now). All are fetched in parallel, then
 // initialised in this order. DEFERRED ones (heavy geometry builds) are initialised after the menu is on screen, so the
 // loading screen does not wait for them; they join the update loop (in list order) once ready.
-const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial', 'logbook', 'padlock'];
+const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'groundmask', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'weather', 'tutorial', 'fuel', 'landing', 'logbook', 'padlock'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
 const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));
@@ -120,6 +120,7 @@ ctx.missionText = () => {
   if (game.mode === 'race') return `Ring ${Math.min(race.idx + 1, rings.length)} / ${rings.length} · ${ctx.fmt(game.t)}`;
   if (game.mode === 'free') return `🎈 ${game.score} / ${balloons.length} · ${ctx.fmt(game.t)}`;
   if (game.mode === 'combat') return ctx.combat?.missionText?.() || '';
+  if (game.mode === 'landing') return ctx.landing?.missionText?.() || '';
   return '';
 };
 // start position: a module may set ctx.spawnPlane = (mode) => {...}; default = airborne west of Innsbruck
@@ -145,10 +146,11 @@ function startGame(mode) {
   ctx.timeScale = 1;
   const start = startOf(mode);
   const msg = start !== 'lowi' ? `Anflug ${STARTS[start].name}<br><span style="font-size:20px">Kurs Süd – Richtung Alpen</span>`
+    : mode === 'landing' ? (ctx.landing?.briefing?.() || 'Landeprüfung: Anflug Piste 26')
     : mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!';
   ctx.ui?.openSheet?.(null);
   $('menu').style.display = 'none';
-  if (start === 'lowi') { ctx.showMsg(msg, 3); game.paused = false; return; }
+  if (start === 'lowi') { ctx.showMsg(msg, mode === 'landing' ? 7 : 3); game.paused = false; return; }
   // far from where the menu streamed: build the terrain around the jet now, then hold (paused) while photos / buildings arrive
   world.updateTerrainLod(plane.pos, quality.terrainLod, Infinity);
   game.paused = true; holdEl.hidden = false; ctx.showMsg('', 0);
@@ -197,6 +199,7 @@ const resume = () => { initAudio(); ctx.ui?.openSheet?.(null); game.paused = fal
 $('btnFree').onclick = () => { initAudio(); startGame('free'); };
 $('btnRace').onclick = () => { initAudio(); startGame('race'); };
 if ($('btnCombat')) $('btnCombat').onclick = () => { initAudio(); startGame('combat'); };
+if ($('btnLanding')) $('btnLanding').onclick = () => { initAudio(); startGame('landing'); };
 $('resume').onclick = resume;
 // quick restart: the current mode from its start (pause menu button, race finish / combat debrief, key 9). In flight 9 asks first
 // (a second 9 within 2.5 s), in the menu or after the end of a mission it restarts at once.
@@ -300,7 +303,7 @@ function frame(tRaf) {
 }
 $('loading').remove();
 perf.mark('menu shown');
-if (location.hash === '#race' || location.hash === '#free' || location.hash === '#combat') startGame(location.hash.slice(1)); else openMenu();
+if (['#race', '#free', '#combat', '#landing'].includes(location.hash)) startGame(location.hash.slice(1)); else openMenu();
 requestAnimationFrame(frame);
 // deferred heavy modules: start once a few frames of the menu are on screen; each one's shaders are compiled
 // in parallel before its meshes are drawn for the first time

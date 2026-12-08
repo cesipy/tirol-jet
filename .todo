@@ -6,14 +6,17 @@
 1. ✓ perf WIP + PF2 + PF3
 2. ✓ QoL bundle F1 + Q12 + Q13 + Q14 + Q17 + Q18
 3. ✓ Plumbing: Q1 + T4 + Q11 + J4 (event bus, one save, debrief + Flugbuch, ranks unlock liveries)
-4. W4 + G5: fuel / bingo / live mass + landing check ride (makes LOWI matter, prerequisite for any Munich content)
+4. ✓ W4 + G5: fuel / bingo / live mass + landing check ride (makes LOWI matter, prerequisite for any Munich content)
 5. G1 sortie mode "Übung Alpenschild", first new mission G12 (QRA intercept) — gives the Munich extension a purpose
 Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 airspace.
 
 ## 🔄 In progress (agents running)
-- Munich buildings: Bavarian LoD2 (real heights / roof shapes) + courtyards, prototype around Marienplatz
 
 ## ✅ Done
+- [x] W4 fuel (fuel.js: real EJ200 flow, live mass 13.4–18.4 t, FUEL kg + min, FUEL LOW / BINGO, flameout glide, 6 s refuel + rearm + repair at LOWI in every mode, setting Realistisch / Unbegrenzt) + G5 Landeprüfung (landing.js, ticket TJ 04, RWY 26 PAPI 3.5°, 7 criteria → A–D)
+- [x] M1 LoD2 for all of München city (107 tiles, 370k buildings, gzipped delta tiles, data/bld 26 MB, near / mid / far roof LOD, 1.1 km cells)
+- [x] M2 Ground mask (groundmask.js + worker): photo roofs under / beside 3D buildings filled from the surroundings, subtle asphalt / kerb / centre lines below ~650 m (OSM roads), PF1 dopFix in the photo worker; ?gm=0 / ?gmroads=0 / ?gmdebug
+- [x] Munich LoD2 prototype (6×6 km around Marienplatz): real roof polygons + heights (TJB2 tiles), hidden party walls dropped, OSM type/colour by overlap, courtyards
 - [x] Plumbing: Q1 event bus (ctx.on/emit, events in ARCHITECTURE.md), T4 save profile tiroljet.v1 (15 keys migrated, export/import, time of day + view saved), Q11 debrief "Nachbesprechung" + Flugbuch (logbook.js), J4 Bundesheer ranks + XP + livery unlocks (progress.js)
 - [x] Perf: two-tier dynamic resolution (gentle base growth, no churn), scissored scene targets (clip the MSAA resolve; blit patch measured useless and removed), roof furniture as its own near mesh (≤1.2 km, no shadows), weathering noise per vertex, PF2 sky after opaque, PF3 writerMesh sliced + analytic bounds
 - [x] QoL: F1 Shift+Tab, Q12 M saved + invert on Shift+I, Q13 auto-pause, Q14 restart (9 twice / menu / debrief), Q17 minimap 8/25/80 km on 5, edge autopilot to nearest inside point, start LOWI / München, Q18 "Lade Gelände…", README key table
@@ -90,6 +93,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] F15 Ship photos as .jpg/.webp files instead of 23 MB base64 JS; vendor three.js locally (with F4) — M
 - [ ] F16 Reverse depth buffer instead of log depth (better GPU early-Z) — L
 - [ ] F17 Buildings/trees use exact terrain height — check they don't float/sink on coarse terrain LOD far away; L-shaped roofs, greyish roofs (~15%), forest mask still marks some dark fields — M
+- [ ] F25 Fuel follow-ups: menu tip still says rotate at ~280 km/h (now ~300 with full tanks), gun ammo only counted as mass, difficulty change resets the fuel choice; terrain shader now uses all 16 texture units — S
 - [ ] F24 tests/_combat_check.mjs boss step still expects radar+SAM, wave 4 is the armoured train since 48ac488; race medal times are estimates; debrief after every free-flight crash may annoy — S
 - [ ] F18 Tune audio levels on real speakers (first-pass gains) — S
 - [ ] F20 Damage limits: far scorch decals sink into coarse terrain, decals darken river water + wall bases, knocked trees ignore slope — S
@@ -103,7 +107,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 ## 💥 Weapons & combat
 - [ ] W1  Bomb types: guided bomb (lock a ground site), cluster, practice bombs with score rings — M (needs: P6)
 - [x] W3  Damage model for the player jet: hits, smoke trail, engine fire, eject + parachute; hits cost thrust or control, basic health comes with P10 [BF9] — L
-- [ ] W4  Ammo/fuel limits; land at Innsbruck Airport to rearm/refuel; fuel burns with throttle + afterburner, "bingo" forces a return, FM.mass = empty + fuel + stores, refill API for missiles/bombs, limits scale with difficulty (G9) [BF9] — M (needs: P1, Q1)
+- [x] W4  Ammo/fuel limits; land at Innsbruck Airport to rearm/refuel; fuel burns with throttle + afterburner, "bingo" forces a return, FM.mass = empty + fuel + stores, refill API for missiles/bombs, limits scale with difficulty (G9) [BF9] — M (needs: P1, Q1)
 - [ ] W5  (partly: wingman.js exists but picks its own targets, point-mass model) Wingman AI drone that follows you and engages targets you designate; flies the same flightStep as the player so it stalls and bleeds energy like you, calls "Fox 2"; after P11 (missiles.js generalised to any shooter) [BF8] — L
 - [ ] W6  (partly: bandits/aces in combat.js on their own AI, not flightStep) AI bandits: hostile jets on the player's pure flightStep (lead pursuit, flares, energy limits) for 2v2 duels down the dusk valley; IFF in ctx.targets, builds on P11's dogfighting drones [BF8] — L (needs: W5)
 
@@ -112,7 +116,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [ ] G2  Low-level challenge: fly the Inn valley under 150 m AGL from Telfs side to Hall, checkpoints (12 gates reusing the race.js rings, time + clean-run bonus) [GM2] — M
 - [ ] G3  Bridge challenge: fly under real Inn bridges (OSM bridges); only bridges with ≥ ~14 m measured clearance count, deck = DOM − DGM with procedural deck + collision boxes; 5 bridges in 3 min ending under the Europabrücke [GM4] — M
 - [ ] G4  Ski-jump fly-through: thread the Bergisel jump tower gap (optional: gates along the in-run and flight curve, scored like real ski jumping: 60 pts at the K-point, 1.8/m, 5 style judges, wind compensation from ctx.wind) [GM5] — S (needs: landmark L1)
-- [ ] G5  Landing challenge: score touchdown rate, centreline, distance (start 10 km east at ~1,200 m, also graded on the PAPI path; sink rate under 1.5 m/s scores best) [GM6] — S (needs: P1, Q4)
+- [x] G5  Landing challenge: score touchdown rate, centreline, distance (start 10 km east at ~1,200 m, also graded on the PAPI path; sink rate under 1.5 m/s scores best) [GM6] — S (needs: P1, Q4)
 - [ ] G6  Time-trial leaderboard (local), ghost replay of your best run (translucent jet from 10 Hz samples ≈ 50 KB, JSON export to race friends) [BF10] — M
 - [ ] G7  Free-flight photo mode: free camera, depth of field, hide HUD, save PNG; also instant replay of the last 60 s (player, missiles, drones, bombs ≈ 1–2 MB at 30 Hz) with orbit cam and slow-mo, replay part needs T12 [BF10] — M (needs: Q2)
 - [ ] G8  Halltal canyon run: from Hall (a "Taler" ring on the Münzerturm) into the Halltal gorge towards Bettelwurf, 8 rings, high-g pull-out over the saddle [GM3] — S
@@ -154,7 +158,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [ ] T14 Real-time multiplayer (WebRTC) — XL (parked: not recommended now, ghost sharing via G6 gives most of the fun)
 
 ## ⚙️ Performance (review 2026-12-07)
-- [ ] PF1 Bavarian photo colour fix (photostream.js dopFix, 65k-px loop, array per pixel) on the main thread → worker + OffscreenCanvas — S/M
+- [x] PF1 Bavarian photo colour fix (photostream.js dopFix, 65k-px loop, array per pixel) on the main thread → worker + OffscreenCanvas — S/M
 - [x] PF2 Sky after opaque geometry with depth test (now full-screen first, depthTest off) (part of F14) — S
 - [x] PF3 writerMesh: analytic bounding sphere, spread slice() copies over frames (5–10 ms hitch per Munich near cell); Uint16 indices below 65k verts — S
 - [ ] PF4 Pad Int8x3 normal / Uint8x3 colour to 4 bytes (ANGLE-Metal converts 3-byte attributes on upload) — S
@@ -171,6 +175,11 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] Q17 Big-map navigation: minimap zoom 8/25/80 km, edge autopilot to the nearest point inside the map, start point LOWI / München — M
 - [x] Q18 "Lade Gelände…" streaming indicator — S
 - [ ] Q19 Volume sliders, FOV, HUD text size, colour-blind warnings, consistent German (with T3) — M
+
+## 🏙️ Munich look (user: "Häuser in München sehen fake aus")
+- [ ] M3 Munich facade styles from LoD2 function codes + storeys: Altbau/Gründerzeit, post-war, office glass, church brick; no Tyrolean wood/geraniums north of the core — M (needs: M1)
+- [ ] M4 Landmark polish: Frauenkirche copper-green domes, Olympiaturm, Olympia tent roof, Allianz Arena, BMW four-cylinder — M/L (needs: M1)
+- [ ] M5 Rest of the Bavarian part on LoD2 (979 tiles / 14 GB stream-and-delete, ~60–90 MB data) — L (user chose city only for now)
 
 ## 🆕 New features (review 2026-12-07)
 - [ ] G12 QRA intercept "Luftraumverletzung": lost-comms civil aircraft from Bavaria, scramble from LOWI, visual-ID slot on its left, wing rock, lead it to RWY 26 (airtraffic.js, wingman formationSlot, padlock, radio) — M/L (needs: Q1, G1)

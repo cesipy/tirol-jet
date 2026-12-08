@@ -1343,7 +1343,7 @@ export async function init() {
   ctx.miniHooks.push(drawMini);
   ctx.statHooks.push(() => ctx.game.mode ? `<span class="k">BMB</span>${stock}/${MAX_BOMBS} ${mode}${ctx.plane.onGround ? ' SAFE' : ''}` : '');
   ctx.statHooks.push(() => ctx.game.mode === 'free' ? `<span class="k">TGT</span>${killed}/${sites.length} sites` : '');
-  ctx.bombs = { drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, subs, setMode, get mode() { return mode; }, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
+  ctx.bombs = { refill: () => { stock = MAX_BOMBS; reloadT = 0; }, get stock() { return stock; }, max: MAX_BOMBS, drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, subs, setMode, get mode() { return mode; }, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
 }
 
 function autoBomb(dt) {

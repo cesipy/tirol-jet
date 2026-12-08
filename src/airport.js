@@ -18,6 +18,7 @@
 // Draw calls: 2 (3 with the fallback boxes). ~5 k triangles, ~500 points.
 import { ctx, THREE, DEG } from './ctx.js';
 import { noiseTex } from './sky.js';
+import { PAPI_26, PAPI_08, PAPI_DIST } from './progress.js';
 
 const HALF_W = 22.5, SH_W = 7.5;
 export const LIFT = { rw: 0.25, pad: 0.22, tw: 0.2, twb: 0.19, ap: 0.17 };
@@ -387,11 +388,12 @@ function buildLights(taxiLights) {
     if (s - L === 300) for (const sg of [-1, 1]) for (let j = 0; j < 8; j++) addRw(s, sg * (4.5 + j * 1.5), h, C.A, C.O, 0.9);
     if (s - L >= 210) addRw(s, 0, h + 1.2, C.F, C.O, 1.6, 2, 0, (N * step - (s - L)) / (N * step) * 0.45);
   }
-  // PAPI: left of the approaching pilot (26: south, 08: north), 320 m past the threshold, 3° glide path
-  const ANG = [3.5, 3 + 1 / 6, 3 - 1 / 6, 2.5];   // inner -> outer
+  // PAPI: left of the approaching pilot (26: south, 08: north), PAPI_DIST (320 m) past the threshold; glide path 3.5° on RWY 26
+  // (published LOWI value, steeper because of the terrain), 3° on 08 (progress.js PAPI_26 / PAPI_08)
+  const ANG = [0.5, 1 / 6, -1 / 6, -0.5];   // inner -> outer, offsets from the glide path angle
   for (let i = 0; i < 4; i++) {
-    addRw(L - 320, HALF_W + 15 + 9 * i, 0.9, C.P, C.O, 2.2, 1, ANG[i]);
-    addRw(320, -(HALF_W + 15 + 9 * i), 0.9, C.O, C.P, 2.2, 1, ANG[i]);
+    addRw(L - PAPI_DIST, HALF_W + 15 + 9 * i, 0.9, C.P, C.O, 2.2, 1, PAPI_26 + ANG[i]);
+    addRw(PAPI_DIST, -(HALF_W + 15 + 9 * i), 0.9, C.O, C.P, 2.2, 1, PAPI_08 + ANG[i]);
   }
   // blue taxiway edge lights + apron edge
   const tStep = lvl === 'high' ? 30 : lvl === 'medium' ? 60 : 0;

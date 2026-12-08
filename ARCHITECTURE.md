@@ -12,7 +12,7 @@ Run with `./play.command` (or `python3 -m http.server` in this folder) — ES mo
 | `HIRES` | data/img/hires_TX_TY.jpg (list in index.html, cx/cy = tile − `TERRAIN.tx0/ty0`) / data/hires_*.js | 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px), used instead of the 768² tile photo when `quality.hiresPhotos`. 8 chunks: z12 tiles x 2176–2179, y 1435–1436 |
 | aux | data/img/bavaria.png, data/img/dopfix.png | photostream.js: where the DOP has data (64 px/tile) and the DOP colour-correction field (128 px/tile, RGB = 128 + 64·log2 gain) |
 | `BUILDINGS` | data/buildings.js | `{n, v:2, data, ext}` (built by `tools/encode_buildings.py` from OSM + Land Tirol laser heights). `data` base64 (unchanged legacy layout): per building `u8 npts, u8 height_m (roof top above ground), u8 type`, then npts × (`i16 x, i16 z`) world metres, ring not closed. type: 0 house,1 apartments/public,2 commercial/industrial,3 farm,4 church,5 garage/shed/hut. `ext` base64, same order, per building 8 bytes `u16 height_dm, u16 eave_dm, u8 roof (0 flat,1 gabled,2 hipped,3 pyramidal,4 dome,5 skillion,6 half-hipped), u8 flags (1 laser-measured, 2 roof colour follows, 4 wall colour follows, 8 tower, 16 ridge across short axis, 32 church w/o tower polygon, 64 roof colour sampled from the orthophoto), u8 levels, u8 0` + optional `u8 r,g,b` roof colour (tag, else photo median, white-balanced), then optional `u8 r,g,b` wall colour (sRGB). Runtime: `ctx.buildings = {list, query(x,z,r), topAt(x,z)→roof-top y or -Infinity, stats}` (set once footprints are prepared; geometry streams in afterwards, `ctx.buildingsReady` = promise) (buildings.js; list items have `pts` world ring, `x0..z1` bbox, `base`, `g0` ground, `top`, `h`, `eave`, `roof`, `type`) |
-| `BUILDINGS` (Bavaria) | data/bld/TX_TY.bin + data/bld/index.json | the Bavarian rows (y < 1433), one file per z12 tile (`tools/encode_buildings.py --region`): OSM footprints, replaced by the Bavarian LoD2 models (3D-Gebäudemodelle LoD2, Bayerische Vermessungsverwaltung, CC BY 4.0) inside every 2 km UTM tile parsed into tools/.cache/lod2/parsed/ (prototype: central Munich, UTM E 688–694 / N 5332–5338 km). "TJB2": `u32 n, f32 ox, f32 oz` (tile centre) then per building `u16 npts, u8 type, u16 h_dm, u16 eave_dm, u8 roof, u8 flags, u8 levels, u8 nholes, [rgb roof], [rgb wall], npts × (i16 x, i16 z)` in 0.25 m relative to (ox, oz), `nholes × (u16 n, n × (i16, i16))` inner rings (courtyards); flags bit 128 = LoD2 block: `i32 ground_cm a.s.l., u16 nv` (0 = flat roof, parametric), then `nv × (i16 x, i16 z, u16 y_cm above ground)`, `u16 npoly`, per polygon `u8 nrings`, per ring `u8 k, k indices (u8, u16 if nv > 256), ceil(k/4) bytes 2-bit wall codes` (edge i→i+1: 0 hidden, 1 wall to the ground, 2 wall down to the building's own lower roof). Full layout in encode_buildings.py. TJB1 (old: u8 npts, no holes / LoD2) still decodes. 542 k buildings, 25 MB |
+| `BUILDINGS` (Bavaria) | data/bld/TX_TY.bin + data/bld/index.json | the Bavarian rows (y < 1433), one gzip-compressed file per z12 tile (`tools/encode_buildings.py --region`; the browser inflates it with DecompressionStream, an uncompressed file decodes too): OSM footprints, replaced by the Bavarian LoD2 models (3D-Gebäudemodelle LoD2, Bayerische Vermessungsverwaltung, CC BY 4.0) inside every 2 km UTM tile parsed into tools/.cache/lod2/parsed/ (all of München city, Kreis 09162: 107 tiles, UTM E 674–704 / N 5326–5346 km, ~370 k LoD2 buildings; the OSM buildings outside overlapping a LoD2 footprint across that border are dropped). "TJB3" (inside the gzip): `"TJB3", u32 n, f32 ox, f32 oz` (tile centre) then per building varints (vu = LEB128, vs = zigzag) `vu npts, u8 type, vu h_dm, vs (h_dm - eave_dm), u8 roof, u8 flags, vu levels, vu nholes, [rgb roof], [rgb wall]`, the outer ring + `nholes × (vu n, ring)` courtyards as `vs dx, vs dz` differences (0.25 m) to the record's previous point (first to (ox, oz)); flags bit 128 = LoD2 block: `vs (ground_cm - 50000), vu nv` (0 = flat roof, parametric), `nv × (vs dx, vs dz, vs dy_cm)` roof vertices (continuing the differences; y above ground), `vu npoly`, per polygon `vu nrings`, per ring `vu k, k × vs (index - previous index), ceil(k/4) bytes 2-bit wall codes` (edge i→i+1: 0 hidden, 1 wall to the ground, 2 wall down to the building's own lower roof). Full layout in encode_buildings.py. TJB2 (fixed-width, uncompressed) / TJB1 still decode. 666 k buildings, 26 MB |
 | `FOREST` | data/forest.js + data/forest.bin | forest.js = `{w: 5376, h: 14592, bin}`; forest.bin = 1-bit mask (LSB-first, row-major), 768 px per z12 tile: 1 = tree pixel. Core rows: photo classifier (`tools/encode_forest.py`), Bavarian rows: OSM forest/wood polygons (`tools/encode_forest_region.py`). Loaded once by `world.loadForest()` → `world.forest {w, h, bits}` |
 | `WATER` | data/water.js | v2: points are i32 world metres (v1 i16) |
 | roads | data/roads.bin | "TJR2": i32 coordinates (TJR1 i16); Bavarian rows: residential streets only within 8 km of Munich |
@@ -21,7 +21,7 @@ Data pipeline (extent + frame: `tools/mapframe.py`; `TJ_DATA_OUT=dir` writes els
 forest-region also numpy, osm_region pyosmium). 2026-12b (Innsbruck → Munich): `osm_region.py tirol.pbf oberbayern.pbf` (one pass
 over Geofabrik / openstreetmap.fr extracts → `.cache/region_buildings.json, water.json, roads.json, forest_osm.json`) →
 `TJ_OLD_ORTHO=<old 7×6 ortho.jpg> build_map.py` (terrain.bin + per-tile photos + overview + bavaria.png/dopfix.png;
-`TJ_SKIP_ELEV=1` keeps terrain.bin) → `TJ_OLD_FOREST=<old forest.js> encode_forest_region.py` → [`fetch_lod2.py --tiles/--bbox/--munich` (raw CityGML into tools/.cache/lod2/, sha256-checked; `--plan` = sizes: whole Bavarian part 979 tiles / 14 GB, Munich city 107 / 6.5 GB) → `encode_lod2.py` (CityGML → parsed/E_N.json; needs a Python with working pyexpat, e.g. /usr/bin/python3)] → `encode_buildings.py --region` (`TJ_NO_LOD2=1` = OSM only) →
+`TJ_SKIP_ELEV=1` keeps terrain.bin) → `TJ_OLD_FOREST=<old forest.js> encode_forest_region.py` → [`/usr/bin/python3 fetch_lod2.py --munich --pipeline` (download sha256-checked → `encode_lod2.parse_tile` in a process pool → parsed/E_N.json → raw .gml deleted at once; ≤ `--raw-gb` 2 of raw CityGML on disk, Munich: 10 min, raw peak 0.8 GB, parsed cache 240 MB; `--plan` = sizes: whole Bavarian part 979 tiles / 14 GB, Munich city 107 / 6.5 GB; needs a Python with working pyexpat, e.g. /usr/bin/python3; `--tiles/--bbox` = download only, then `encode_lod2.py`)] → `encode_buildings.py --region` (`TJ_NO_LOD2=1` = OSM only) →
 `build_water.py` → `encode_roads.py`. Bavarian photos: the DOP is a patchwork of flight campaigns (season, sun height); its low
 frequencies (σ ≈ 250 m) are replaced by those of Sentinel-2 cloudless 2016 (EOX, CC BY 4.0) mapped to basemap.at tones by a
 per-channel power law fitted on the Austrian core pixels (brightness fully, hue clamped ×0.72–1.38, DOP desaturated ×0.85);
@@ -68,16 +68,30 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   ridges turn blue and pale also when seen from altitude. The sky dome is drawn after the opaque geometry (`SKY_ORDER`, depth
   test on, no depth write, `gl_Position.z = w` → depth exactly 1.0 without logdepth chunks; log-depth geometry writes < 1), so
   early-z skips the sky behind terrain / buildings; transparents (cumulus −5, ground lights −6) still come after it.
-- `graphics.js` terrain shader – **16 texture units in use is the WebGL2 limit on Apple / ANGLE-D3D11** (15 now: base photo, hi-res
-  chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo rings):
-  anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, cover, albedo, ...})`:
-  `cover` composites streamed photos into `extAcc` / `extRem` BEFORE the baked photos, which are only sampled where `extRem > 0`.
+- `graphics.js` terrain shader – **16 texture units in use is the WebGL2 limit on Apple / ANGLE-D3D11** (16 now, FULL: base photo,
+  hi-res chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo
+  rings, ground mask): anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, pre,
+  cover, albedo, ...})` (photostream.js) + `ctx.terrainExt.add(name, ext)` (further parts, concatenated in order): `pre` may move
+  the photo sample position `pXZ` / widen the filter `pBlur` (every photo read follows, baked ones via uniform `uvK`); `cover`
+  composites streamed photos into `extAcc` / `extRem` BEFORE the baked photos, which are only sampled where `extRem > 0`.
+- `groundmask.js` (optional, after photostream; core `groundmask_core.js`, module worker `groundmask_worker.js`) – the photos show
+  the roofs (with their lean), so between the 3D houses the ground would show roofs. A 2048² RGBA8 field at 0.8 m/texel (≈1.6 km,
+  ~300 m ahead of the camera; rebuilt after 250 m or when Bavarian building tiles in it change; footprints from
+  `ctx.buildings.query`, packed in 64 sub-rectangles / frames, rasterised + exact Euclidean feature transform in the worker
+  ~0.25 s, uploaded in 128-row slices into a back texture, swapped): mask = footprints minus courtyards, dilated per building by
+  `dilationOf(h)` = 0.5 m + 0.1 × height (≤ 3.5 m; relief displacement); RG = offset to the nearest free texel. Under the mask the
+  photo is read at that ground point mirrored ≤ 2.5 m outward (fallback: the edge if that is under another building), blurred
+  with the depth into the mask, desaturated 20 %, darkened ≤ 20 % towards the wall. BA = OSM carriageway edge distance /
+  centre-line lateral (data/roads.bin, half width from lanes × 3–3.5 m): below ~650 m AGL within ~650 m a slightly darker
+  asphalt tone, faint kerb + gutter, dashed centre line (3 m / 6 m) on 2-lane carriageways. Off on `low` and above ~2.6 km AGL.
+  `?gm=0`, `?gmroads=0`, `?gmdebug` (mask red, carriageways blue). Shots: `tests/_ground_shots.mjs`.
 - graphics.js per-chunk photos: the `mapHi` sampler of each chunk material holds the chunk's own photo (2048² hi-res if any, else
   the 768² tile photo), streamed within 7 / 12 / 18 km (low / medium / high; +6 km hysteresis) of the camera or the look-ahead
   point, one upload per frame, faded in, no CPU copy kept (`ctx.chunkPhotos`). `map` = the overview photo.
 - `photostream.js` – streamed basemap.at / Bavarian DOP orthophoto rings (source per tile from data/img/bavaria.png: a tile mostly
   in Bavaria comes from the DOP WMS 256² GetMap and gets the same colour correction as the baked photos, data/img/dopfix.png,
-  on the CPU before upload; tiles straddling the border with > 1 % no-data white are rejected → coarser ring / baked photo) z15 / z16 / z17 / **z18 (0.4 m/px)** (low: one z16 ring) + Terrarium z14
+  in the photostream worker (fetch + no-data check + correction, returned as RGBA bytes → ImageData; no main-thread pixel loop)
+  before upload; tiles straddling the border with > 1 % no-data white are rejected → coarser ring / baked photo) z15 / z16 / z17 / **z18 (0.4 m/px)** (low: one z16 ring) + Terrarium z14
   elevation ring around the camera; all photo rings of a level share one N×N RGBA mask (channel = ring slot), so they have the
   same N (medium 12, high 14). Rings are composited finest → coarsest with an early-out (`extRem`). GPU memory ≈ 200 MB (medium) /
   275 MB (high); z18 tiles are ~10–25 KB (~30 tiles/s at 260 m/s low level). Debug `?psdebug` (tint: blue z15, green z16, red z17,
@@ -114,7 +128,18 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   dropped); far boxes = footprint at eave + 45 % of the roof. `lod2Ground()` puts LoD2 buildings on their LoD2 ground + a
   smooth local offset to the game terrain (200 m cells, bilinear), so neighbours keep exact relative heights.
   `topAt / regionHit` use the real roof height (`topOf()`: a tower no longer lifts the whole block). Tile decode, styling,
-  roof colours and the spatial index of a tile run inside the time-sliced tile job; cell builds yield after 1 ms.
+  roof colours and the spatial index of a tile run inside the time-sliced tile job.
+  encode_buildings.py processes the LoD2 tiles in fork workers (phase A: convert + OSM tags → .cache/lod2/conv/*.pkl;
+  phase B: wall codes with the neighbour tiles' border roofs, photo roof colour, seam test, encoded bodies; ~30 s for Munich).
+- `buildings.js` LoD2 LOD (2026-12d): a tile with ≥ `L2_MIN` LoD2 buildings is cut into `FINE`×`FINE` cells (~1.1 km)
+  instead of 2×2, variants per cell: `near` (all buildings, full LoD2 surfaces + walls, roof furniture) within `L2_NEAR`
+  (350 / 600 / 1000 m by quality), `mid` (big buildings: `simplifyPolys` drops roof vertices within `MID_TOL` 0.6 m of
+  their neighbours' chord in every ring using them, walls straight to the ground, no furniture) out to `L2_MID` (1.2 / 2 /
+  3 km), `small` (simplified) from L2_NEAR to the sink range, `far` boxes beyond L2_MID: a near-rectangular LoD2 footprint
+  (≥ 75 % of its OBB) becomes its OBB (10 triangles), others Douglas-Peucker 1.5 m (`dpRing`), courtyards < 40 m² dropped.
+  Munich medium: resident ~3 M triangles (was 5.65 M with 9 LoD2 tiles). Time slicing: every REG job step yields after
+  `SLICE_STEP` 0.5 ms; the job loop stops `SLICE_STEP` before `REG.budget` (2.2 ms); `stats.stepMax / stepKind` = longest step.
+  The OBB of a big footprint uses its convex hull's points (`hullOf`).
 - Map streaming test: `tests/_map_measure.mjs <outDir> <tag> [--shots=airport,munich,...] [--run] [--q=medium] [--extra=tod=midday]`
   (boot time to menu, JS heap, fixed-camera screenshots, `--run` = 300 m/s low-level flight Innsbruck → Seefeld → Mittenwald →
   Walchensee → Bad Tölz → Munich with frame-time p50/p95/p99/max, heap series; a stuck main thread is reported with its stack).
@@ -141,7 +166,7 @@ Existing direct calls (radio captions, kill feed, combat score) stay; new consum
 |---|---|---|
 | `modeStart` | main.js startGame (after resetHooks, before the spawn) | `{mode, start}` (`start` = flight.js start id: lowi / muc) |
 | `modeQuit` | main.js startGame, when a mode was running (new mode / restart) | `{mode, t, done}` |
-| `modeEnd` | race.js finish · combat.js 3rd loss · weapons.js last balloon | `{mode:'race', result:{time, record, prevBest}}` · `{mode:'combat', section (card HTML rows), result:{score, best, record, waves, kills, wingKills}}` · `{mode:'free', result:{balloons, time}}` |
+| `modeEnd` | race.js finish · combat.js 3rd loss · weapons.js last balloon · landing.js check ride graded | `{mode:'race', result:{time, record, prevBest}}` · `{mode:'combat', section (card HTML rows), result:{score, best, record, waves, kills, wingKills}}` · `{mode:'free', result:{balloons, time}}` · `{mode:'landing', section, result:{grade, score, pts, lines[{k, name, value, s}], best, record, prevBest}}` |
 | `liftoff` | flight.js stepPlane | `{speed, along, across, on}` (runway position, see `runwayPos`) |
 | `touchdown` | flight.js (wheels down after > 3 s airborne) | `{sink (m/s), offset (m from the centreline, signed), along, onRunway, speed}` |
 | `landed` | flight.js (stopped after a landing roll) | `{onRunway, offset, along}` |
@@ -159,13 +184,17 @@ Existing direct calls (radio captions, kill feed, combat score) stay; new consum
 | `bombImpact` | bombs.js detonate() (GP) / burstCluster() (CLU, predicted impact) | `{pos, cluster, miss (m to the nearest live site centre ≤ 2 km, else null), site, hit}` |
 | `ring` | race.js | `{idx, n, name, t}` |
 | `saveImported` | save.js importJSON | `{}` |
+| `bingo` | fuel.js (airborne, fuel ≤ way home to LOWI + reserve) | `{fuel, dist, need}` (kg, m, kg) |
+| `fuelLow` | fuel.js (≤ `FUEL.lowKg`) | `{fuel}` |
+| `fuelOut` | fuel.js (tank dry → `plane.flameout`) | `{}` |
+| `refuel` | fuel.js ground service done at LOWI (also rearm + repair; combat.js resets its health on it) | `{kg (fuel added, 0 when unlimited), fuel, mode}` |
 
 ### Save profile (`save.js`)
 One localStorage key `tiroljet.v1` = `{v:1, settings, records, stats, livery, unlocks, medals, xp, logbook, hints, home, meta}`.
 `ctx.save` / `import { save } from './save.js'`: `get(path, def)`, `set(path, v)` (debounced write ~0.3 s, flushed on pagehide),
 `update(path, fn, def)`, `del`, `flush()`, `exportJSON()`, `importJSON(text) → bool` (version 1 only, replaces the profile; the menu
-reloads after an import). Paths in use: `settings.{quality, sound, invert, difficulty, start, killcam, minizoom, weather, tod, view}`,
-`hints.{tutorialDone, gputipDismissed}`, `records.{raceBest, combatBest}`, `livery.{id, custom}`, `unlocks.liveries[]`, `medals.race`,
+reloads after an import). Paths in use: `settings.{quality, sound, invert, difficulty, start, killcam, minizoom, weather, tod, view, fuel}`,
+`hints.{tutorialDone, gputipDismissed}`, `records.{raceBest, combatBest, landingBest {grade, score}}`, `livery.{id, custom}`, `unlocks.liveries[]`, `medals.race`,
 `xp`, `stats.{flights, time, kills, …}`, `logbook[]` (≤ 200 flights). Migration: each legacy key (`OLD_KEYS`: tiroljet_quality, _sound,
 _invert, _difficulty, _start, _killcam, _minizoom, _weather, _gputip, _tutorial_done, _best, _combat_best, _livery, _livery_custom,
 _unlocks) is read once, on the first load that sees it (`meta.migrated`); a value already in the profile wins; the old keys are not
@@ -189,6 +218,33 @@ sink rate + centreline offset (`landingGrade` A–D), combat kills 100–200 by 
 (gold ≤ 3:30, silver ≤ 4:30, bronze ≤ 6:00), livery unlock rules `UNLOCKS` (Nachtschicht: Gefreiter, Retro 60s: Korporal,
 Alpen-Poster: Wachtmeister, Goldenes Dachl: Hauptmann or race gold; the rest free; a livery picked before the rules is kept).
 Tests: tests/unit/plumbing.test.mjs, tests/_plumbing_check.mjs.
+Logbook entries carry `fuel` (kg burnt in the flight, from `ctx.fuel.total`, counted also with unlimited fuel), totals `stats.fuel`.
+
+### Fuel, bingo, live mass, ground service (`fuel.js`, optional module) — W4
+`plane.mass` (flight.js state, default `FM.mass` = 16 t without this module) = `FUEL.emptyKg` 11,000 + internal fuel (≤ 4,996 kg) +
+missiles × 120 kg (`ctx.missiles.stock`) + bombs × 230 kg (`ctx.bombs.stock`) + gun rounds × 0.52 kg (150, counted from `gunFire`):
+~18.4 t full, ~13.4 t dry. Fuel flow = `plane.thrust` × TSFC (EJ200: dry 22, reheat 49 g/kN·s, × (1 + 0.5·Mach) for ram drag), ≥ idle
+0.12 kg/s: at 600 m ~4 min of full reheat, ~21 min at max dry, ~25 min mixed (tests/unit/fuel.test.mjs). Tank dry → `plane.flameout`
+(flight.js: engine target 0, thrust spools to 0, the jet glides). Bingo = 400 kg + straight distance to LOWI × 1.2 / 230 m/s × 1.6 kg/s.
+HUD: FUEL cell (kg · minutes at the smoothed current flow) + BINGO / FUEL LOW / FLAMEOUT annunciators, timed master warnings
+(`ctx.warning`), bingo radio caption. Ground service: on the ground within 450 m of the runway centreline, < 1 m/s, not in a landing
+roll, something to fill → 6 s refuel with a progress message, then `ctx.missiles.refill()`, `ctx.bombs.refill()` (new: `ctx.bombs.{refill,
+stock, max}`), gun, illumination flares, `ctx.player.reset()`; once per stop (re-armed after the next take-off); every mode except the
+check ride (combat.js' own `rearm()` is only the fallback without fuel.js). Limits: `settings.fuel` 'real' | 'unlimited' (Einstellungen →
+Treibstoff); unset = by difficulty (Leicht: unbegrenzt); picking a difficulty clears it. Race mode / tutorial never burn. Debug: `?fuelfast=N`
+or `ctx.fuel.fast` (burn multiplier). `ctx.fuel = { state, FUEL, limited(), setting(), setSetting(v), refill(), mass(), bingoKg(), total, fast }`.
+
+### Landeprüfung (`landing.js`, optional module; mode 'landing', menu ticket TJ 04) — G5
+Start 10 km east of the RWY 26 threshold on the extended centreline, on the 3.5° PAPI path (LOWI 581 m; the RWY 26 PAPI in airport.js
+is now 3.5°, 08 stays 3°: progress.js `PAPI_26 / PAPI_08 / PAPI_DIST`), ~1,213 m, heading 261°, gear up, 320 km/h, 1,500 kg fuel; briefing
+message + tower caption with the wind. Sampled: RMS glide path deviation (elevation angle of the jet seen from the PAPI, 8 – 0.4 km),
+RMS centreline offset (last 5 km), mean |airspeed − 270 km/h| (last 3 km); touchdown (sink, offset, metres past the threshold,
+crosswind) and the full stop on the runway. progress.js `checkRideGrade` (weights 0.22 / 0.13 / 0.13 / sink 0.2 / touchdown zone 0.14 /
+offset 0.08 / stop 0.1, crosswind widens the centreline tolerances; A ≥ 0.88, B ≥ 0.72, C ≥ 0.5) → `modeEnd` → logbook.js debrief
+(`end: 'checkride'`, grade box + per-criterion bars, XP = score × 500, no Weiterfliegen), `records.landingBest`. Touch-and-go clears the
+touchdown, a crash restarts the approach. Hard: gusty Föhn near the runway (environment.js runway clamp 8 m/s, gusts × 2.2 while the
+mode runs). HUD guidance line (GS deviation, LOC offset, distance). `ctx.landing = { state, spawn(), missionText(), result(), briefing(),
+approachState(pos) }`. Tests: tests/unit/fuel.test.mjs, tests/_fuel_check.mjs (bingo → flameout → refuel, scripted approach → graded debrief).
 
 ### Optional feature modules
 main.js dynamically imports, if present, `graphics.js, buildings.js, trees.js, missiles.js, effects.js, environment.js, bombs.js`

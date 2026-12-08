@@ -34,6 +34,56 @@ export function landingGrade(sink, offset, onRunway = true) {
   return { pts, grade, text };
 }
 
+// ---- Landeprüfung (landing check ride, mode 'landing', landing.js): RWY 26 approach graded per criterion.
+// LOWI: field elevation 581 m (1,907 ft); RWY 26 PAPI 3.5° (steeper than the standard 3°: terrain in the Inn valley), 3.0° on 08.
+// The PAPI boxes stand PAPI_DIST m past the threshold (airport.js), the glide path is measured as the elevation angle from there.
+export const LOWI_ELEV = 581, PAPI_26 = 3.5, PAPI_08 = 3.0, PAPI_DIST = 320;
+export const CHECK = {
+  vApp: 270,                    // km/h target approach speed on final (Typhoon ~140-150 kt at landing mass)
+  // criterion: [good (score 1 at or below), bad (score 0 at or above)], weight
+  gs: [0.25, 1.25, 0.22],       // RMS glide path deviation (deg) vs the PAPI angle, sampled 8 km .. 0.4 km before the PAPI
+  cl: [8, 80, 0.13],            // RMS centreline offset (m) on the last 5 km (× crosswind allowance)
+  spd: [10, 60, 0.13],          // mean |airspeed - vApp| (km/h) on the last 3 km
+  sink: [1.5, 4, 0.2],          // sink rate at touchdown (m/s); > 4 m/s breaks the gear (flight.js FM.maxSink)
+  tdz: [0, 0, 0.14],            // touchdown point (scored by tdzScore)
+  tdOff: [3, 15, 0.08],         // |centreline offset| at touchdown (m) (× crosswind allowance)
+  stop: [0, 0, 0.1],            // full stop on the runway
+  grades: [['A', 0.88], ['B', 0.72], ['C', 0.5]],   // else D
+  xp: 500,                      // XP for a perfect ride (score × xp)
+};
+const ramp = (v, good, bad) => (!Number.isFinite(v) ? 0 : v <= good ? 1 : v >= bad ? 0 : 1 - (v - good) / (bad - good));
+// touchdown point: metres past the RWY 26 threshold. Aim point at the PAPI (320 m); the touchdown zone is the first 900 m
+export function tdzScore(past) {
+  if (!Number.isFinite(past) || past < 0) return 0;                 // undershoot
+  if (past >= 150 && past <= 600) return 1;
+  if (past < 150) return 0.6 + 0.4 * past / 150;
+  if (past <= 900) return 1 - 0.4 * (past - 600) / 300;              // 0.6 at the end of the TDZ
+  return Math.max(0, 0.6 - (past - 900) / 1000);                     // long landing
+}
+// r = { gsRms (deg), clRms (m), spdDev (km/h), sink (m/s), past (m past the threshold), tdOff (m), stopped (bool, on the runway),
+//       cross (m/s crosswind at touchdown, optional), crashed (bool) }
+// → { score 0..1, grade A-D, pts (XP), lines: [{ k (key), name, value (text), s (0..1) }] }
+export function checkRideGrade(r = {}) {
+  const C = CHECK, xw = 1 + Math.min(Math.abs(+r.cross || 0), 12) / 6;   // crosswind allowance on the centreline criteria
+  const nf = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d).replace('.', ',') : '–');
+  const L = [
+    { k: 'gs', name: 'Gleitpfad (PAPI)', value: `±${nf(r.gsRms, 2)}°`, s: ramp(r.gsRms, C.gs[0], C.gs[1]) },
+    { k: 'cl', name: 'Pistenachse im Endanflug', value: `±${nf(r.clRms, 0)} m`, s: ramp(r.clRms, C.cl[0] * xw, C.cl[1] * xw) },
+    { k: 'spd', name: `Anfluggeschwindigkeit (${C.vApp} km/h)`, value: `±${nf(r.spdDev, 0)} km/h`, s: ramp(r.spdDev, C.spd[0], C.spd[1]) },
+    { k: 'sink', name: 'Sinkrate beim Aufsetzen', value: `${nf(r.sink, 1)} m/s`, s: ramp(Math.abs(r.sink), C.sink[0], C.sink[1]) },
+    { k: 'tdz', name: 'Aufsetzpunkt', value: Number.isFinite(r.past) ? `${nf(r.past, 0)} m nach der Schwelle` : '–', s: tdzScore(r.past) },
+    { k: 'tdOff', name: 'Mittellinie beim Aufsetzen', value: `${nf(Math.abs(r.tdOff), 1)} m`, s: ramp(Math.abs(r.tdOff), C.tdOff[0] * xw, C.tdOff[1] * xw) },
+    { k: 'stop', name: 'Auf der Piste angehalten', value: r.stopped ? 'ja' : 'nein', s: r.stopped ? 1 : 0 },
+  ];
+  let score = 0;
+  for (const l of L) score += l.s * C[l.k][2];
+  if (r.crashed) score = 0;
+  score = Math.max(0, Math.min(1, score));
+  const grade = r.crashed ? 'D' : (C.grades.find(([, lim]) => score >= lim)?.[0] || 'D');
+  return { score: +score.toFixed(3), grade, pts: Math.round(score * C.xp), lines: L.map(l => ({ ...l, s: +l.s.toFixed(2) })) };
+}
+export const CHECK_TEXT = { A: 'Bestanden mit Auszeichnung', B: 'Bestanden', C: 'Knapp bestanden', D: 'Nicht bestanden' };
+
 // XP per bus event (0 = none). Scoring follows IDEAS.md (balloon 25, drone 100 / gun 150, site 250 / +150 bomb within 10 m of
 // the centre, ring 50, LOWI landing up to 300, crash -0); combat kills 100-200 by unit type; wingman kills give nothing.
 export const XP = {
@@ -52,7 +102,7 @@ export function xpFor(name, d = {}) {
     case 'siteDestroyed': return d.by === 'wingman' ? 0 : XP.site + (d.bullseye ? XP.siteBullseye : 0);
     case 'ring': return XP.ring;
     case 'landed': return d.onRunway ? landingGrade(d.sink, d.offset, true).pts : 0;
-    case 'modeEnd': return d.mode === 'race' ? XP.raceFinish + (XP.medal[raceMedal(d.result?.time)] || 0) : 0;
+    case 'modeEnd': return d.mode === 'race' ? XP.raceFinish + (XP.medal[raceMedal(d.result?.time)] || 0) : d.mode === 'landing' ? Math.max(0, Math.round(+d.result?.pts || 0)) : 0;
     case 'crash': return XP.crash;
     case 'eject': return XP.eject;
     default: return 0;

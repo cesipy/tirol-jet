@@ -11,13 +11,13 @@
 //    ctx.logbook = { entries(), totals(), renderSheet(), menuOpened(), finish(kind, extra), rank() }
 import { ctx } from './ctx.js';
 import { save } from './save.js';
-import { rankOf, xpFor, landingGrade, raceMedal, betterMedal, earnedUnlocks, MEDAL_NAME } from './progress.js';
+import { rankOf, xpFor, landingGrade, raceMedal, betterMedal, earnedUnlocks, MEDAL_NAME, CHECK_TEXT } from './progress.js';
 
 const CAP = 200;
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 const nf = (v, d = 0) => (+v || 0).toLocaleString('de-AT', { minimumFractionDigits: d, maximumFractionDigits: d });
-const MODE_NAME = { free: 'Freiflug', race: 'Ring-Rennen', combat: 'Luftkampf' };
+const MODE_NAME = { free: 'Freiflug', race: 'Ring-Rennen', combat: 'Luftkampf', landing: 'Landeprüfung' };
 const CAUSE_DE = {
   'CRASHED!': 'Bodenberührung', 'Shot down!': 'Abgeschossen', 'Jet lost': 'Maschine verloren', 'Hit a building!': 'Gebäude gerammt',
   'Hit a bridge!': 'Brücke gerammt', 'Wing-tip strike!': 'Flügelspitze aufgesetzt', 'Tail strike!': 'Heck aufgesetzt', 'Nose-gear collapse!': 'Bugfahrwerk gebrochen',
@@ -30,7 +30,7 @@ function causeDe(c = '') {
   const col = c.match(/^Collision with (.*?)!?$/); if (col) return `Kollision mit ${col[1]}`;
   return c || 'Absturz';
 }
-const END = { crash: 'Absturz', eject: 'Ausgestiegen', landed: 'Gelandet', race: 'Ziel erreicht', combat: 'Einsatz beendet', quit: 'Abgebrochen' };
+const END = { crash: 'Absturz', eject: 'Ausgestiegen', landed: 'Gelandet', race: 'Ziel erreicht', combat: 'Einsatz beendet', quit: 'Abgebrochen', checkride: 'Landeprüfung' };
 
 // ------------------------------------------------------------------ flight record
 let F = null;
@@ -38,7 +38,7 @@ function newFlight() {
   const P = ctx.plane, g = ctx.game;
   F = { mode: g.mode, date: new Date().toISOString(), t: 0, maxG: 1, maxMach: 0, minAgl: Infinity, airborne: !!P && !P.onGround,
     gun: [0, 0], msl: [0, 0], bmb: [0, 0], kills: 0, balloons: 0, sites: 0, rings: 0, locks: 0, damage: 0, crashes: 0,
-    landings: [], td: null, lastBomb: null, xp: 0, xpLog: [], ended: false };
+    landings: [], td: null, lastBomb: null, xp: 0, xpLog: [], ended: false, fuel0: ctx.fuel?.total ?? 0 };
   return F;
 }
 function addXp(n, why) {
@@ -82,7 +82,7 @@ function subscribe() {
     // XP only for a real flight since the last landing (>= 45 s in the air): no touch-and-stop farming
     const real = F.airborne && (F.t - (F.lastLandT ?? -1e9)) > 45;
     F.landings.push(L); F.lastLandT = F.t; F.td = null;
-    if (real) addXp(gr.pts, 'Landung ' + gr.grade);
+    if (real && F.mode !== 'landing') addXp(gr.pts, 'Landung ' + gr.grade);   // (landing check: graded by landing.js -> modeEnd)
     // a full stop on the runway after a flight ends it (not in combat: landing there = rearm)
     if (real && d.onRunway && (F.mode === 'free' || F.mode === 'race')) finish('landed', { landing: L });
   });
@@ -102,6 +102,10 @@ function subscribe() {
       finish('race', { raceTime: t, record: !!d.result?.record, medal: m }, true, 1.2);
     } else if (d.mode === 'combat') {
       finish('combat', { score: d.result?.score, record: !!d.result?.record, waves: d.result?.waves, section: d.section || '' }, true, 2.2);
+    } else if (d.mode === 'landing') {
+      const r = d.result || {};
+      addXp(xpFor('modeEnd', d), 'Landeprüfung ' + (r.grade || ''));
+      finish('checkride', { check: { grade: r.grade, score: r.score, lines: (r.lines || []).map(({ k, value, s }) => ({ k, value, s })) }, record: !!r.record, section: d.section || '' }, true, 1.2);
     }
   });
   on('saveImported', () => renderRank());
@@ -116,7 +120,7 @@ function finish(kind, extra = {}, card = true, delay = 1) {
     d: F.date, mode: F.mode, end: kind, dur: Math.round(F.t), maxG: +F.maxG.toFixed(1), maxMach: +F.maxMach.toFixed(2),
     minAgl: Number.isFinite(F.minAgl) ? Math.round(F.minAgl) : null, gun: F.gun, msl: F.msl, bmb: F.bmb,
     kills: F.kills, balloons: F.balloons, sites: F.sites, rings: F.rings, landings: F.landings.map(({ grade, pts, sink, off, rw }) => ({ grade, pts, sink, off, rw })),
-    crashes: F.crashes, xp: F.xp, ...extra,
+    crashes: F.crashes, xp: F.xp, fuel: Math.round((ctx.fuel?.total ?? 0) - F.fuel0), ...extra,
   };
   if (kind === 'crash') e.cause = extra.cause;
   const section = e.section; delete e.section;
@@ -125,7 +129,7 @@ function finish(kind, extra = {}, card = true, delay = 1) {
   const st = save.get('stats', {}) || {};
   const add = (k, v) => { st[k] = (st[k] || 0) + (v || 0); };
   add('flights', 1); add('time', e.dur); add('kills', e.kills); add('balloons', e.balloons); add('sites', e.sites); add('rings', e.rings);
-  add('landings', e.landings.length); add('crashes', (kind === 'crash' ? 1 : 0) + e.crashes); add('ejects', kind === 'eject' ? 1 : 0); add('xp', e.xp);
+  add('landings', e.landings.length); add('crashes', (kind === 'crash' ? 1 : 0) + e.crashes); add('ejects', kind === 'eject' ? 1 : 0); add('xp', e.xp); add('fuel', e.fuel);
   st.maxMach = Math.max(st.maxMach || 0, e.maxMach); st.maxG = Math.max(st.maxG || 0, e.maxG);
   save.set('stats', st);
   // rank change + unlocks
@@ -194,6 +198,7 @@ function subtitle(e) {
   if (e.end === 'eject') return 'Pilot sicher am Schirm – Maschine verloren.';
   if (e.end === 'landed') { const L = e.landing || e.landings[e.landings.length - 1]; return L ? `Note ${L.grade} · ${L.text || ''} · Sinkrate ${nf(L.sink, 1)} m/s · ${nf(Math.abs(L.off), 1)} m neben der Mittellinie` : 'Gelandet'; }
   if (e.end === 'race') return `Zeit ${ctx.fmt?.(e.raceTime) || nf(e.raceTime, 1)}${e.record ? ' · neuer Rekord!' : ''}${e.medal ? ` · ${MEDAL_NAME[e.medal]}-Medaille` : ''}`;
+  if (e.end === 'checkride') return `Note ${e.check?.grade || '–'} · ${CHECK_TEXT[e.check?.grade] || ''}`;
   if (e.end === 'combat') return e.crashes >= 3 ? 'Drei Maschinen verloren — Alarmrotte zurück nach Innsbruck.' : 'Übung Alpenschild beendet.';
   return '';
 }
@@ -208,6 +213,7 @@ function render(v) {
   if (e.sites) x.push(cellH('Stellungen', e.sites));
   if (e.landings.length) { const L = e.landings[e.landings.length - 1]; x.push(cellH('Landung', L.grade, `${nf(L.sink, 1)} m/s`)); }
   if (e.mode === 'combat') x.push(cellH('Verluste', e.crashes));
+  if (e.fuel > 0) x.push(cellH('Treibstoff', nf(e.fuel), 'kg'));
   card.innerHTML =
     `<div class="db-strip"><span>Nachbesprechung</span><span>${esc(MODE_NAME[e.mode] || 'Flug')}</span></div>` +
     `<div class="db-head"><div class="db-title">${esc(END[e.end] || 'Flug beendet')}</div><div class="db-sub">${esc(subtitle(e))}</div></div>` +
@@ -219,7 +225,7 @@ function render(v) {
     `<div class="db-btns"><button type="button" class="pri" data-db="continue"${canContinue(e) ? '' : ' hidden'}>Weiterfliegen<kbd>⏎</kbd></button>` +
     `<button type="button" data-db="restart">Neu starten<kbd>9</kbd></button><button type="button" data-db="menu">Menü<kbd>Esc</kbd></button></div>`;
 }
-const canContinue = e => !(e.end === 'combat');
+const canContinue = e => !(e.end === 'combat' || e.end === 'checkride');
 function show(v) {
   if (!card) return;
   cardView = v; render(v);
@@ -250,18 +256,18 @@ const DATE = d => { const x = new Date(d); return Number.isNaN(+x) ? '' : `${Str
 function renderSheet() {
   const box = $('logbookBody'); if (!box) return;
   const l = save.get('logbook', []) || [], st = save.get('stats', {}) || {}, xp = +save.get('xp', 0) || 0, r = rankOf(xp);
-  const medal = save.get('medals.race', null), best = save.get('records.raceBest', null), cbest = save.get('records.combatBest', null);
+  const medal = save.get('medals.race', null), best = save.get('records.raceBest', null), cbest = save.get('records.combatBest', null), lbest = save.get('records.landingBest', null);
   const hrs = (st.time || 0) / 3600;
-  const tot = [['Flüge', nf(st.flights)], ['Flugstunden', nf(hrs, 1)], ['Abschüsse', nf(st.kills)], ['Landungen', nf(st.landings)], ['Abstürze', nf(st.crashes)], ['Max Mach', nf(st.maxMach, 2)]];
+  const tot = [['Flüge', nf(st.flights)], ['Flugstunden', nf(hrs, 1)], ['Abschüsse', nf(st.kills)], ['Landungen', nf(st.landings)], ['Abstürze', nf(st.crashes)], ['Max Mach', nf(st.maxMach, 2)], ['Treibstoff t', nf((st.fuel || 0) / 1000, 1)]];
   const rows = l.slice(-40).reverse().map(e => {
     const L = e.landings?.[e.landings.length - 1];
-    const what = e.end === 'crash' ? causeDe(e.cause) : e.end === 'race' ? `${ctx.fmt?.(e.raceTime) || ''}${e.medal ? ' · ' + MEDAL_NAME[e.medal] : ''}` : e.end === 'combat' ? `${nf(e.score)} Pkt` : e.end === 'landed' && L ? `Note ${L.grade}` : '';
+    const what = e.end === 'crash' ? causeDe(e.cause) : e.end === 'race' ? `${ctx.fmt?.(e.raceTime) || ''}${e.medal ? ' · ' + MEDAL_NAME[e.medal] : ''}` : e.end === 'combat' ? `${nf(e.score)} Pkt` : e.end === 'landed' && L ? `Note ${L.grade}` : e.end === 'checkride' ? `Note ${e.check?.grade || '–'}` : '';
     return `<tr><td>${DATE(e.d)}</td><td>${esc(MODE_NAME[e.mode] || e.mode)}</td><td>${ctx.fmt ? ctx.fmt(e.dur).replace(/\.\d$/, '') : e.dur + ' s'}</td><td><b>${esc(END[e.end] || e.end)}</b> <em>${esc(what)}</em></td><td>${e.kills || 0}${e.balloons ? ` <em>+${e.balloons} 🎈</em>` : ''}</td><td>${nf(e.maxMach, 2)}</td><td>+${nf(e.xp)}</td></tr>`;
   }).join('');
   box.innerHTML =
     `<div class="lb-rank"><b>${esc(r.name)}</b> <span>${nf(xp)} XP${r.next ? ` · ${esc(r.next)} bei ${nf(r.need)}` : ''}</span><span class="xpbar"><i style="width:${(r.frac * 100).toFixed(1)}%"></i></span></div>` +
     `<div class="lb-tot">${tot.map(([k, v]) => `<div><b>${k}</b><span>${v}</span></div>`).join('')}</div>` +
-    `<p class="note">${[best ? `Ring-Rennen Bestzeit ${ctx.fmt?.(+best)}` : '', medal ? `Medaille ${MEDAL_NAME[medal]}` : '', cbest ? `Luftkampf Bestwert ${nf(cbest)}` : ''].filter(Boolean).join(' · ') || 'Noch keine Rekorde.'}</p>` +
+    `<p class="note">${[best ? `Ring-Rennen Bestzeit ${ctx.fmt?.(+best)}` : '', medal ? `Medaille ${MEDAL_NAME[medal]}` : '', cbest ? `Luftkampf Bestwert ${nf(cbest)}` : '', lbest ? `Landeprüfung Bestnote ${esc(lbest.grade)}` : ''].filter(Boolean).join(' · ') || 'Noch keine Rekorde.'}</p>` +
     (rows ? `<table class="lb-t"><tr><th>Datum</th><th>Modus</th><th>Dauer</th><th>Ende</th><th>Absch.</th><th>Mach</th><th>XP</th></tr>${rows}</table>`
       : '<p class="note">Noch keine Flüge eingetragen – nach einer Landung, einem Absturz oder einem Rennen steht der Flug hier.</p>') +
     (l.length > 40 ? `<p class="note">… ${l.length - 40} ältere Flüge im Spielstand (max. ${CAP}).</p>` : '');
@@ -290,7 +296,7 @@ export function update(dt) {
   const g = ctx.game, P = ctx.plane;
   if (!g.mode || !P) return;
   // next flight: after the respawn (crash / eject) or when the player flies on after a landing / race finish
-  if ((!F || F.ended) && P.alive && !P.doomed && !g.paused && !pend && !cardView && (ctx.eject?.phase || 'idle') === 'idle' && !(g.mode === 'combat' && g.done)) newFlight();
+  if ((!F || F.ended) && P.alive && !P.doomed && !g.paused && !pend && !cardView && (ctx.eject?.phase || 'idle') === 'idle' && !((g.mode === 'combat' || g.mode === 'landing') && g.done)) newFlight();
   if (pend && performance.now() >= pend.at && !ctx.hangar?.open && !ctx.photo?.active) {
     const menuOpen = $('menu')?.style.display !== 'none';
     if (!menuOpen) { const v = pend.view; pend = null; show(v); }

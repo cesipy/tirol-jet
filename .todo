@@ -162,6 +162,7 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] PF1 Bavarian photo colour fix (photostream.js dopFix, 65k-px loop, array per pixel) on the main thread → worker + OffscreenCanvas — S/M
 - [x] PF2 Sky after opaque geometry with depth test (now full-screen first, depthTest off) (part of F14) — S
 - [x] PF3 writerMesh: analytic bounding sphere, spread slice() copies over frames (5–10 ms hitch per Munich near cell); Uint16 indices below 65k verts — S
+- [ ] PF8 Cheaper building shading: over Munich the buildings cost ~8 ms of ~20 ms and almost all of it is fragment shading (plain material → ~12 ms frame); simplify far/mid facade shader, fewer noise/hash calls — M
 - [ ] PF4 Pad Int8x3 normal / Uint8x3 colour to 4 bytes (ANGLE-Metal converts 3-byte attributes on upload) — S
 - [ ] PF5 Water LOD for far blocks (big Bavarian lakes) (F23) — M
 - [ ] PF6 = F16 reverse depth instead of log depth (log depth disables early-Z: biggest GPU cost in Munich) — L

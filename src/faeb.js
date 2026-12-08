@@ -5,21 +5,29 @@ export const FAEB = {
   massKg: 950,          // store mass on the centreline pylon (2,000-lb class FAE incl. fuze probe)
   max: 1,               // one per sortie; reloaded only on a respawn or by the LOWI ground service (no reload in the air)
   dragK: 5.2e-5,        // 0.5·ρ0·Cd·A/m per metre: Ø 0.6 m (A 0.28 m²), Cd ≈ 0.3 (blunt nose + fuze probe), 950 kg (Mk-82: 4.5e-5)
-  killR: 450,           // m: every enemy ground unit / target site / low helicopter inside is destroyed
+  killR: 1300,           // m: every enemy ground unit / target site / low helicopter inside is destroyed
   heliAgl: 300,         // m AGL: helicopters below this are caught by the cloud / blast
-  dangerR: 900,         // m: BLAST DANGER while the jet is this close to the predicted / actual impact (until the shock passed)
-  domeR: 700,           // m: visible shock dome radius at which it has faded out
-  craterD: 120,         // m: scorched crater diameter
-  craterDepthK: 0.3,    // bowl depth relative to a GP crater of the same size (overpressure, not penetration: shallow)
-  scorchR: 300,         // damage.js blastR: burn edge ≈ 1.5 × = 450 m (trees knocked < ~135 m, burnt snags < ~270 m)
+  dangerR: 2700,        // m: BLAST DANGER while the jet is this close to the predicted / actual impact (until the shock passed)
+  domeR: 3000,          // m: visible shock dome radius at which it has faded out (reached ~8.4 s after the burst)
+  ringR: 2100,          // m: the terrain-following dust ring stops here (~5.8 s)
+  craterD: 500,         // m: scorched crater diameter (bowl + raised rim; glowing floor for ~25 s)
+  craterDepthK: 0.4,    // bowl depth relative to a GP crater of the same size (overpressure, not penetration: shallow)
+  craterRimK: 1.6,      // rim height relative to a GP crater of the same size
+  scorchR: 800,         // damage.js blastR: burn edge ≈ 1.5 × = ~1,200 m (trees knocked < ~360 m, burnt snags < ~720 m)
+  // visuals (blast.js): fireball, rising thermal plume (stem + cap), lifetime
+  fireR: 600,           // m: fireball radius at its peak (~1 s); blast.js scales its puff sizes with fireR / 400
+  plumeH: 2500,         // m: top of the cap above the burst at the end of its life
+  capW: 1200,            // m: width of the cap
+  plumeLife: 60,        // s: cap + stem puffs live this long (fading over the second half)
   energy: 8,            // blast.js energy scale (1 = Mk-82)
   // Shock front R(t) = c·t + r0·(1 − e^(−t/τ)): leaves the fireball edge at c + r0/τ ≈ 1,260 m/s (~Mach 3.7, strong
   // shock, overpressure of a few bar) and decays to a weak acoustic wave (Mach 1) beyond ~600 m. Arrival time = inverse.
   c: 343,               // m/s, speed of sound (ISA 20 °C)
   r0: 110,              // m, extra distance gained by the supersonic phase (≈ radius of the fuel-air cloud + fireball)
   tau: 0.12,            // s, decay time of the supersonic phase
-  effectR: 2500,        // m: beyond this the shock does nothing noticeable to the jet
-  dmgR: 400,            // m: closer than this the shock damages the airframe
+  effectR: 3300,        // m: beyond this the shock does nothing to the jet (camera shake, buffet, velocity / rate kick)
+  shockKnee: 750,       // m: shock strength k = 1 / (1 + (d / knee)²), tapered to 0 at effectR
+  dmgR: 1100,            // m: closer than this the shock damages the airframe
   dmgMax: 90,           // health points at the burst point (falls off with (1 − d/dmgR)²)
 };
 
@@ -51,7 +59,7 @@ export function faebCatches(kind, dist, agl, F = FAEB) {
 // along the blast -> jet direction), random rate kick (rad/s), airframe damage (health points)
 export function shockEffect(d, F = FAEB) {
   if (!(d < F.effectR)) return { k: 0, shake: 0, turb: 0, dv: 0, rate: 0, dmg: 0 };
-  const k = 1 / (1 + (Math.max(d, 30) / 350) ** 2) * (1 - (d / F.effectR) ** 4);
+  const k = 1 / (1 + (Math.max(d, 30) / F.shockKnee) ** 2) * (1 - (d / F.effectR) ** 4);
   return {
     k,
     shake: 0.045 * k,

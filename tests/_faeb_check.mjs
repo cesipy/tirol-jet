@@ -1,9 +1,10 @@
 // Headless check of the FAEB (fuel-air explosive bomb) in combat mode, real GPU (Metal), medium quality.
 //  N cycles GP -> CLU -> FAEB (HUD "BMB 1/1 FAEB") · live mass +950 kg · FAEB released (ctx.bombs.drop, CCIP solution
-//  aligned on the armoured train of wave 4) · impact countdown · BLAST DANGER (warn + HUD) when the jet is put within 900 m
-//  · units inside 450 m destroyed (by: 'faeb'), outside alive · shock front reaches the jet ('faebShock', jolt) ·
-//  screenshots of the detonation (flash, whiteout, dome, mushroom at ~3 / 10 / 20 s) + a GP blast for comparison ·
-//  synced full-frame render ms (baseline / GP at 3 s / FAEB plume at 3, 10, 20 s) · refill at LOWI restores 1 FAEB.
+//  aligned on the armoured train of wave 4) · impact countdown · BLAST DANGER (warn + HUD) when the jet is put within 2.7 km
+//  · units inside 1.3 km destroyed (by: 'faeb'), outside alive · shock front reaches the jet ('faebShock', jolt, no damage
+//  beyond 1.1 km) · screenshots from ~4 km (flash, whiteout, dome, plume at ~3 / 10 / 20 / 40 s) + a GP blast for comparison ·
+//  synced full-frame render ms (baseline / GP at 3 s / FAEB plume at 3, 10, 20 s) · no frame spike right after the burst
+//  (crater / scorch spread over the next frames, HUD glyphs pre-warmed) · refill at LOWI restores 1 FAEB.
 // node tests/_faeb_check.mjs [outDir]   (server: python3 -m http.server 8766 --bind 127.0.0.1)
 // env: TJ_Q (default medium), TJ_TOD (default dusk)
 import puppeteer from 'puppeteer-core';
@@ -67,7 +68,7 @@ try {
   ok('wave 4: armoured train on the rails', st.cars >= 6 && st.loco, JSON.stringify(st));
 
   // ---- camera for the screenshots: debug camera ~2.3 km to the side of the aim point (set before the burst: whiteout
-  // and sound are camera-relative). Aim point A: ~360 m ahead of where the loco will be at impact.
+  // and sound are camera-relative). Aim point A: ~1,210 m ahead of where the loco will be at impact (the last cars outside 1.3 km).
   const plan = await G(() => {
     const T = window.__tj, c = T.combat, loco = c.train.loco, v = loco.vel.clone(); v.y = 0;
     const dir = v.lengthSq() > 0.01 ? v.clone().normalize() : new T.THREE.Vector3(-1, 0, 0);
@@ -82,7 +83,7 @@ try {
     const rp = new V3(), rv = new V3(), re = new V3(), out = new V3();
     let tti = 12, A = new V3();
     for (let it = 0; it < 6; it++) {
-      A.copy(loco.pos).addScaledVector(loco.vel, tti).addScaledVector(dir, 360); A.y = T.world.heightAt(A.x, A.z);
+      A.copy(loco.pos).addScaledVector(loco.vel, tti).addScaledVector(dir, 1210); A.y = T.world.heightAt(A.x, A.z);
       if (it === 0) { p.pos.copy(A).addScaledVector(dir, -2400); p.pos.y = A.y + 1300; }
       p.q.setFromEuler(new THREE.Euler(0, -plan.hdg * D, 0, 'YXZ'));
       p.fwd.copy(dir); p.up.set(0, 1, 0); p.right.set(Math.cos(plan.hdg * D), 0, Math.sin(plan.hdg * D));
@@ -119,16 +120,16 @@ try {
   st = await G(() => { const T = window.__tj; return { tti: T.bombs.faeb.tti, mass: T.plane.mass, stats: document.getElementById('stats').innerText.replace(/\s+/g, ' ') }; });
   ok('impact countdown running; mass -950 kg; HUD 0/1 FAEB', st.tti > 5 && st.tti < drop.tti && Math.abs(mass0 - st.mass - 950) < 30 && /0\/1 FAEB/.test(st.stats), JSON.stringify({ ...st, mass0 }));
 
-  // screenshot camera: perpendicular to the track, 2.3 km out, 380 m above the aim point (above the local ground too)
+  // screenshot camera: ~4 km from the aim point (perpendicular to the track), 500 m above it (above the local ground too)
   await G(() => {
     const T = window.__tj, A = window.__A, dir = T.bombs.faeb.last ? T.bombs.faeb.last.vel.clone().setY(0).normalize() : new T.THREE.Vector3(1, 0, 0);
     const side = new T.THREE.Vector3(-dir.z, 0, dir.x);
     let best = null;
     for (const s of [1, -1]) {
-      const x = A.x + side.x * 1900 * s - dir.x * 500, z = A.z + side.z * 1900 * s - dir.z * 500, g = T.world.heightAt(x, z);
+      const x = A.x + side.x * 3900 * s - dir.x * 900, z = A.z + side.z * 3900 * s - dir.z * 900, g = T.world.heightAt(x, z);
       if (!best || g < best.g) best = { x, z, g };
     }
-    T.blast.cam = { p: [best.x, Math.max(best.g + 120, A.y + 300), best.z], look: [A.x, A.y + 260, A.z] };
+    T.blast.cam = { p: [best.x, Math.max(best.g + 120, A.y + 500), best.z], look: [A.x, A.y + 950, A.z] };
   });
   // render cost: N synced full frames (ctx.render + 1-pixel readback), median ms
   const renderMs = () => G(() => {
@@ -146,23 +147,29 @@ try {
   ms.gp3 = await renderMs();
   await page.screenshot({ path: `${OUT}/gp_3s.png` });
   await G(() => { window.__tj.game.paused = false; });
-  // jet into the danger zone ~3 s before impact: 400 m short of the impact, 450 m up, 150 m/s along the track
+  // jet into the danger zone ~3 s before impact: 2.6 km short of the impact, 500 m up, 150 m/s along the track (the shock
+  // meets it ~1.6 km out: inside the danger radius, outside the 1.1 km damage radius)
   await page.waitForFunction(() => { const f = window.__tj.bombs.faeb; return f.tti >= 0 && f.tti < 3.2; }, { timeout: 30000, polling: 'raf' });
   await G(() => {
     const T = window.__tj, p = T.plane, b = T.bombs.bombs.find(b => b.alive && b.faeb), dir = b.vel.clone().setY(0).normalize(), D = 180 / Math.PI;
     const hdg = Math.atan2(dir.x, -dir.z) * D;
-    p.pos.copy(b.impact).addScaledVector(dir, -400); p.pos.y = b.impact.y + 450;
+    p.pos.copy(b.impact).addScaledVector(dir, -2600); p.pos.y = b.impact.y + 500;
     p.q.setFromEuler(new T.THREE.Euler(0, -hdg / D, 0, 'YXZ')); p.fwd.copy(dir); p.vel.copy(dir).multiplyScalar(150); p.speed = 150; p.rates.set(0, 0, 0);
     T.blast.reset();   // clear the GP comparison smoke (render cost of the FAEB alone)
+    // test-only: the train's SAM car may fire at the jet out here (its MISSILE warning outranks BLAST DANGER): its missiles go
+    // unguided, and enemy fire cannot doom the jet (only the FAEB shock may hurt it)
+    if (T.eject) T.eject.doom = () => {};
+    const unguide = () => { for (const m of T.combat.emsl) if (m.on) m.guided = false; if (!window.__noSam) requestAnimationFrame(unguide); }; unguide();
     T.player.reset();
   });
   await page.waitForFunction(() => /BLAST DANGER/.test(document.getElementById('warn').textContent), { timeout: 3000, polling: 30 }).catch(() => {});
-  st = await G(() => ({ danger: window.__tj.bombs.faeb.danger, dist: window.__tj.bombs.faeb.dangerDist, warn: document.getElementById('warn').textContent, tti: window.__tj.bombs.faeb.tti }));
-  ok('BLAST DANGER while within 900 m of the predicted impact (warning + HUD)', st.danger && st.dist < 900 && /BLAST DANGER/.test(st.warn), JSON.stringify(st));
+  st = await G(() => ({ w: window.__tj.warning?.(), msl: window.__tj.combat.emsl.filter(m => m.on).map(m => m.guided), danger: window.__tj.bombs.faeb.danger, dist: window.__tj.bombs.faeb.dangerDist, warn: document.getElementById('warn').textContent, tti: window.__tj.bombs.faeb.tti }));
+  // (#warn shows one line: a missile / SAM lock warning from the train's SAM car outranks BLAST DANGER by design)
+  ok('BLAST DANGER while within 2.7 km of the predicted impact (warning + HUD)', st.danger && st.dist < 2700 && (/BLAST DANGER/.test(st.warn) || /^(MISSILE|SAM LOCK)$/.test(st.w)), JSON.stringify(st));
   await page.screenshot({ path: `${OUT}/danger_hud.png` });   // (debug camera: HUD text over the side view)
 
   // detonation sequence: the page pauses itself right when blast.now - t0 crosses each mark
-  const marks = [['flash', 0.12], ['whiteout', 0.3], ['dome', 0.75], ['dome_late', 1.3], ['mushroom_3s', 3], ['mushroom_10s', 10], ['mushroom_20s', 20]];
+  const marks = [['flash', 0.12], ['whiteout', 0.3], ['dome', 0.75], ['dome_late', 1.3], ['mushroom_3s', 3], ['mushroom_10s', 10], ['mushroom_20s', 20], ['mushroom_40s', 40]];
   await G(marks => {
     const T = window.__tj; window.__marks = marks.map(m => m[1]); window.__hit = -1;
     const f = () => {
@@ -172,15 +179,19 @@ try {
     };
     requestAnimationFrame(f);
   }, marks);
-  const wo = {};
+  const wo = {}; let st10 = null;
   for (const [name, t] of marks) {
-    await page.waitForFunction(() => window.__tj.game.paused, { timeout: 40000, polling: 'raf' });
+    await page.waitForFunction(() => window.__tj.game.paused, { timeout: 60000, polling: 'raf' });
     await frames(2);
     const info = await G(() => ({ at: +window.__hit.toFixed(2), flash: window.__tj.post.flash.gain, veil: window.__tj.post.flash.veil, st: window.__tj.blast.stats() }));
     wo[name] = info;
     if (t >= 3) ms['faeb' + t] = await renderMs();
     await page.screenshot({ path: `${OUT}/faeb_${name}.png` });
     console.log(`  shot ${name} at +${info.at}s  exposure gain ${info.flash.toFixed(2)} veil ${info.veil.toFixed(2)}  puffs fast ${info.st.fast} slow ${info.st.slow} dome ${info.st.dome}`);
+    if (name === 'mushroom_10s') {   // shock long past the jet: record its state, then climb away (no terrain in the next 30 s)
+      st10 = await G(() => ({ danger: window.__tj.bombs.faeb.danger, alive: window.__tj.plane.alive }));
+      await G(() => { const p = window.__tj.plane; p.pos.y += 2500; });
+    }
     if (name === 'dome') {   // kills + shock checks (sim frozen)
       const r = await G(() => {
         const F = window.__faeb, FA = window.__tj.bombs.FAEB;
@@ -192,17 +203,18 @@ try {
         return { rows, kills, feed: window.__tj.combat.feed.map(e => e.text).slice(-3), cap: window.__tj.radioCaption?.text };
       });
       const inside = r.rows.filter(x => x.inside), outside = r.rows.filter(x => !x.inside);
-      ok('units inside 450 m destroyed', inside.length > 0 && inside.every(x => x.dead), JSON.stringify(inside));
-      ok('units outside 450 m untouched', outside.length > 0 && outside.every(x => !x.dead), JSON.stringify(outside.slice(0, 8)));
+      ok('units inside 1.3 km destroyed', inside.length > 0 && inside.every(x => x.dead), JSON.stringify(inside));
+      ok('units outside 1.3 km untouched (incl. ground units just outside)', outside.some(x => x.d < 2500) && outside.every(x => !x.dead), JSON.stringify(outside.slice(0, 8)));
       ok("kill events by: 'faeb' = units inside; feed / caption 'FAEB — Volltreffer'", r.kills === inside.length && r.feed.some(t => /FAEB/.test(t)) && /FAEB — Volltreffer/.test(r.cap || ''), JSON.stringify({ kills: r.kills, feed: r.feed, cap: r.cap }));
     }
     await G(() => { window.__tj.game.paused = false; });
   }
   ok('whiteout: exposure spike near 0.3 s, gone after the decay', wo.whiteout.flash > 2 && wo.flash.flash > 1.05 && wo.mushroom_3s.flash < 1.05, JSON.stringify({ flash: wo.flash.flash, wo: wo.whiteout.flash, d: wo.dome.flash, m3: wo.mushroom_3s.flash }));
-  ok('dome visible during the first ~1.5 s, mushroom plume lingers at 20 s', wo.dome.st.dome && !wo.mushroom_3s.st.dome && wo.mushroom_20s.st.slow > 60, JSON.stringify({ d: wo.dome.st.dome, slow20: wo.mushroom_20s.st.slow }));
+  ok('dome visible during the first ~8 s (3 km), plume lingers at 20 s and 40 s', wo.dome.st.dome && wo.mushroom_3s.st.dome && !wo.mushroom_10s.st.dome && wo.mushroom_20s.st.slow > 150 && wo.mushroom_40s.st.slow > 100,
+    JSON.stringify({ d: wo.dome.st.dome, d3: wo.mushroom_3s.st.dome, d10: wo.mushroom_10s.st.dome, slow20: wo.mushroom_20s.st.slow, slow40: wo.mushroom_40s.st.slow }));
   const sh = await G(() => window.__faeb.hitShock);
-  ok('shock front reached the jet: heavy shake + buffet, no damage at ~450+ m', !!sh && sh.dist < 900 && sh.jolt > 0.005 && sh.turb > 0.1 && sh.dmg === 0, JSON.stringify(sh));
-  st = await G(() => ({ danger: window.__tj.bombs.faeb.danger, alive: window.__tj.plane.alive }));
+  ok('shock front reached the jet: shake + buffet, no damage beyond 1.1 km', !!sh && sh.dist > 1100 && sh.dist < 2700 && sh.jolt > 0.002 && sh.turb > 0.05 && sh.dmg === 0, JSON.stringify(sh));
+  st = st10;
   ok('BLAST DANGER cleared after the shock passed; jet alive', !st.danger && st.alive, JSON.stringify(st));
 
   // ---- frame time
@@ -210,10 +222,11 @@ try {
   ok('FAEB plume render cost close to a GP explosion (≤ GP + 3 ms at 3 s)', ms.faeb3 <= ms.gp3 + 3, JSON.stringify(ms));
   const hitch = await G(() => { const pre = [...window.__fdPre].sort((a, b) => a - b); return { blastMs: +(window.__faeb.blastMs || 0).toFixed(2), after: window.__fd.map(x => +x.toFixed(1)), preMedian: +pre[pre.length >> 1].toFixed(1), preMax: +pre[pre.length - 1].toFixed(1) }; });
   console.log('first FAEB burst: ctx.blast CPU ms + frame intervals (ms) right after vs before:', JSON.stringify(hitch));
-  ok('no hitch on the first FAEB (frames after the burst < 2.5x the median before, ≤ 50 ms)', Math.max(...hitch.after.slice(0, 6)) < Math.max(50, 2.5 * hitch.preMedian), JSON.stringify(hitch));
+  ok('no hitch on the first FAEB (frames after the burst < 1.6x the median before, ≤ 27 ms)', Math.max(...hitch.after.slice(0, 6)) < Math.max(27, 1.6 * hitch.preMedian), JSON.stringify(hitch));
 
   // ---- refill at LOWI: stop on the runway -> ground service -> 1/1 FAEB again
-  await G(() => { const T = window.__tj; T.blast.cam = null; window.__ev.length = 0; T.spawnPlane('combat'); T.plane.alive = true; T.game.paused = false; });
+  // (the respawn already refills everything: take 300 kg of fuel so the ground service has work, else 'refuel' never comes)
+  await G(() => { window.__noSam = true; const T = window.__tj; T.blast.cam = null; window.__ev.length = 0; T.spawnPlane('combat'); T.plane.alive = true; T.game.paused = false; T.fuel.state.fuel -= 300; });
   await page.waitForFunction(() => window.__ev.some(e => e[0] === 'refuel'), { timeout: 25000, polling: 100 }).catch(() => {});
   await frames(5);
   st = await G(() => { const T = window.__tj; return { refuel: window.__ev.some(e => e[0] === 'refuel'), stock: T.bombs.faebStock, mass: T.plane.mass, stats: document.getElementById('stats').innerText.replace(/\s+/g, ' ') }; });

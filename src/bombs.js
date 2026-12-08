@@ -837,9 +837,9 @@ function detonateFaeb(p, spd = 250) {
   }
   const surf = surfaceAt(ctx, p.x, p.y, p.z, triHeight, _surf);
   blastOrFallback(ctx, p, faebBlastOpts(surf, delay), () => legacyBlastFx(p, 3, dist, delay));
-  // ~120 m scorched, shallow crater; burn area (trees knocked / burnt, fires, building soot from damage.js) out to ~450 m
-  addCrater(p.x, p.z, FAEB.craterD / 2 / 0.375, FAEB.craterDepthK);
-  ctx.damage?.blast?.(p, FAEB.scorchR, 3);
+  // ~380 m crater with a raised rim and a glowing floor (next frame); burn area (trees knocked / burnt, fires, building soot
+  // from damage.js) out to ~800 m (the frame after): spread over 3 frames with the visuals + kills, no single long frame
+  faebLater.push({ p: p.clone(), n: 0 });
   impactEvent(p, false, true);
   // kills: everything enemy on the ground within FAEB.killR (and helicopters below FAEB.heliAgl); civil traffic is never a target
   let kills = 0;
@@ -864,8 +864,18 @@ function detonateFaeb(p, spd = 250) {
   faebEvents.push(e);
   ctx.emit('faebBlast', { pos: p.clone(), kills, dist: e.d });
 }
+const faebLater = [];   // deferred terrain work of a burst: [{p, n}]; n = update ticks since (1 = burst frame, 2 = crater, 3 = scorch)
+function faebTerrain() {
+  for (let i = faebLater.length - 1; i >= 0; i--) {
+    const L = faebLater[i];
+    if (++L.n === 1) continue;   // the burst frame itself (updateFaeb runs after the bombs that detonated)
+    if (L.n === 2) addCrater(L.p.x, L.p.z, FAEB.craterD / 2 / 0.375, FAEB.craterDepthK, FAEB.craterRimK, true);
+    else { ctx.damage?.blast?.(L.p, FAEB.scorchR, 3); faebLater.splice(i, 1); }
+  }
+}
 function updateFaeb(dt) {
   const P = ctx.plane;
+  faebTerrain();
   let danger = false, dd = 1e9, tti = -1;
   // bomb still falling: predicted impact
   for (const b of bombs) {
@@ -904,11 +914,11 @@ function updateFaeb(dt) {
 // the sun (MeshStandardMaterial), so the far wall is bright, the near wall in shade. Bowl vertices lie BELOW the terrain;
 // the vertex shader slides each one along its own view ray up to the ground plane (aPull = how far below the surface
 // it is) -> same pixel on screen, but a depth that passes the terrain's depth test (no terrain carving needed).
-let craterMat;
+let craterMat, faebCraterMat;
 const CR_N = 32;
-function craterBowl(mesh, R, depthK = 1) {
+function craterBowl(mesh, R, depthK = 1, rimK = 1) {
   const g = mesh.geometry, N = g.userData.N, n = N + 1, pos = g.attributes.position.array, pull = g.attributes.aPull.array;
-  const half = g.userData.half, d = 0.28 * R * depthK, h = 0.07 * R * depthK;
+  const half = g.userData.half, d = 0.28 * R * depthK, h = 0.07 * R * depthK * rimK;
   const ph1 = Math.random() * 6.283, ph2 = Math.random() * 6.283, k1 = 3 + (Math.random() * 3 | 0), k2 = 7 + (Math.random() * 4 | 0);
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     const u = (i / N * 2 - 1) * half, v = (j / N * 2 - 1) * half, a = Math.atan2(v, u);
@@ -924,15 +934,33 @@ function craterBowl(mesh, R, depthK = 1) {
   g.attributes.position.needsUpdate = true; g.attributes.aPull.needsUpdate = true;
   g.computeVertexNormals(); g.computeBoundingSphere();
 }
-function addCrater(x, z, half = CRATER_HALF * rnd(0.85, 1.15), depthK = 1) {
+function addCrater(x, z, half = CRATER_HALF * rnd(0.85, 1.15), depthK = 1, rimK = 1, faeb = false) {
   const c = craters[craterIdx]; craterIdx = (craterIdx + 1) % craters.length;
   drape(c.mesh, x, z, half, Math.random() * 6.283, 0.35);
   c.mesh.geometry.userData.half = half;
-  craterBowl(c.mesh, half * 0.375, depthK);   // crater radius = 0.375·half (matches the rim drawn in the texture)
-  c.mesh.visible = true; c.x = x; c.z = z; c.t = 0; c.used = true;
+  craterBowl(c.mesh, half * 0.375, depthK, rimK);   // crater radius = 0.375·half (matches the rim drawn in the texture)
+  c.mesh.material = faeb ? faebCraterMat : craterMat;   // same program (emissive map on both): no compile
+  c.mesh.visible = true; c.x = x; c.z = z; c.t = 0; c.used = true; c.faeb = faeb; c.R = half * 0.375;
+  return c;
 }
-function craterMaterial() {
-  const m = new THREE.MeshStandardMaterial({ map: scorchTexture(true), roughness: 1, metalness: 0, transparent: true, depthWrite: true });
+// FAEB crater floor glow (emissive map, × faebCraterMat.emissive driven by updateCraters): white-orange core, molten blotches
+function craterGlowTexture() {
+  const N = 128, [c, x] = canvas(N), m = N / 2, R = N * 0.19;
+  x.fillStyle = '#000'; x.fillRect(0, 0, N, N);
+  x.globalCompositeOperation = 'lighter';
+  const g = x.createRadialGradient(m, m, 0, m, m, R);
+  g.addColorStop(0, 'rgba(255,236,190,1)'); g.addColorStop(0.35, 'rgba(255,150,60,0.75)'); g.addColorStop(0.75, 'rgba(200,60,15,0.3)'); g.addColorStop(1, 'rgba(0,0,0,0)');
+  x.fillStyle = g; x.fillRect(0, 0, N, N);
+  for (let i = 0; i < 40; i++) {
+    const a = Math.random() * 6.283, r = R * Math.sqrt(Math.random()) * 0.9, px = m + Math.cos(a) * r, py = m + Math.sin(a) * r, rr = rnd(1.5, 5);
+    const h = x.createRadialGradient(px, py, 0, px, py, rr);
+    h.addColorStop(0, 'rgba(255,170,70,0.7)'); h.addColorStop(1, 'rgba(0,0,0,0)');
+    x.fillStyle = h; x.fillRect(px - rr, py - rr, 2 * rr, 2 * rr);
+  }
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+function craterMaterial(map, glow) {
+  const m = new THREE.MeshStandardMaterial({ map, emissiveMap: glow, emissive: 0x000000, roughness: 1, metalness: 0, transparent: true, depthWrite: true });
   m.onBeforeCompile = sh => {
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\nattribute float aPull;')
@@ -949,15 +977,29 @@ function craterMaterial() {
   return m;
 }
 function updateCraters(dt) {
+  let glowT = 1e9;
   for (const c of craters) {
     if (!c.used) continue;
     c.t += dt;
+    if (c.faeb) {   // FAEB: glowing floor (emissive, ~25 s) + embers / heat smoke over the whole bowl
+      glowT = Math.min(glowT, c.t);
+      const R = c.R * 0.6;
+      if (c.t < 30 && Math.random() < dt * 30 * (1 - c.t / 30)) {
+        const a = rnd(0, 6.283), r = R * Math.sqrt(Math.random()), px = c.x + Math.cos(a) * r, pz = c.z + Math.sin(a) * r, y = triHeight(px, pz);
+        emit(px, y + 1, pz, rnd(-2, 2), rnd(3, 8), rnd(-2, 2), rnd(1.2, 2.4), 6, 3, 0.2, 0.08, 0.03, 1, 1, 6, 0.5, 0);
+        emit(px, y + 4, pz, 0, rnd(4, 9), 0, rnd(8, 14), 15, rnd(50, 80), 0.5, 0.47, 0.44, 0.3, 0, 0, 0.3, 0.3);
+      }
+      continue;
+    }
     if (c.t < 14 && Math.random() < dt * 4 * (1 - c.t / 14)) {   // glowing embers + thin smoke from fresh craters
       const y = triHeight(c.x, c.z);
       emit(c.x + rnd(-4, 4), y + 0.5, c.z + rnd(-4, 4), rnd(-1, 1), rnd(1, 3), rnd(-1, 1), rnd(0.8, 1.6), 3, 1.5, 0.2, 0.08, 0.03, 1, 1, 5, 0.5, 0);
       emit(c.x + rnd(-3, 3), y + 1, c.z + rnd(-3, 3), 0, rnd(2, 4), 0, rnd(6, 10), 6, 26, 0.24, 0.23, 0.22, 0.35, 0, 0, 0.3, 0.3);
     }
   }
+  // HDR emissive gain of the newest FAEB crater: white-hot for a few s, a dull red glow until ~25 s (bloom at night)
+  const gI = glowT < 40 ? (4.5 * Math.exp(-glowT / 3.5) + 1.1 * Math.max(0, 1 - glowT / 25)) * (1 + 0.8 * night()) : 0;
+  if (faebCraterMat) faebCraterMat.emissive.setRGB(1, 0.45 + 0.25 * Math.exp(-glowT / 3), 0.14).multiplyScalar(gI);
 }
 
 // =====================================================================
@@ -1419,7 +1461,7 @@ function attachRails() {
 }
 function resetAll(mode) {
   stock = MAX_BOMBS; reloadT = 0; dropCd = 0; side = 0; autoT = -1; autoDone = false;
-  faebStock = FAEB.max; faebEvents.length = 0; faebState.danger = false; faebState.tti = -1; faebState.last = null; faebState.hits = 0;
+  faebStock = FAEB.max; faebEvents.length = 0; faebLater.length = 0; faebState.danger = false; faebState.tti = -1; faebState.last = null; faebState.hits = 0;
   for (const b of bombs) { b.alive = false; b.g.visible = false; }
   for (const s of subs) { s.alive = false; s.m.visible = false; } clusters.length = 0;
   for (const c of craters) { c.used = false; c.mesh.visible = false; }
@@ -1446,7 +1488,7 @@ export async function init() {
     const m = new THREE.Mesh(ringGeo, new THREE.MeshBasicMaterial({ map: ringTex, color: 0xd8cbb4, transparent: true, depthWrite: false }));
     m.visible = false; m.renderOrder = 4; fxGroup.add(m); rings.push({ m, t: 0, size: 1, max: 1 });
   }
-  craterMat = craterMaterial();
+  { const map = scorchTexture(true), glow = craterGlowTexture(); craterMat = craterMaterial(map, glow); faebCraterMat = craterMaterial(map, glow); }
   scorchMat = new THREE.MeshBasicMaterial({ map: scorchTexture(false), transparent: true, depthWrite: false });
   for (let i = 0; i < MAX_CRATERS; i++) {
     const cg = decalGeometry(CR_N); cg.setAttribute('aPull', new THREE.BufferAttribute(new Float32Array((CR_N + 1) ** 2), 1).setUsage(THREE.DynamicDrawUsage));

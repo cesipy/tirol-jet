@@ -9,8 +9,9 @@
 //     pos   {x,y,z} detonation point (ground / roof / water surface)
 //     opt.energy  1 = Mk-82 class (default he/guided 1, cluster 0.15 per bomblet, practice 0.05); 2-4 = heavy (mushroom cap)
 //     opt.kind    'he' (default) | 'guided' (delayed fuse: more dirt, less fire) | 'cluster' | 'practice'
-//                 | 'faeb' (fuel-air bomb, energy FAEB.energy: whiteout through ctx.post.flash, 700 m shock dome, terrain-
-//                   following dust ring, towering fireball + mushroom plume ~25 s; shock timing from faeb.js shockArrival)
+//                 | 'faeb' (fuel-air bomb, energy FAEB.energy: whiteout through ctx.post.flash, warm terrain / building flash
+//                   (sky.js atmBlast uniform), ~600 m fireball, 3 km shock dome, 2.1 km terrain-following dust ring, ~2.5 km
+//                   white-grey thermal plume with a glowing core + condensation rings (~60 s); sizes in faeb.js FAEB)
 //     opt.onWater bool (default: ctx.water.isWater + height test)   opt.onRoof bool (no earth fountain, roof debris)
 //     opt.normal  {x,y,z} surface normal (default: from the terrain) - tilts the ejecta cone
 //     opt.delay   sound delay the caller got from ctx.audio.at (default distance / 340 m/s)
@@ -581,8 +582,8 @@ function blast(pos, opt = {}) {
   if (isF) {
     faeb(x, y, z, gY, E, onWater, onRoof, dist, nf);
     // camera: heavy shake + FOV punch when the shock front arrives (the jet itself gets its buffet from bombs.js / flight.js)
-    const range = 4000;
-    if (dist < range) addShake(delay, 5 * (1 - dist / range) ** 2 + (dist < 900 ? 3 * (1 - dist / 900) : 0), dist < 1500 ? 0.08 * (1 - dist / 1500) : 0);
+    const range = FAEB.effectR, inner = FAEB.dmgR;
+    if (dist < range) addShake(delay, 5.5 * (1 - dist / range) ** 1.5 + (dist < inner ? 3 * (1 - dist / inner) : 0), dist < 1500 ? 0.08 * (1 - dist / 1500) : 0);
     return delay;
   }
 
@@ -723,7 +724,7 @@ function heavy(x, y, z, gY, E, kind, onWater, onRoof, dist, nf) {
   if (!onWater) addColumn('smoke', x, y, z, rnd(65, 110) * Math.min(1.3, 0.75 + 0.25 * ek), 16 * k3, 2.8 * Math.min(2, ek), 0.12, 0.115, 0.11);
 }
 
-// ---- FAEB (fuel-air explosive, faeb.js): whiteout, shock dome + dust ring, wide fireball, towering mushroom plume (~25 s)
+// ---- FAEB (fuel-air explosive, faeb.js): whiteout + terrain flash, shock dome + dust ring, ~400 m fireball, ~1.7 km plume (~55 s)
 function viewFactor(x, y, z) {   // 1 = centre of the screen .. 0 = off screen / behind
   const cam = ctx.camera;
   _v4.set(x, y, z, 1).applyMatrix4(cam.matrixWorldInverse).applyMatrix4(cam.projectionMatrix);
@@ -731,83 +732,105 @@ function viewFactor(x, y, z) {   // 1 = centre of the screen .. 0 = off screen /
   return 1 - smooth(0.3, 1.4, Math.max(Math.abs(_v4.x / _v4.w), Math.abs(_v4.y / _v4.w)));
 }
 function faeb(x, y, z, gY, E, onWater, onRoof, dist, nf) {
-  const F = FAST, S = SLOW;
-  // --- flash: blinding core + huge warm glare, long-burning scene light, lens flare, whiteout through the post pipeline
-  flash(x, y + 35, z, 620 * (1 + 0.4 * nf), 0.5, 14 * (1 + 0.8 * nf), 0.7);
-  flash(x, y + 80, z, 1900 * (1 + 0.3 * nf), 1.6, 2.4 * (1 + 1.0 * nf), 0.35);
-  lightPos.set(x, y + 60, z); lightT = 0; lightI0 = 6e5 * E * (0.35 + 1.65 * nf); lightTail = 0.3; lightTailT = 3.5; lightEnd = 12;
-  startLens(x, y + 40, z, E, dist, nf);
-  _b.set(x, y + 40, z);
-  WO.on = true; WO.t = 0; WO.peak = flashPeak(dist, viewFactor(x, y + 40, z), terrainOccluded(_b));
-  // --- ground disc (shock ring, light pool, dust skirt) sized for the dome, the dome itself, the dust ring emitter
+  const F = FAST, S = SLOW, Rf = FAEB.fireR, k = Rf / 400;   // k: puff / flash size scale (tuned at fireR 400)
+  const nk = c => Math.round(c / k ** 1.5);   // bigger puffs -> fewer of them (same overdraw budget)
+  // --- flash: blinding core + huge warm glare, long-burning scene light, lens flare, whiteout through the post pipeline,
+  // warm flash on terrain / buildings through the shared atmBlast uniform (no extra scene light: no program rebuild)
+  flash(x, y + 60 * k, z, 1100 * k * (1 + 0.4 * nf), 0.6, 16 * (1 + 0.8 * nf), 0.7);
+  flash(x, y + 150 * k, z, 3400 * k * (1 + 0.3 * nf), 1.8, 2.6 * (1 + 1.0 * nf), 0.35);
+  lightPos.set(x, y + 120, z); lightT = 0; lightI0 = 6e5 * E * (0.35 + 1.65 * nf); lightTail = 0.3; lightTailT = 3.5; lightEnd = 12;
+  startLens(x, y + 80, z, E, dist, nf);
+  Object.assign(GLOW, { on: true, t: 0, x, y: y + 0.35 * Rf, z, r: 900 * k });
+  _b.set(x, y + 80, z);
+  WO.on = true; WO.t = 0; WO.peak = flashPeak(dist, viewFactor(x, y + 80, z), terrainOccluded(_b));
+  // --- ground disc (shock ring, light pool, dust skirt) out to the dust ring, the dome itself, the dust ring emitter
   const D = discs.find(d => !d.on) || discs.reduce((a, b) => (a.t > b.t ? a : b));
-  const R = FAEB.domeR * 1.08;
+  const R = FAEB.ringR * 1.1;
   drapeDisc(D, x, gY, z, R, onWater ? gY + 0.4 : null);
-  Object.assign(D, { on: true, t: 0, E, R, water: onWater ? 1 : 0, life: 2.8, faeb: true });
+  Object.assign(D, { on: true, t: 0, E, R, water: onWater ? 1 : 0, life: shockArrival(FAEB.ringR) + 0.6, faeb: true });
   D.m.visible = true;
   DM.on = true; DM.t = 0; dome.position.set(x, gY - 3, z); dome.scale.setScalar(1); dome.visible = true;
   dome.material.uniforms.uA.value = 0;
   Object.assign(RING, { on: !onWater, t: 0, x, y: gY, z, acc: 0 });
-  // --- fireball: the burning fuel-air cloud, wide and low, white-hot -> orange -> dark smoke
-  const Rf = 115;
-  for (let i = 0; i < 110; i++) {
+  // --- fireball (~Rf): a white-hot core (HDR, short) inside the burning fuel-air cloud (white-yellow -> orange -> lit grey smoke)
+  for (let i = 0, n = nk(40); i < n; i++) {
     if (!q()) continue;
-    _a.set(rnd(-1, 1), rnd(0.05, 0.6), rnd(-1, 1)).normalize();
-    const kd = rnd(1.6, 2.6), rr = Rf * rnd(0.2, 1);
-    const dark = rnd(0.07, 0.12);
-    puff(F, x + _a.x * 12, y + 6, z + _a.z * 12, _a.x * rr * kd, _a.y * rr * kd + rnd(4, 14), _a.z * rr * kd, rnd(0, 0.06), rnd(9, 15), 45, rnd(90, 150),
-      dark, dark * 0.94, dark * 0.88, 0.95, kd, rnd(1, 2.2), rnd(1.4, 2.1), rnd(1.8, 3.2), 0, 1);
+    _a.set(rnd(-1, 1), rnd(0.1, 0.8), rnd(-1, 1)).normalize();
+    const kd = rnd(2, 3), rr = Rf * rnd(0.05, 0.45), l = rnd(0.5, 0.6);
+    puff(F, x, y + 20, z, _a.x * rr * kd, _a.y * rr * kd * 0.8 + rnd(10, 25), _a.z * rr * kd, rnd(0, 0.05), rnd(5, 8), 80 * k, rnd(230, 320) * k,
+      l, l * 0.96, l * 0.9, 0.95, kd, rnd(2, 4), rnd(2.6, 3.4), rnd(1.4, 2.4), 0, 0.6);
   }
-  // --- mushroom: cap (torus + filled top) and stem rise on the same exponential profile (H0·(1 − e^(−k t)) + ½·acc·t²),
-  // so the stem stays attached to the cap; long-lived -> SLOW pool. Glowing for the first seconds (bloom), then lit smoke.
-  const H0 = 520, kc = 0.2, rc = 230;
-  const nCap = 200;
+  for (let i = 0, n = nk(140); i < n; i++) {
+    if (!q()) continue;
+    _a.set(rnd(-1, 1), rnd(0.05, 0.7), rnd(-1, 1)).normalize();
+    const kd = rnd(1.6, 2.6), rr = Rf * rnd(0.3, 0.85), l = rnd(0.4, 0.52);
+    puff(F, x + _a.x * 20, y + 8, z + _a.z * 20, _a.x * rr * kd, _a.y * rr * kd + rnd(6, 18), _a.z * rr * kd, rnd(0, 0.08), rnd(10, 16), 60 * k, rnd(180, 260) * k,
+      l, l * 0.96, l * 0.9, 0.95, kd, rnd(1, 2.5), rnd(1.6, 2.4), rnd(2.5, 4), 0, 1);
+  }
+  // --- thermal plume: cap (torus + filled top) and stem rise on the same exponential profile H·(1 − e^(−k t)) + ½·acc·t², so
+  // the stem stays attached to the cap; cap top ≈ FAEB.plumeH at the end, cap ≈ FAEB.capW wide; long-lived -> SLOW pool.
+  // Bright lit white-grey outside, a warm orange-red glowing core for the first ~10 s (inner puffs keep their heat longer).
+  const life = FAEB.plumeLife, kc = 0.16, accC = 0.2;
+  const H0 = FAEB.plumeH - 150 * k - 0.5 * accC * life * life;   // cap centre ≈ plumeH − ½ puff at the end of its life
+  const rc = FAEB.capW / 2 - 140 * k;
+  const nCap = nk(260);
   for (let i = 0; i < nCap; i++) {
     if (!q()) continue;
     const inner = i % 4 === 0, a = (i / nCap) * 6.283 + rnd(-0.15, 0.15);
-    const tr = inner ? rc * rnd(0, 0.5) : rc * rnd(0.5, 1.1), dy = inner ? rnd(0.03, 0.14) * H0 : rnd(-0.09, 0.06) * H0;
-    const dark = rnd(0.15, 0.24);
-    puff(S, x + Math.cos(a) * 25, y + 15, z + Math.sin(a) * 25, Math.cos(a) * tr * kc, (H0 + dy) * kc, Math.sin(a) * tr * kc, rnd(0.05, 0.4), rnd(34, 44),
-      rnd(70, 100), rnd(180, 260), dark, dark * 0.9, dark * 0.8, 0.92, kc, rnd(0.35, 0.6), rnd(1.2, 1.8), rnd(4, 7), 0, rnd(1.8, 2.5), rnd(-0.15, 0.15));
+    const tr = inner ? rc * rnd(0, 0.5) : rc * rnd(0.55, 1.05), dy = inner ? rnd(0.02, 0.1) * H0 : rnd(-0.07, 0.05) * H0;
+    const l = inner ? rnd(0.5, 0.62) : rnd(0.62, 0.78), heat = inner ? rnd(0.8, 1.2) : rnd(0.5, 0.9), coolT = inner ? rnd(9, 14) : rnd(3, 5);
+    puff(S, x + Math.cos(a) * 30, y + 20, z + Math.sin(a) * 30, Math.cos(a) * tr * kc, (H0 + dy) * kc, Math.sin(a) * tr * kc, rnd(0.05, 0.4), life * rnd(0.92, 1.05),
+      rnd(80, 120) * k, rnd(220, 300) * k, l, l * 0.985, l * 0.965, 0.92, kc, accC * rnd(0.85, 1.15), heat, coolT, 0, rnd(1.4, 2), rnd(-0.15, 0.15));
   }
-  const nStem = 110;
+  const nStem = nk(190);
   for (let i = 0; i < nStem; i++) {
     if (!q()) continue;
-    const f = 0.02 + 0.84 * i / (nStem - 1), l = 0.3 - 0.16 * f + rnd(-0.03, 0.03);   // dusty at the foot, darker up the stem
-    puff(S, x + rnd(-8, 8), y + 8, z + rnd(-8, 8), rnd(-3, 3), H0 * f * kc, rnd(-3, 3), rnd(0.05, 0.3), rnd(28, 36), 35, rnd(90, 140) * (0.7 + 0.5 * f),
-      l, l * 0.92, l * 0.82, 0.9, kc, 0.5 * f, f < 0.4 ? 1.0 : 0.6, rnd(2.5, 4.5), 0, 0.9 + 1.3 * f);
+    const f = 0.02 + 0.84 * i / (nStem - 1), l = 0.48 + 0.16 * f + rnd(-0.03, 0.03);   // dusty at the foot, lighter grey up the stem
+    const sa = rnd(0, 6.283), so = rnd(0, 60) * k * (1 - 0.5 * f);   // ~(250-350)·k m thick column (wider foot)
+    puff(S, x + Math.cos(sa) * so, y + 10, z + Math.sin(sa) * so, Math.cos(sa) * so * kc, H0 * f * kc, Math.sin(sa) * so * kc, rnd(0.05, 0.3), life * rnd(0.8, 0.95), 60 * k, rnd(240, 340) * k * (0.75 + 0.35 * f),
+      l, l * (0.93 + 0.05 * f), l * (0.84 + 0.12 * f), 0.9, kc, accC * f, f < 0.4 ? 1.0 : 0.6, rnd(2.5, 4.5), 0, 0.9 + 1.1 * f);
   }
-  // --- base surge: dust rolling out along the ground behind the shock
-  if (!onWater) for (let i = 0; i < 100; i++) {
+  // --- condensation rings: two thin white collars around the rising column (humid air lifted into the low-pressure wake)
+  // (dense ring of wide, faint puffs: reads as a soft band, not a string of beads; not quality-thinned: few puffs)
+  for (const [fH, rk, dl] of [[0.55, 1.15, 0.6], [0.78, 1.0, 1.4]]) {
+    const n = 72;
+    for (let i = 0; i < n; i++) {
+      const a = i / n * 6.283 + rnd(-0.03, 0.03), r = rc * rk * rnd(0.97, 1.03), ca = Math.cos(a), sa = Math.sin(a);
+      puff(S, x + ca * 30, y + 20, z + sa * 30, ca * r * kc, H0 * fH * kc + rnd(-1, 1), sa * r * kc, dl + rnd(0, 0.15), rnd(14, 20), 40 * k, rnd(120, 160) * k,
+        0.95, 0.97, 1.0, 0.15, kc, accC * fH, 0, 0, 0, 0.9 + 1.1 * fH, rnd(-0.05, 0.05));
+    }
+  }
+  // --- base surge: dust rolling out along the ground behind the shock (~(500-850)·k m)
+  if (!onWater) for (let i = 0, n = nk(140); i < n; i++) {
     if (!q()) continue;
-    const a = i / 100 * 6.283 + rnd(-0.05, 0.05), sp = rnd(70, 130), l = rnd(0.4, 0.52);
-    puff(F, x, y + 4, z, Math.cos(a) * sp, rnd(1, 8), Math.sin(a) * sp, rnd(0.05, 0.35), rnd(12, 18), 20, rnd(70, 120), l, l * 0.92, l * 0.78, 0.55, 1.2, 0.1, 0, 0, 0, 1);
+    const a = i / n * 6.283 + rnd(-0.05, 0.05), sp = rnd(220, 380) * k, l = rnd(0.5, 0.62);
+    puff(F, x, y + 6, z, Math.cos(a) * sp, rnd(1, 10), Math.sin(a) * sp, rnd(0.05, 0.4), rnd(14, 22), 40 * k, rnd(140, 220) * k, l, l * 0.93, l * 0.82, 0.5, 0.45, 0.1, 0, 0, 0, 1);
   }
   // --- sparks / embers
-  for (let i = 0; i < 90; i++) {
+  for (let i = 0; i < 110; i++) {
     if (!q()) continue;
     _a.set(rnd(-1, 1), rnd(0.15, 1.3), rnd(-1, 1)).normalize();
-    const sp = rnd(80, 240);
-    puff(F, x, y + 4, z, _a.x * sp, _a.y * sp, _a.z * sp, rnd(0, 0.08), rnd(1.5, 3.5), 0.7, 0.35, 0.25, 0.1, 0.04, 1, 0.4, -9.8, 1.8, rnd(1.5, 3), 0.03, 0.2);
+    const sp = rnd(100, 300);
+    puff(F, x, y + 6, z, _a.x * sp, _a.y * sp, _a.z * sp, rnd(0, 0.08), rnd(1.5, 3.5), 0.9, 0.45, 0.25, 0.1, 0.04, 1, 0.4, -9.8, 1.8, rnd(1.5, 3), 0.03, 0.2);
   }
-  // --- debris + burning spots
+  // --- debris + burning spots around the crater rim
   if (!onWater) {
     for (let i = 0; i < Math.round(40 * (0.5 + 0.5 * partQ)); i++) {
       _a.set(rnd(-0.7, 0.7), 1, rnd(-0.7, 0.7)).normalize(); _a.lerp(_n, 0.3).normalize();
-      const sp = rnd(40, 120), l = rnd(0.12, 0.28);
-      throwChunk(false, x + rnd(-20, 20), y + 2, z + rnd(-20, 20), _a.x * sp, _a.y * sp, _a.z * sp, rnd(0.4, 1.6), l * 1.1, l, l * 0.82, i % 4 === 0);
+      const sp = rnd(40, 140), l = rnd(0.12, 0.28);
+      throwChunk(false, x + rnd(-40, 40), y + 2, z + rnd(-40, 40), _a.x * sp, _a.y * sp, _a.z * sp, rnd(0.4, 1.6), l * 1.1, l, l * 0.82, i % 4 === 0);
     }
     for (let i = 0; i < 14; i++) {
       _a.set(rnd(-1, 1), rnd(0.5, 1.4), rnd(-1, 1)).normalize();
-      const sp = rnd(40, 100);
+      const sp = rnd(40, 110);
       throwChunk(true, x, y + 3, z, _a.x * sp, _a.y * sp, _a.z * sp, rnd(0.5, 1.1), 0, 0, 0, true);
     }
-    for (let i = 0; i < 8; i++) {
-      const a = rnd(0, 6.283), r = rnd(15, 90), px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r;
-      addSpot(px, triHeight(px, pz), pz, rnd(30, 60), rnd(1.2, 2));
+    for (let i = 0; i < 12; i++) {
+      const a = rnd(0, 6.283), r = rnd(30, 0.55 * FAEB.craterD), px = x + Math.cos(a) * r, pz = z + Math.sin(a) * r;
+      addSpot(px, triHeight(px, pz), pz, rnd(30, 60), rnd(1.4, 2.4));
     }
-    addColumn('smoke', x, gY, z, 100, 38, 4.5, 0.11, 0.105, 0.1);
-  } else addColumn('steam', x, y, z, 30, 40, 2, 0.85, 0.87, 0.9, 0.5);
+    addColumn('smoke', x, gY, z, 100, 60, 5, 0.3, 0.29, 0.28);
+  } else addColumn('steam', x, y, z, 30, 60, 2, 0.85, 0.87, 0.9, 0.5);
 }
 function updateDome(dt) {
   if (!DM.on) return;
@@ -823,16 +846,29 @@ function updateRing(dt) {
   if (!RING.on) return;
   RING.t += dt;
   const R = shockRadius(RING.t);
-  if (R > FAEB.domeR * 1.05) { RING.on = false; return; }
-  if ((RING.acc += dt) < 0.09 || R < 60) return;
+  if (R > FAEB.ringR) { RING.on = false; return; }
+  if ((RING.acc += dt) < 0.14 || R < 80) return;
   RING.acc = 0;
-  const n = Math.round(clamp(R / 12, 10, 44)), ph = rnd(0, 6.283);
+  const n = Math.round(clamp(R / 25, 12, 80)), ph = rnd(0, 6.283), sk = (0.7 + 0.6 * R / FAEB.ringR) * FAEB.ringR / 1400;
   for (let i = 0; i < n; i++) {
     if (!q()) continue;
     const a = ph + i / n * 6.283 + rnd(-0.05, 0.05), ca = Math.cos(a), sa = Math.sin(a), px = RING.x + ca * R, pz = RING.z + sa * R;
-    const gy = triHeight(px, pz), l = rnd(0.42, 0.56), sp = rnd(18, 35);
-    puff(FAST, px, gy + rnd(3, 8), pz, ca * sp, rnd(2, 6), sa * sp, 0, rnd(6, 10), 14, rnd(45, 75), l, l * 0.92, l * 0.78, 0.5, 0.9, 0.12, 0, 0, 0, 1);
+    const gy = triHeight(px, pz), l = rnd(0.48, 0.6), sp = rnd(25, 50);
+    puff(FAST, px, gy + rnd(4, 10), pz, ca * sp, rnd(2, 7), sa * sp, 0, rnd(7, 11), 20, rnd(60, 100) * sk, l, l * 0.93, l * 0.8, 0.5, 0.9, 0.12, 0, 0, 0, 1);
   }
+}
+// warm flash on terrain / buildings (sky.js atmBlast / atmBlastCol, read by the terrain, photo-mesh and building shaders):
+// ~0.15 s rise, ~1 s decay of the flash, then a faint fireball glow for a few s; atmBlastCol = 0 when off (shader early-out)
+const GLOW = { on: false, t: 0, x: 0, y: 0, z: 0, r: 900 };
+function updateGlow(dt) {
+  if (!GLOW.on) return;
+  GLOW.t += dt;
+  const t = GLOW.t, U = ATM_UNIFORMS, nf = night();
+  if (t > 8) { GLOW.on = false; U.atmBlastCol.value.set(0, 0, 0); return; }
+  const I = (t < 0.15 ? t / 0.15 : Math.exp(-(t - 0.15) / 0.9)) * 6 + 0.5 * Math.exp(-t / 2.5) * (1 - smooth(6, 8, t));
+  const w = Math.exp(-t * 3);   // white-yellow at the peak -> orange
+  U.atmBlast.value.set(GLOW.x, GLOW.y, GLOW.z, GLOW.r);
+  U.atmBlastCol.value.set(1, 0.62 + 0.3 * w, 0.3 + 0.45 * w).multiplyScalar(I * (1 + 1.5 * nf));
 }
 // whiteout: exposure gain + veil in the final post pass (ctx.post.flash), auto exposure held until the flash has decayed
 function updateWhiteout(dt) {
@@ -1039,7 +1075,7 @@ function updateDiscs(dt) {
     U.uDust.value = (D.water ? 0.2 : 1) * ringFade;
     U.uRip.value = D.water ? 0 : 0.09 * ringFade;
     U.uFlash.value = (5 * Math.exp(-t * 16) + 1.2 * Math.exp(-t * 3) * (0.8 + 0.2 * Math.sin(t * 40))) * (0.4 + 2.6 * night()) * ek;
-    U.uLR.value = (D.faeb ? 200 : 45 * Math.cbrt(D.E)) * (1 + 0.6 * night());
+    U.uLR.value = (D.faeb ? 420 : 45 * Math.cbrt(D.E)) * (1 + 0.6 * night());
     U.uFoam.value = D.water ? Math.min(1, t * 6) * (1 - k) ** 0.7 : 0;
     U.uWater.value = D.water;
   }
@@ -1109,6 +1145,7 @@ function reset() {
   for (const [S, im] of [[rockS, rocks], [hotS, hots]]) { S.forEach((d, i) => { d.on = false; im.setMatrixAt(i, _m.makeScale(0, 0, 0)); }); im.instanceMatrix.needsUpdate = true; im.count = 0; }
   lightT = 99; light.intensity = 0; lightEnd = 3; lensI0 = 0; lens.visible = false;
   DM.on = false; dome.visible = false; RING.on = false;
+  if (GLOW.on) { GLOW.on = false; ATM_UNIFORMS.atmBlastCol.value.set(0, 0, 0); }
   if (WO.on) { WO.on = false; const P = ctx.post?.flash; if (P) { P.gain = 1; P.veil = 0; P.hold = 0; } }
 }
 function stats() {
@@ -1222,6 +1259,7 @@ function step(sdt) {
   updateDome(sdt);
   updateRing(sdt);
   updateWhiteout(sdt);
+  updateGlow(sdt);
   updateFlashes(sdt);
   updateLight(sdt);
   updateLens(sdt);

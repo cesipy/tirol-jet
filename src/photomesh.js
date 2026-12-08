@@ -528,7 +528,7 @@ void main() {
   float sv = atmSunVis(vW + vec3(0.0, 10.0, 0.0));
   vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);
   amb += atmHorSun * 0.12 * max(dot(n.xz, normalize(atmSun.xz + 1e-5)), 0.0);
-  vec3 E = amb + atmSunCol * (lam * atmLight.y * sv);
+  vec3 E = amb + atmSunCol * (lam * atmLight.y * sv) + atmBlastLight(vW, n);   // + FAEB flash (blast.js)
   vec3 col = alb * E;
   col = mix(col, uTint * (0.4 + l0), uDebug * 0.35);
   col = atmApply(col, cameraPosition, off);

@@ -52,24 +52,35 @@ test('faeb.js: shock front radius / speed / arrival time', { skip: faErr || unde
   assert.ok(FA.shockArrival(450) < 450 / F.c * 0.85, `450 m in ${FA.shockArrival(450).toFixed(3)} s`);
   assert.ok(Math.abs(FA.shockArrival(5000) - (5000 - F.r0) / F.c) < 1e-3);
   for (const d of [50, 700, 3000]) assert.ok(FA.shockArrival(d) <= d / F.c);
-  // the dome reaches its 700 m in ~1.7 s, the danger radius in ~2.3 s
-  assert.ok(FA.shockArrival(F.domeR) > 1.4 && FA.shockArrival(F.domeR) < 2.0);
-  assert.ok(FA.shockArrival(F.dangerR) > 2.0 && FA.shockArrival(F.dangerR) < 2.6);
+  // the dust ring reaches its 2.1 km in ~5.8 s, the danger radius (2.7 km) in ~7.6 s, the dome its 3 km in ~8.4 s
+  assert.ok(FA.shockArrival(F.ringR) > 5.5 && FA.shockArrival(F.ringR) < 6.1);
+  assert.ok(FA.shockArrival(F.dangerR) > 7.3 && FA.shockArrival(F.dangerR) < 7.9);
+  assert.ok(FA.shockArrival(F.domeR) > 8.1 && FA.shockArrival(F.domeR) < 8.7);
+  assert.ok(F.ringR < F.dangerR && F.dangerR < F.domeR && F.domeR < F.effectR);
 });
 
-test('faeb.js: kill rule (450 m, ground units, helicopters below 300 m AGL only)', { skip: faErr || undefined }, () => {
+test('faeb.js: radii (kill 1.3 km, BLAST DANGER 2.7 km, shock on the jet 3.3 km, airframe damage 1.1 km)', { skip: faErr || undefined }, () => {
+  const F = FA.FAEB;
+  assert.equal(F.killR, 1300); assert.equal(F.dangerR, 2700); assert.equal(F.effectR, 3300); assert.equal(F.dmgR, 1100);
+  assert.equal(F.domeR, 3000); assert.equal(F.ringR, 2100); assert.equal(F.craterD, 500);
+  assert.ok(F.scorchR * 1.5 > 1150 && F.scorchR * 1.5 < 1250, `burn edge ${F.scorchR * 1.5} m (damage.js SCORCH_K 1.5)`);
+  assert.equal(F.fireR, 600); assert.equal(F.plumeH, 2500); assert.equal(F.capW, 1200); assert.equal(F.plumeLife, 60);
+});
+
+test('faeb.js: kill rule (1.3 km, ground units, helicopters below 300 m AGL only)', { skip: faErr || undefined }, () => {
   const c = FA.faebCatches;
-  for (const k of ['vehicle', 'aa', 'sam', 'radar', 'train', 'ground']) { assert.equal(c(k, 449, 0), true, k); assert.equal(c(k, 451, 0), false, k); }
-  assert.equal(c('heli', 300, 120), true); assert.equal(c('heli', 300, 310), false, 'heli above 300 m AGL survives'); assert.equal(c('heli', 460, 50), false);
+  for (const k of ['vehicle', 'aa', 'sam', 'radar', 'train', 'ground']) { assert.equal(c(k, 1299, 0), true, k); assert.equal(c(k, 1301, 0), false, k); }
+  assert.equal(c('heli', 600, 120), true); assert.equal(c('heli', 600, 310), false, 'heli above 300 m AGL survives'); assert.equal(c('heli', 1310, 50), false);
   for (const k of ['fighter', 'ace', 'bomber', 'airliner', undefined]) assert.equal(c(k, 10, 10), false, String(k));
 });
 
 test('faeb.js: shock effect on the jet falls off with distance; damage only close in; whiteout rises ~0.3 s, decays ~1.5 s', { skip: faErr || undefined }, () => {
   const e = FA.shockEffect, F = FA.FAEB;
-  const a = e(100), b = e(450), c = e(900), d = e(F.effectR + 1);
-  assert.ok(a.k > b.k && b.k > c.k && c.k > 0 && d.k === 0);
+  const a = e(100), b = e(1050), c = e(2700), d = e(F.effectR + 1), f = e(3250);
+  assert.ok(a.k > b.k && b.k > c.k && c.k > f.k && f.k > 0 && d.k === 0 && e(F.effectR - 1).k >= 0);
   assert.ok(a.shake > c.shake && a.dv > c.dv && a.turb >= c.turb);
-  assert.ok(a.dmg > 30 && b.dmg === 0 && c.dmg === 0, `dmg ${a.dmg} ${b.dmg}`);
+  assert.ok(c.shake > 0.001 && c.dv > 1, `still felt at 2.7 km: ${JSON.stringify(c)}`);
+  assert.ok(a.dmg > 30 && b.dmg > 0 && b.dmg < 1 && e(1110).dmg === 0 && c.dmg === 0, `dmg ${a.dmg} ${b.dmg}`);
   assert.ok(e(0).dmg <= F.dmgMax && e(0).dmg > 80);
   assert.equal(FA.whiteout(0, 1), 0);
   assert.ok(FA.whiteout(0.15, 1) > 0.3 && FA.whiteout(0.15, 1) < FA.whiteout(0.3, 1));
@@ -116,26 +127,33 @@ test('bombs.js: FAEB CCIP uses the FAEB drag (lands short of a GP from the same 
   bb.setMode('GP');
 });
 
-test('bombs.js: FAEB detonation - kills inside 450 m only, by: faeb, crater ~120 m, blast kind faeb, thunderclap on the shock', { skip }, () => {
+test('bombs.js: FAEB detonation - kills inside 1.3 km only, by: faeb, crater ~500 m (next frames), blast kind faeb, thunderclap on the shock', { skip }, () => {
   const bb = ctx.bombs, ev = [];
   const off = ctx.on('*', (d, n) => ev.push([n, d]));
   const calls = [];
   ctx.blast = (pos, opt) => { calls.push(opt); return opt.delay; };
   ctx.damage = { blast: (p, r, k) => calls.push({ dmg: r, k }) };
-  // two target sites: one 300 m from the burst, one 600 m
+  // two target sites: one 300 m from the burst, one 1.4 km
   const s0 = bb.sites[0], s1 = bb.sites[1];
   for (const s of bb.sites) { s.active = true; s.alive = true; s.hp = 100; }
   const P = V(s0.center.x + 300, GROUND, s0.center.z);
-  s1.center.set(P.x + 600, GROUND, P.z);
+  s1.center.set(P.x + 1400, GROUND, P.z);
   // combat units through the combat.js hook (stub using the same rule)
-  const units = [{ kind: 'vehicle', d: 200, agl: 0 }, { kind: 'aa', d: 440, agl: 0 }, { kind: 'sam', d: 470, agl: 0 }, { kind: 'heli', d: 300, agl: 150 },
-    { kind: 'heli', d: 300, agl: 400 }, { kind: 'fighter', d: 100, agl: 100 }].map(u => ({ ...u, alive: true }));
+  const units = [{ kind: 'vehicle', d: 200, agl: 0 }, { kind: 'aa', d: 1290, agl: 0 }, { kind: 'sam', d: 1320, agl: 0 }, { kind: 'heli', d: 600, agl: 150 },
+    { kind: 'heli', d: 600, agl: 400 }, { kind: 'fighter', d: 100, agl: 100 }].map(u => ({ ...u, alive: true }));
   ctx.combat = { blastKill: (p, R, src, heliAgl) => { let n = 0; for (const u of units) if (u.alive && FA.faebCatches(u.kind, u.d, u.agl, { killR: R, heliAgl })) { u.alive = false; u.by = src; n++; } return n; }, addFeed: t => calls.push({ feed: t }) };
   const used0 = bb.craters.filter(c => c.used).length;
   sounds.length = 0;
   ctx.camera.position.set(P.x + 1500, GROUND + 200, P.z);
+  const used0b = bb.craters.filter(c => c.used).length;
   bb.detonateFaeb(P, 250);
-  assert.equal(s0.alive, false, 'site at 300 m destroyed'); assert.equal(s1.alive, true, 'site at 600 m untouched');
+  assert.equal(s0.alive, false, 'site at 300 m destroyed'); assert.equal(s1.alive, true, 'site at 1.4 km untouched');
+  // crater + scorch are spread over the next frames (no single long frame): none yet, crater on tick 2, scorch on tick 3
+  assert.equal(bb.craters.filter(c => c.used).length, used0b, 'no crater in the burst frame');
+  assert.ok(!calls.some(c => c.dmg), 'no scorch in the burst frame');
+  B.update(1 / 60, 0); assert.equal(bb.craters.filter(c => c.used).length, used0b);
+  B.update(1 / 60, 1 / 60); assert.equal(bb.craters.filter(c => c.used).length, used0b + 1, 'crater on the 2nd tick'); assert.ok(!calls.some(c => c.dmg));
+  B.update(1 / 60, 2 / 60);
   assert.deepEqual(units.map(u => u.alive), [false, false, true, false, true, true]);
   assert.ok(units.filter(u => !u.alive).every(u => u.by === 'faeb'));
   const sd = ev.filter(e => e[0] === 'siteDestroyed');
@@ -153,7 +171,10 @@ test('bombs.js: FAEB detonation - kills inside 450 m only, by: faeb, crater ~120
   const cr = bb.craters.filter(c => c.used);
   assert.equal(cr.length, used0 + 1);
   const last = cr.reduce((a, c) => (c.t <= a.t ? c : a));
-  assert.ok(Math.abs(last.mesh.geometry.userData.half * 0.375 * 2 - FA.FAEB.craterD) < 1, 'crater diameter ~120 m');
+  assert.ok(Math.abs(last.mesh.geometry.userData.half * 0.375 * 2 - FA.FAEB.craterD) < 1, 'crater diameter ~500 m');
+  assert.ok(last.faeb && last.mesh.material !== cr.find(c => !c.faeb)?.mesh.material, 'FAEB crater: own (glowing) material');
+  B.update(1 / 60, 3 / 60);
+  assert.ok(last.mesh.material.emissive.r > 1, `glowing crater floor ${last.mesh.material.emissive.r}`);
   off(); ctx.blast = undefined; ctx.damage = undefined; ctx.combat = undefined;
 });
 
@@ -162,14 +183,14 @@ test('bombs.js: the shock front reaches the jet at shockArrival(d): buffet, impu
   ctx.flightFx = { buffet: (s, t) => jolts.push({ s, t }), impulse: dv => jolts.push({ dv: dv.length() }) };
   ctx.player = { damage: a => dmg.push(a) };
   ctx.warning = undefined;
-  for (const [d, close] of [[700, false], [250, true]]) {
+  for (const [d, close] of [[1500, false], [500, true]]) {
     bb.refill(); bb.faeb.events.length = 0; jolts.length = 0; dmg.length = 0;
     const P = V(0, GROUND, 0);
     ctx.plane.pos.set(d, GROUND, 0);
     bb.detonateFaeb(P, 250);
     const tA = FA.shockArrival(d);
     let t = 0, hitAt = -1, dangerBefore = false;
-    for (let i = 0; i < 60 * 4; i++) {
+    for (let i = 0; i < 60 * 6; i++) {
       B.update(1 / 60, i / 60); t += 1 / 60;
       if (hitAt < 0 && jolts.length) hitAt = t;
       if (hitAt < 0 && bb.faeb.danger) dangerBefore = true;

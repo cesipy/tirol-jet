@@ -65,6 +65,9 @@ export const ATM_UNIFORMS = {
   atmFogSea: { value: new THREE.Vector4(1100, 0, 0, 0) },  // inversion fog sea: top (m), amount 0..1, extinction below the fog base (1/m), unused
   atmDeck: { value: new THREE.Vector4(2000, 2600, 0, 0) }, // overcast deck: base, top (m), fog amount inside, direct-sun loss below it (0..1)
   atmWx: { value: new THREE.Vector4(1300, 0, 0, 0) },      // snow line (m), snow amount 0..1, lightning flash, overcast cloud sheet 0..1
+  // blast light (blast.js FAEB): warm flash on the terrain / buildings without a scene light (no light count change = no
+  // program rebuild): xyz = burst point, w = falloff radius (m); atmBlastCol = HDR colour × intensity (0 = off)
+  atmBlast: { value: new THREE.Vector4(0, 0, 0, 1) }, atmBlastCol: v3(),
   atmShadowTex: { value: null }, atmShadowXf: { value: new THREE.Vector4() },
   atmNoise: { value: null }, atmHeightTex: { value: null },
 };
@@ -78,7 +81,16 @@ export const ATMOS_GLSL = /* glsl */`
 uniform vec3 atmSun, atmSunCol, atmZenith, atmHorSun, atmHorAnti, atmBelt, atmBeta, atmAmbSky, atmAmbGround, atmAlpen, atmHiSun;
 uniform vec4 atmMie, atmParams, atmLight, atmCloud, atmCirrus, atmShadowXf, atmShape, atmFogSea, atmDeck, atmWx;
 uniform sampler2D atmShadowTex, atmNoise, atmHeightTex;
+uniform vec4 atmBlast; uniform vec3 atmBlastCol;
+// warm blast flash reaching world point p (normal n; n = 0: no facing term), inverse-square-ish falloff
+vec3 atmBlastLight(vec3 p, vec3 n) {
+  if (atmBlastCol.r <= 0.0) return vec3(0.0);
+  vec3 d = atmBlast.xyz - p; float r2 = dot(d, d), r = sqrt(r2);
+  float lam = dot(n, n) > 0.0 ? clamp(dot(n, d) / max(r, 1.0) * 0.75 + 0.25, 0.0, 1.0) : 0.6;
+  return atmBlastCol * (lam / (1.0 + r2 / (atmBlast.w * atmBlast.w)));
+}
 #else
+vec3 atmBlastLight(vec3 p, vec3 n) { return vec3(0.0); }
 // fallback for materials that were compiled without the uniforms (default preset, static)
 #define atmSun ${fv(dir0.toArray())}
 #define atmSunCol ${fv(P0.sun.map(c => c * P0.sunI))}

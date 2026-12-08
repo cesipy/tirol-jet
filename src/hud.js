@@ -783,8 +783,19 @@ function drawGlass(w, h, plane, game, camera, world) {
   if (plane.throttle > 0.9) { TA = 2; TF = fnt(900, 13); txt('AFTERBURNER', xs - 4, cy + H + 20, '#FF8A4C'); }
   if (!game.paused) { drawCcipRing(plane, world); drawGunLead(w, h); }
 }
+// first use of a weight / size and of the symbol glyphs (◂ ▸ ⟶ — × ·, font fallback) costs several ms in strokeText /
+// measureText: rasterise them once in the menu (web font loaded), not in the frame of the first kill / radio call (FAEB burst)
+let glyphsWarm = false;
+function warmGlyphs() {
+  glyphsWarm = true;
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const g = c.getContext('2d'), s = 'FAEB ⟶ RADARWAGEN — Volltreffer · Ziele ×4 +600 ◂ ▸ ÄÖÜäöüß 0123456789';
+  g.lineWidth = 3;
+  for (const wt of [700, 800, 900]) for (const px of [15, 16, 17, 18, 20, 22]) { g.font = `${wt} ${px}px ${FONT}`; g.measureText(s); g.strokeText(s, 0, 40); g.fillText(s, 0, 40); }
+}
 export function drawHUD() {
   const w = innerWidth, h = innerHeight, { plane, game, camera, world } = ctx;
+  if (!glyphsWarm && !game.mode && (!document.fonts || document.fonts.status === 'loaded')) warmGlyphs();
   if (hudRatio() !== hudR) resizeHud();   // quality level / devicePixelRatio changed (e.g. window moved to another screen)
   hx.setTransform(hud.width / w, 0, 0, hud.height / h, 0, 0);
   checkCaches(w, h);

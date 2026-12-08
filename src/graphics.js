@@ -190,7 +190,7 @@ ${DETAIL_GLSL}
   if (sv > 0.0 && ndl > -atmLight.x) sv *= tjSunShadow(vW, nGeo);   // x cascaded object shadows (shadows.js), only where the sun reaches
   vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);
   amb += atmHorSun * 0.12 * max(dot(n.xz, normalize(atmSun.xz + 1e-5)), 0.0);   // warm skylight from the sunset side
-  vec3 E = amb + atmSunCol * (lam * atmLight.y * sv);
+  vec3 E = amb + atmSunCol * (lam * atmLight.y * sv) + atmBlastLight(vW, n);   // + FAEB flash (blast.js)
   vec3 col = alb * E;
   col += atmSunCol * (sparkle * sv * step(0.0, ndl));
   // alpenglow: pink-orange on high faces turned to the low sun

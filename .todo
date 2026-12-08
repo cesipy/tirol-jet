@@ -178,7 +178,8 @@ Then: G13 pass routes, Q15/Q16 help + hints, PF1/PF4/PF7, L6 night, G14 SAR, X5 
 - [x] Q18 "Lade Gelände…" streaming indicator — S
 - [ ] Q19 Volume sliders, FOV, HUD text size, colour-blind warnings, consistent German (with T3) — M
 
-- [ ] F26 FAEB polish: mushroom reads small / brownish from 2 km at 10–20 s (scale up, brighter lit cap), one 30 ms frame right after the burst, FAEB vs threats.js SAM sites only unit-tested, audio not listened to — S
+- [x] F26a FAEB scale-up for the Inn valley: ~600 m fireball + warm terrain / building flash (atmBlast uniform), white-grey lit plume to ~2.5 km / 1.2 km cap / ~60 s with glowing core + 2 condensation rings, 3 km dome, 2.1 km dust ring, 500 m glowing crater, ~1.2 km scorch; kill 1.3 km, BLAST DANGER 2.7 km, shock on the jet 3.3 km, damage 1.1 km; burst-frame spike 30 → ~22 ms (crater / scorch on the next ticks, HUD glyphs pre-warmed)
+- [ ] F26b FAEB: remaining ~6 ms in the burst frame (first blastKill wreck FX + kill-feed text), FAEB vs threats.js SAM sites only unit-tested, audio not listened to — S
 
 ## 🏙️ Munich look (user: "Häuser in München sehen fake aus")
 - [ ] M3 Munich facade styles from LoD2 function codes + storeys: Altbau/Gründerzeit, post-war, office glass, church brick; no Tyrolean wood/geraniums north of the core — M (needs: M1)

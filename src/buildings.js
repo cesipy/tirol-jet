@@ -906,6 +906,9 @@ const SHADER_FRAG_MAIN = /* glsl */`
   }
   diffuseColor.rgb = col;
   roughnessFactor = rough;
+#ifdef B_ATMOS
+  emis += col * atmBlastLight(vBW, vec3(0.0));   // FAEB flash (blast.js, shared uniform: no scene light added)
+#endif
   totalEmissiveRadiance += emis;
 }
 `;

@@ -99,7 +99,8 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
 - `postfx.js` (used by graphics.js) – post pipeline: shadows → scene (HDR + depth) → [cloud pass] → AO (half res, log depth,
   depth-aware blur) → dual-filter bloom → log-luma + 1×1 adapted exposure → ONE final pass (AO + bloom + sun flare + grade +
   vignette + exposure × gentle auto exposure + ACES + sRGB + dither) → SMAA / FXAA. `ctx.post` (`configure(q)`, `setSize()`,
-  `uniforms` = final-pass uniforms, `readLum()`). Debug: `?ao=0 ?aa=fxaa|smaa|none ?autoexp=0`.
+  `uniforms` = final-pass uniforms, `readLum()`, `flash {gain, veil, hold}` = whiteout: exposure gain + additive veil (`uFlash`),
+  `hold` 0..1 freezes the auto-exposure adaptation so it cannot cancel the flash; blast.js drives it for the FAEB). Debug: `?ao=0 ?aa=fxaa|smaa|none ?autoexp=0`.
 - `shadows.js` (used by graphics.js) – cascaded sun shadows: 2–3 texel-snapped bounding-sphere cascades in one depth atlas
   (hardware PCF), casters = meshes with `castShadow` (scan 2×/s, own render layers; `userData.shadowLayer = 'trees'` → near
   cascades only; buildings.js far-LOD boxes in the last cascade, refreshed every 2nd frame), drawn with depth-only twins of their
@@ -173,15 +174,17 @@ Existing direct calls (radio captions, kill feed, combat score) stay; new consum
 | `crash` | flight.js `crash()` (every crash path: terrain, buildings, bridges, airliners, shot down) | `{cause (English reason string), mode, ejected, speed, agl}` |
 | `eject` | effects.js eject() | `{speed, alt}` |
 | `damage` | threats.js `ctx.player.damage` · combat.js fallback | `{amount, source, health}` |
-| `kill` | weapons.js balloons · missiles.js drones · combat.js units | `{what: 'balloon'|'drone'|fighter|ace|bomber|heli|vehicle|train|aa|sam|radar, by: 'gun'|'missile'|'bomb'|'wingman'|…, pts?, combat?}` |
+| `kill` | weapons.js balloons · missiles.js drones · combat.js units | `{what: 'balloon'|'drone'|fighter|ace|bomber|heli|vehicle|train|aa|sam|radar, by: 'gun'|'missile'|'bomb'|'faeb'|'wingman'|…, pts?, combat?}` |
 | `siteDestroyed` | bombs.js damageSite (target sites) | `{name, kind, by, left}` (not also a `kill`) |
 | `lock` | missiles.js (seeker lock achieved) | `{what, dist}` |
 | `launch` | missiles.js fire() | `{weapon:'missile', target (kind or null), ots, stock}` |
 | `missileHit` | missiles.js hitTarget (direct or splash, not flares) | `{what, kill}` |
 | `gunFire` | weapons.js, one per round (~16/s while Space is held) | `{}` |
 | `gunHit` | weapons.js cannon round hits a target | `{what, kill}` |
-| `bombDrop` | bombs.js drop() | `{mode: 'GP'|'CLU', stock}` |
-| `bombImpact` | bombs.js detonate() (GP) / burstCluster() (CLU, predicted impact) | `{pos, cluster, miss (m to the nearest live site centre ≤ 2 km, else null), site, hit}` |
+| `bombDrop` | bombs.js drop() | `{mode: 'GP'|'CLU'|'FAEB', stock}` |
+| `bombImpact` | bombs.js detonate() (GP) / burstCluster() (CLU, predicted impact) / detonateFaeb() (emitted before its kills) | `{pos, cluster, faeb, miss (m to the nearest live site centre ≤ 2 km, else null), site, hit}` |
+| `faebBlast` | bombs.js detonateFaeb() | `{pos, kills, dist (m to the jet)}` |
+| `faebShock` | bombs.js updateFaeb(): the shock front (`shockRadius(t)`) reaches the jet | `{dist, k (0..1 strength), dmg, t}` |
 | `ring` | race.js | `{idx, n, name, t}` |
 | `saveImported` | save.js importJSON | `{}` |
 | `bingo` | fuel.js (airborne, fuel ≤ way home to LOWI + reserve) | `{fuel, dist, need}` (kg, m, kg) |
@@ -222,8 +225,8 @@ Logbook entries carry `fuel` (kg burnt in the flight, from `ctx.fuel.total`, cou
 
 ### Fuel, bingo, live mass, ground service (`fuel.js`, optional module) — W4
 `plane.mass` (flight.js state, default `FM.mass` = 16 t without this module) = `FUEL.emptyKg` 11,000 + internal fuel (≤ 4,996 kg) +
-missiles × 120 kg (`ctx.missiles.stock`) + bombs × 230 kg (`ctx.bombs.stock`) + gun rounds × 0.52 kg (150, counted from `gunFire`):
-~18.4 t full, ~13.4 t dry. Fuel flow = `plane.thrust` × TSFC (EJ200: dry 22, reheat 49 g/kN·s, × (1 + 0.5·Mach) for ram drag), ≥ idle
+missiles × 120 kg (`ctx.missiles.stock`) + bombs × 230 kg (`ctx.bombs.stock`) + FAEB × 950 kg (`ctx.bombs.faebStock`) + gun rounds × 0.52 kg (150, counted from `gunFire`):
+~19.4 t full (with the FAEB), ~14.4 t with dry tanks and full stores. Fuel flow = `plane.thrust` × TSFC (EJ200: dry 22, reheat 49 g/kN·s, × (1 + 0.5·Mach) for ram drag), ≥ idle
 0.12 kg/s: at 600 m ~4 min of full reheat, ~21 min at max dry, ~25 min mixed (tests/unit/fuel.test.mjs). Tank dry → `plane.flameout`
 (flight.js: engine target 0, thrust spools to 0, the jet glides). Bingo = 400 kg + straight distance to LOWI × 1.2 / 230 m/s × 1.6 kg/s.
 HUD: FUEL cell (kg · minutes at the smoothed current flow) + BINGO / FUEL LOW / FLAMEOUT annunciators, timed master warnings
@@ -329,7 +332,8 @@ rings on a low-passed look-ahead direction. graphics.js cumulus: full O(n log n)
 | Missile salvo: X/Enter press = 1 missile at once (slot 1 = its target); held > 0.3 s sweeps the 30° cone, one lock per 0.35 s, up to 4 slots (≤ missiles), release ripples one missile per unfired slot 0.15 s apart | `weapons.js` → `ctx.salvo {holding, active, targets[{tg,t}], lockT, queue, max}`; needs `ctx.missiles.{fire(tg, force), inView, inCone, inKeep, canUse, stock}` (missiles.js). `ctx.input.onRelease(fn)` (input.js) | hud.js: numbered red diamonds 1–4 + SALVO slot bar |
 | Over-the-shoulder shot (bandit on your six: X = OTS shot): an air target (drone/fighter/ace/bomber/heli) > 100° off the nose, 0.25–4.5 km, terrain LOS, tracked 0.6 s → OTS RDY; X with no air target in the seeker cone ahead launches a missile that pulls a 60 g thrust-vectored turn (speed held ≤ 300 m/s, TVC only while the motor burns) until the bandit is < 25° off its nose, then PN (TVC limit until burn-out) | `missiles.js` updateRear() / otsReady(); `ctx.missiles.rear {tgt, t, ready}`, `ctx.missiles.otsReady()`; missile `m.ots` / `m.tvc`; weapons.js salvo slot 1 stays empty for an OTS press | missiles.js HUD: ring at the bottom centre with a caret at the bandit's clock position (top-down: 12 = nose, 6 = tail), "BANDIT n O'CLOCK [HIGH/LOW]", range, blinking OTS RDY · X; low double chirp |
 | Missile retargeting: a guided missile that loses its target (killed, decoy gone, overshoot, out of the seeker) picks a new one in its own 35° cone ≤ 4.5 km with line of sight, preferring targets no other missile chases; max 2× per missile | `missiles.js` retarget() | |
-| CCIP impact circle; **N** toggles bombs GP / CLU (cluster: opens 2.4 s before impact, 12–16 bomblets on a 105 m disc, small blasts + craters, one damage.js area blast) | `bombs.js` → `ctx.bombs.ccip {valid, p, t, onTarget, radius, mode}`, `ctx.bombs.mode/setMode/subs` | hud.js: circle draped on the terrain (dashed = CLU); bombs.js: pipper |
+| CCIP impact circle; **N** cycles bombs GP / CLU / FAEB (cluster: opens 2.4 s before impact, 12–16 bomblets on a 105 m disc, small blasts + craters, one damage.js area blast) | `bombs.js` → `ctx.bombs.ccip {valid, p, t, onTarget, radius, mode}`, `ctx.bombs.mode/setMode/subs` | hud.js: circle draped on the terrain (dashed = CLU, dash-dot = FAEB); bombs.js: pipper |
+| FAEB (fuel-air explosive, 1 per sortie, 950 kg, centreline pylon, own drag `dragK` 5.2e-5 in the CCIP / ballistics): kills every ground unit / convoy / train car / SAM / radar / target site and helicopters < 300 m AGL within 450 m (`faebCatches`), `kill`/`siteDestroyed` by `'faeb'`; 120 m crater (depth 0.3), damage.js area blast r 300; HUD "FAEB IMPACT x.x S" + blinking BLAST DANGER (also `ctx.warning`) while the jet is < 900 m from the predicted / actual burst until the shock has passed it; shock arrival = `shockArrival(d)` (`shockRadius(t) = 343·t + 110·(1 − e^{−t/0.12})`): camera shake + turbulence (`ctx.flightFx.buffet`), radial Δv + rate kick (`ctx.flightFx.impulse`), damage `90·(1 − d/400)²` inside 400 m. No in-air reload: LOWI ground service / respawn only | `faeb.js` (pure: `FAEB`, `nextMode`, `shockRadius/Speed/Arrival`, `faebCatches`, `shockEffect`, `whiteout`, `flashPeak`; tests/unit/faeb.test.mjs) · `bombs.js` detonateFaeb()/updateFaeb(), `ctx.bombs.{faebStock, faebMax, faeb {danger, dangerDist, tti, events, last}, FAEB, detonateFaeb}` · `combat.js` `ctx.combat.blastKill(p, R, src, heliAgl)`, `addFeed(text)` | blast.js kind `'faeb'`; audio.js kind `'faeb'` (sub-bass thunderclap + rumble tail, delayed by d / 343 m/s); radio caption + feed "FAEB — Volltreffer". Test: tests/_faeb_check.mjs |
 | Gun lead pipper (target ≤ 1.2 km: missile lock, else nearest ≤ 25° off the nose); exact for the straight-flying rounds | `weapons.js` → `ctx.gunLead {valid, tg, aim, dist, tof, err, hitR, shoot}` | hud.js: pipper + range arc, SHOOT |
 | Cannon impacts: terrain dust + sparks, roof sparks, water splashes (`ctx.water.isWater/levelAt`) | `weapons.js` surface test | effects.js `ctx.fx.impact(pos, surface)` (bombs.js particles) |
 | High G: wing-tip + canard-tip vapour trails; tunnel-vision vignette after ~1 s above 7 g | effects.js trails; vignette state in hud.js | |
@@ -337,13 +341,16 @@ rings on a low-passed look-ahead direction. graphics.js cumulus: full O(n log n)
 | Radio callouts Fox Two / Splash / Missile Warning / Winchester | `ctx.audio.radio(kind)`; table + cooldown gate `RADIO`, `makeRadioGate` in audio/mix.js; triggers in missiles.js (launch, kill, last missile) and threats.js (new inbound) | audio.js: squelch, static, tones through a band-pass + soft-clip chain, SpeechSynthesis (`?novoice` = tones only); `ctx.radioCaption` subtitle (hud.js) |
 
 ### Bomb explosion visuals (`blast.js`)
-`ctx.blast(pos, {energy, kind: 'he'|'guided'|'cluster'|'practice', onWater, onRoof, normal, delay, sound, points|count+radius, spread})`
+`ctx.blast(pos, {energy, kind: 'he'|'guided'|'cluster'|'practice'|'faeb', onWater, onRoof, normal, delay, sound, points|count+radius, spread})`
 → delay (s) until the shock reaches the camera. Visuals only (no damage / craters / scorch: the caller keeps those): HDR flash
 sprites + one always-present PointLight (intensity 0 when idle) + lens dirt / streak overlay, terrain-draped ground disc (light pool,
 shock edge, dust skirt, grass ripples, water foam), condensation shell, fireball → billowing smoke with a mushroom cap for energy > 0.5,
 earth fountain / water column, sparks, instanced ballistic debris (bounce, landing dust, trails, burning spots), 60–110 s smoke
 column drifting with `ctx.wind`; camera shake + FOV punch delayed by distance / 340 m/s (render wrapper, keeps bombs.js' marker).
-Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting + aerial perspective per vertex (sky.js
+FAEB (`kind: 'faeb'`): whiteout through `ctx.post.flash` (~0.3 s rise, ~1.5 s decay, scaled by distance / view angle / terrain
+occlusion, auto exposure held ~3 s), fresnel shock dome (hemisphere, refraction band + schlieren, follows `shockRadius` to 700 m),
+terrain-following dust ring at the front, HDR fireball, lit mushroom cap + stem (34–44 s, wind drift), base surge, long light tail.
+Puffs: two GPU-animated instanced ring buffers (6144 fast / 3072 slow), lighting + aerial perspective per vertex (sky.js
 `ATMOS_GLSL` / `ATM_UNIFORMS`), counts scaled by `quality.particles`. All pools are built hidden in init() → main.js precompile.
 `ctx.blast.reset()`, `.stats()`, `.now`, `.cam = {p, look}` (debug camera).
 
@@ -351,7 +358,8 @@ Puffs: two GPU-animated instanced ring buffers (6144 fast / 2048 slow), lighting
 `hudHooks` fn(hx,w,h) · `miniHooks` fn(mx,toMini) · `resetHooks` fn(mode) · `statHooks` fn()→html ·
 `targets` [{pos,vel,radius,alive,kind,hit(src)}] (civil traffic is never added) · `toScreen(p)`→{x,y,behind,cx,cy,dist} ·
 `render()` (replace for post-processing) · `onResize` [fn] · `warning()`→string · `spawnPlane(mode)` ·
-`showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet`.
+`showMsg(html,secs)` · `crash(reason)` · `fmt(t)` · `orthoTex`, `orthoImg`, `jet` ·
+`flightFx` (flight.js: `buffet(shake, turb)` = decaying camera shake (τ 0.45 s) + extra turbulence (τ 1.2 s), `impulse(dv: Vector3, pitch, yaw, roll)`, `state`).
 `minimap` (hud.js: `range`, `zoom`, `setZoom(i)`, `cycle()`; 8 / 25 / 80 km, key 5 / click, save `settings.minizoom`; hooks keep pixel-sized
 markers, `toMini` follows the range) · `streaming` (hud.js: `pending()` / `sources()` = terrain `world.streamBusy()` + graphics.js
 chunk photos in flight / queued + `ctx.photostream.pending()` (coarsest ring slots missing beyond 2 rows) + Bavarian building tiles

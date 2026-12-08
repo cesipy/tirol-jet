@@ -1,6 +1,6 @@
 // Fuel, bingo, live mass, ground service (refuel + rearm + repair) at LOWI. Optional module (init / update).
 //
-//  · Mass: plane.mass = EMPTY + internal fuel + stores (missiles.js stock, bombs.js stock, gun rounds counted here from the bus
+//  · Mass: plane.mass = EMPTY + internal fuel + stores (missiles.js stock, bombs.js stock + FAEB 950 kg, gun rounds counted here from the bus
 //    'gunFire' events). flight.js uses state.mass (falls back to FM.mass without this module).
 //  · Fuel flow = thrust × TSFC: TSFC from the EJ200 data (dry ~22 g/kN·s, reheat ~49 g/kN·s), rising with Mach (ram drag),
 //    at least the idle flow while the engines run. Full internal fuel at 600 m (tests/unit/fuel.test.mjs): ~4 min of continuous
@@ -19,6 +19,7 @@
 import { ctx, THREE } from './ctx.js';
 import { save } from './save.js';
 import { FM } from './flight.js';
+import { FAEB } from './faeb.js';
 
 const clamp = THREE.MathUtils.clamp;
 // ---------------------------------------------------------------- constants (sources / reasoning in the comments)
@@ -27,6 +28,7 @@ export const FUEL = {
   internalKg: 4996,      // internal fuel ~4,996 kg (manufacturer data; no drop tanks in the game)
   missileKg: 120,        // per missile: game mix of IRIS-T (87 kg), AMRAAM (152 kg), Meteor (190 kg)
   bombKg: 230,           // per bomb: 500-lb class (GBU-12 Paveway II ~227 kg)
+  faebKg: FAEB.massKg,   // the FAEB on the centreline pylon: 950 kg, 2,000-lb class fuel-air bomb (faeb.js)
   gunRounds: 150,        // Mauser BK-27: 150 rounds
   roundKg: 0.52,         // 27×145 mm round ~516 g
   tsfcDry: 22,           // g/(kN·s) ≈ 0.78 lb/(lbf·h): EJ200 at max dry (published 21-23)
@@ -51,7 +53,7 @@ export function fuelFlow(thrustN, engine, mach = 0, abFactor = FM.abFactor) {
   const tsfc = (FUEL.tsfcDry + (FUEL.tsfcAb - FUEL.tsfcDry) * ab) * (1 + FUEL.machK * clamp(mach || 0, 0, 1.6));
   return Math.max(FUEL.idleFlow, Math.max(0, thrustN) / 1000 * tsfc / 1000);
 }
-export const storesKg = ({ missiles = 0, bombs = 0, rounds = 0 } = {}) => missiles * FUEL.missileKg + bombs * FUEL.bombKg + rounds * FUEL.roundKg;
+export const storesKg = ({ missiles = 0, bombs = 0, faeb = 0, rounds = 0 } = {}) => missiles * FUEL.missileKg + bombs * FUEL.bombKg + faeb * FUEL.faebKg + rounds * FUEL.roundKg;
 export const massOf = (fuel, stores) => FUEL.emptyKg + Math.max(0, fuel) + storesKg(stores);
 // fuel (kg) needed to get back to LOWI from dist (m, straight line) and land with the reserve
 export const bingoFuel = dist => FUEL.reserveKg + Math.max(0, dist) * FUEL.routeK / FUEL.cruiseV * FUEL.cruiseFlow;
@@ -70,7 +72,7 @@ const S = { fuel: FUEL.internalKg, rounds: FUEL.gunRounds, flow: 0, total: 0, bi
 let fast = Math.max(1, +new URLSearchParams(globalThis.location?.search || '').get('fuelfast') || 1);
 const setting = () => { const v = save.get('settings.fuel'); return v === 'real' || v === 'unlimited' ? v : (ctx.game.difficulty === 'easy' ? 'unlimited' : 'real'); };
 const limited = () => limitsOn(save.get('settings.fuel'), ctx.game.difficulty, ctx.game.mode, !!ctx.tutorialActive);
-const stores = () => ({ missiles: ctx.missiles?.stock ?? 0, bombs: ctx.bombs?.stock ?? 0, rounds: S.rounds });
+const stores = () => ({ missiles: ctx.missiles?.stock ?? 0, bombs: ctx.bombs?.stock ?? 0, faeb: ctx.bombs?.faebStock ?? 0, rounds: S.rounds });
 const startFuel = mode => (mode === 'landing' ? FUEL.landingFuel : FUEL.internalKg);
 function rwDist(p) {   // horizontal distance to the runway centreline segment (m)
   const R = ctx.world.RUNWAY, dx = R.b.x - R.a.x, dz = R.b.z - R.a.z, L2 = dx * dx + dz * dz;
@@ -85,7 +87,7 @@ function refill(fuel = startFuel(ctx.game.mode)) { S.fuel = fuel; S.rounds = FUE
 // ---------------------------------------------------------------- ground service at LOWI
 function needsService() {
   const m = ctx.missiles, b = ctx.bombs, hp = ctx.player?.health;
-  return S.fuel < FUEL.internalKg - 5 || S.rounds < FUEL.gunRounds || (m && m.stock < m.max) || (b && b.max && b.stock < b.max) || (hp != null && hp < 100);
+  return S.fuel < FUEL.internalKg - 5 || S.rounds < FUEL.gunRounds || (m && m.stock < m.max) || (b && b.max && b.stock < b.max) || (b && b.faebMax && b.faebStock < b.faebMax) || (hp != null && hp < 100);
 }
 function service(dt) {
   const P = ctx.plane;

@@ -364,7 +364,20 @@ export function returnPoint(px, pz, fx, fz, b, inset, ahead, out = { x: 0, z: 0 
 export const headingTo = (from, to) => Math.atan2(to.x - from.x, -(to.z - from.z)) / DEG;
 export const headingOf = v => (Math.atan2(v.x, -v.z) / DEG + 360) % 360;
 
+// External jolts (bombs.js FAEB shock front): extra camera shake (rad, decays ~0.45 s), a turbulence boost added to env.turbulence
+// (decays ~1.2 s) and a one-off velocity / body-rate impulse. ctx.flightFx = { buffet(shake, turb), impulse(dv, p, y, r), state }
+const jolt = { shake: 0, turb: 0 };
+ctx.flightFx = {
+  buffet(shake = 0, turb = 0) { jolt.shake = Math.min(0.08, Math.max(jolt.shake, shake)); jolt.turb = Math.min(1, Math.max(jolt.turb, turb)); },
+  impulse(dv, pitch = 0, yaw = 0, roll = 0) {   // dv: world m/s (Vector3-like); rates rad/s about the body axes
+    if (!plane.alive || plane.onGround) return;
+    if (dv) { plane.vel.x += dv.x; plane.vel.y += dv.y; plane.vel.z += dv.z; }
+    plane.rates.x += pitch; plane.rates.y += yaw; plane._pr = (plane._pr || 0) + roll;
+  },
+  state: jolt,
+};
 function clearState(s) {
+  jolt.shake = jolt.turb = 0;
   s.rates.set(0, 0, 0); s.turb.set(0, 0, 0); s._pr = 0; s.bankHold = NaN; s._agl = 1e9;
   s.ctl.pitch = s.ctl.roll = s.ctl.yaw = 0;
   s.airT = 0; s.landRoll = false; s.stall = false; s.danger = false; s.out = false; s.alive = true; s.doomed = false;
@@ -649,7 +662,8 @@ export function stepPlane(dt) {
   }
   if (plane.out) controls.cobra = false;   // the boundary autopilot has the stick
 
-  env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = ctx.turbulence || 0; env.runway = world.RUNWAY;
+  env.heightAt = world.heightAt; env.wind = ctx.wind; env.turbulence = Math.min(1, (ctx.turbulence || 0) + jolt.turb); env.runway = world.RUNWAY;
+  jolt.turb *= Math.exp(-dt / 1.2);
   const ev = flightStep(plane, controls, env, dt);
   if (ev.crashed) { crash(ev.crashed); return; }
   if (ev.liftoff) ctx.emit('liftoff', { speed: plane.gSpeed || plane.speed, ...runwayPos(plane.pos) });
@@ -720,6 +734,7 @@ export function updateCamera(dt, snap) {
     + 0.0012 * smooth(0.6, 1.3, plane.mach) * smooth(600, 50, agl) + 0.0018 * (plane.stall ? 1 : 0);
   if (plane.onGround) amp += 0.0028 * smooth(2, 70, plane.gSpeed);
   if (plane.cobra.active || plane.cobra.rec) amp += 0.004 * smooth(20, 60, Math.abs(plane.aoa)) * smooth(15, 60, plane.speed);   // post-stall buffet
+  amp += jolt.shake; jolt.shake *= Math.exp(-dt / 0.45);   // blast shock (ctx.flightFx.buffet)
   shakeT += dt;
   const t = shakeT;
   _se.set(amp * (Math.sin(t * 37.1) * 0.6 + Math.sin(t * 23.3 + 1) * 0.4), amp * (Math.sin(t * 29.7 + 2) * 0.6 + Math.sin(t * 17.9) * 0.4), amp * 0.5 * Math.sin(t * 31.3 + 4), 'YXZ');

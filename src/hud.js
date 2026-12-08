@@ -602,7 +602,7 @@ function readout(x, cy, side, str) {
 // ---- combat polish overlays (data from weapons.js ctx.salvo / ctx.gunLead, bombs.js ctx.bombs.ccip, effects.js ctx.eject,
 // audio.js ctx.radioCaption)
 const scrC = { x: 0, y: 0, behind: false, cx: 0, cy: 0, dist: 0 };
-const DASH_NONE = [], DASH_LEAD = [3, 5], DASH_CLU = [7, 6], DASH_LADDER = [7, 5], DASH_RING = [2, 4], DASH_TRACK = [4, 4];   // no array per call
+const DASH_NONE = [], DASH_LEAD = [3, 5], DASH_CLU = [7, 6], DASH_FAEB = [16, 5, 3, 5], DASH_LADDER = [7, 5], DASH_RING = [2, 4], DASH_TRACK = [4, 4];   // no array per call
 const ringM = new THREE.Matrix4();
 const ringV = new THREE.Vector3();
 let gSus = 0, vigNow = 0, polishT = 0, glassA = 1, GA = 1;   // GA: alpha of the glass symbology being drawn (1 elsewhere)
@@ -666,7 +666,7 @@ function drawSalvo(w, h) {
   TA = 0; txt(n ? 'RELEASE TO FIRE' : 'SWEEPING', x0 + S.max * cw + 8, y, n ? RED : AMB);
   TB = 0;
 }
-// CCIP impact circle: the GP full-damage radius / the cluster pattern, draped on the terrain around the predicted impact
+// CCIP impact circle: the GP full-damage radius / the cluster pattern / the FAEB kill radius, draped on the terrain around the predicted impact
 function drawCcipRing(plane, world) {
   const c = ctx.bombs?.ccip; if (!c?.valid || !c.radius) return;
   if (Math.hypot(c.p.x - plane.pos.x, c.p.z - plane.pos.z) > 9000) return;
@@ -682,8 +682,8 @@ function drawCcipRing(plane, world) {
     const sx = ((e[0] * x + e[4] * y + e[8] * z + e[12]) / cw + 1) / 2 * w, sy = (1 - (e[1] * x + e[5] * y + e[9] * z + e[13]) / cw) / 2 * h;
     if (pen) hx.lineTo(sx, sy); else { hx.moveTo(sx, sy); pen = true; }
   }
-  const dashed = c.mode === 'CLU';
-  if (dashed) hx.setLineDash(DASH_CLU);
+  const dashed = c.mode === 'CLU' || c.mode === 'FAEB';   // FAEB: kill radius, dash-dot
+  if (dashed) hx.setLineDash(c.mode === 'FAEB' ? DASH_FAEB : DASH_CLU);
   hx.globalAlpha = GA * 0.85; ink(1.4, col); hx.globalAlpha = GA;
   if (dashed) hx.setLineDash(DASH_NONE);
 }

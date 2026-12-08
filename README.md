@@ -15,7 +15,7 @@ and opens the game in your browser (three.js is bundled in vendor/; only the web
 | `Shift`/`R` · `F` | throttle up (full = afterburner) · down |
 | `W` `S` / `↑` `↓` · `A` `D` / `←` `→` · `Q` `E` | pitch · roll · rudder (`Shift`+`I` inverts pitch) |
 | `G` · `B` · `K` (hold) | landing gear · air brake / wheel brakes · Cobra (AoA limiter off) |
-| `Space` · `X`/`Enter` · `V` · `N` | cannon · missile (hold = salvo lock) · bomb · bomb type GP / cluster |
+| `Space` · `X`/`Enter` · `V` · `N` | cannon · missile (hold = salvo lock) · bomb · bomb type GP / cluster / FAEB (1 fuel-air bomb, reload at LOWI) |
 | `Tab` / `Shift`+`Tab` · `Y` | next / previous target · target nearest the gun cross |
 | `Z` · `L` · `J` | flares + chaff · countermeasure mode · eject (only right after integrity hits 0) |
 | `1` · `2` · `3` (hold) · `4` (hold) | airshow smoke · illumination flare · padlock view · look back |

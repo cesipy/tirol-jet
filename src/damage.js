@@ -318,6 +318,8 @@ export async function init() {
 
 export function update(dt) {
   const g = ctx.game;
+  // build the vegetation lookup (overview photo readback, ~40 ms) while the menu is up, not on the first bomb of a flight
+  if (!vegInit && !g.mode && ctx.orthoImg?.width && ctx.world?.forest?.bits) initVeg();
   if (!g.mode || g.paused) return;
   D.now += dt;
   updateFires(dt);

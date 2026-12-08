@@ -5,6 +5,11 @@
 //          12-16 bomblets over a CLU_R disc around the CCIP point; each bomblet is a small blast + crater).
 //      The CCIP solution is the same for both: the bomblets get symmetric horizontal kicks sized so they land on the disc,
 //      so the predicted dispenser impact is the pattern centre. ccip.radius = the ground circle hud.js draws.
+//      N cycles GP -> CLU -> FAEB (fuel-air explosive bomb, faeb.js): ONE on the centreline pylon per sortie (no reload in the
+//          air: respawn or the LOWI ground service), its own drag in the CCIP; destroys every enemy ground unit / site / heli
+//          < 300 m AGL within FAEB.killR; impact countdown + BLAST DANGER (jet within FAEB.dangerR of the predicted / actual
+//          impact until the shock front passed it); when the front (faeb.js shockRadius) reaches the jet: camera shake +
+//          turbulence + velocity / rate kick (ctx.flightFx, flight.js) and, very close, airframe damage (ctx.player).
 //
 // Target sites: 10 fictional enemy installations (radar, fuel depot, drone pad, SAM site, supply bunker) placed in
 // open fields, gravel beds and mountain slopes away from the towns. Registered in ctx.targets (kind 'ground'),
@@ -20,6 +25,7 @@
 //                       &bombfast=N            runs this module's simulation N× faster (slow headless renderers).
 import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { FAEB, nextMode, shockRadius, shockArrival, shockEffect, faebCatches } from './faeb.js';
 
 const V3 = THREE.Vector3;
 // ---- tuning
@@ -41,6 +47,7 @@ const SUB_R = 60, SUB_DMG = 50, SUB_HIT_R = 30;         // bomblet: site damage 
 // Much higher values wash the orange fire out to white (ACES desaturates), so keep them moderate.
 const FLASH_HDR = 4.2, HOT_HDR = 3.2;
 const PYLON = [new V3(2.2, -0.8, 1), new V3(-2.2, -0.8, 1)];   // jet-local (right, up, back)
+const PYLON_C = new V3(0, -1.66, 0.75);                         // centreline station under the intake trunk (FAEB)
 const Q = new URLSearchParams(location.search);
 const AUTO = Q.has('autobomb'), AUTO_SITE = Q.get('autobomb'), BOMBCAM = Q.has('bombcam');
 let FAST = Math.max(1, +Q.get('bombfast') || 1);
@@ -69,11 +76,14 @@ const clamp = THREE.MathUtils.clamp;
 const night = () => clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
 
 // ---- state
+let faebStock = FAEB.max;
+const faebEvents = [];   // live FAEB bursts: {p, t, d, hit, passed}
+const faebState = { danger: false, dangerDist: 0, tti: -1, events: faebEvents, last: null, hits: 0 };
 let stock = MAX_BOMBS, reloadT = 0, dropCd = 0, side = 0, simT = 0, prevAlive = true, killed = 0, autoT = -1, autoDone = false;
 const sites = [], bombs = [], craters = [], debris = [], sprites = [], shakes = [];
 let craterIdx = 0, spriteIdx = 0, debrisIdx = 0;
 const ccip = { valid: false, p: new V3(), t: 0, onTarget: null, radius: FULL_R, mode: 'GP' };
-let mode = 'GP';   // 'GP' | 'CLU' (key N)
+let mode = 'GP';   // 'GP' | 'CLU' | 'FAEB' (key N cycles)
 let cluSeq = 0;   // dispenser id (bomblets of one pattern share it)
 const subs = [], clusters = [];   // bomblets in flight; open dispensers waiting for their first bomblet impact (one damage.js blast each)
 const railBombs = [];
@@ -421,15 +431,15 @@ function updateDebris(dt) {
 // Bomb physics (shared by the real bombs and the CCIP predictor)
 // =====================================================================
 const acc = new V3();
-function bombAccel(vx, vy, vz, y) {
+function bombAccel(vx, vy, vz, y, dk = DRAG_K) {
   const w = ctx.wind, ax = vx - (w ? w.x : 0), ay = vy - (w ? w.y : 0), az = vz - (w ? w.z : 0);
-  const k = DRAG_K * Math.exp(-y / 8500) * Math.sqrt(ax * ax + ay * ay + az * az);
+  const k = dk * Math.exp(-y / 8500) * Math.sqrt(ax * ax + ay * ay + az * az);
   acc.set(-k * ax, -k * ay - GRAV, -k * az);
   return acc;
 }
 // one fixed integration step (semi-implicit Euler). t = time since release, ej = world-space eject direction or null
-function stepBomb(p, v, t, ej) {
-  const a = bombAccel(v.x, v.y, v.z, p.y);
+function stepBomb(p, v, t, ej, dk = DRAG_K) {
+  const a = bombAccel(v.x, v.y, v.z, p.y, dk);
   if (ej && t < EJECT_T) a.addScaledVector(ej, EJECT_V / EJECT_T);
   v.addScaledVector(a, SIM_H); p.addScaledVector(v, SIM_H);
 }
@@ -439,14 +449,14 @@ const _sp = new V3(), _sv = new V3(), _sq = new V3();
 // Fast path: more than ctx.buildingMaxH() (tallest roof + margin) above the terrain no roof can be hit, so the
 // building lookup is skipped there; h is then only compared with 0 (always > 0), and the step before an impact is always
 // in the exact zone (a step drops < 10 m) - the result is identical to testing every step.
-function predictImpact(p, v, out, ej = null, tmax = 30) {
+function predictImpact(p, v, out, ej = null, tmax = 30, dk = DRAG_K) {
   _sp.copy(p); _sv.copy(v);
   const roofMax = ctx.buildingTopAt ? (ctx.buildingMaxH ? ctx.buildingMaxH() : Infinity) : 0;
   let hPrev = _sp.y - groundAt(_sp.x, _sp.z), t = 0;
   if (hPrev < 0) return -1;
   for (let i = 0, n = Math.ceil(tmax / SIM_H); i < n; i++) {
     _sq.copy(_sp);
-    stepBomb(_sp, _sv, t, ej); t += SIM_H;
+    stepBomb(_sp, _sv, t, ej, dk); t += SIM_H;
     const g = triHeight(_sp.x, _sp.z);
     const h = _sp.y - g > roofMax ? _sp.y - g : _sp.y - groundAt(_sp.x, _sp.z);
     if (h <= 0) {
@@ -459,8 +469,8 @@ function predictImpact(p, v, out, ej = null, tmax = 30) {
   return -1;
 }
 // release state of the next bomb from the current jet state (used by drop() and the CCIP)
-function releaseState(plane, outP, outV, outEj) {
-  outP.copy(PYLON[side]).applyQuaternion(plane.q).add(plane.pos);
+function releaseState(plane, outP, outV, outEj, faeb = mode === 'FAEB') {
+  outP.copy(faeb ? PYLON_C : PYLON[side]).applyQuaternion(plane.q).add(plane.pos);
   outV.copy(plane.vel);
   outEj.copy(plane.up).negate();
 }
@@ -479,26 +489,55 @@ function buildBombGeos() {
   bandMat = new THREE.MeshStandardMaterial({ color: 0xe0b521, roughness: 0.6 });
 }
 function bombMesh() { const g = new THREE.Group(); g.add(new THREE.Mesh(bombGeo, bombMat), new THREE.Mesh(bandGeo, bandMat)); return g; }
+// FAEB store: fat 0.6 m body, ogive nose with a long fuze probe (stand-off burst), big tail fins, two yellow bands
+let faebGeo, faebBandGeo, faebMat, pylonGeo, pylonMat;
+function buildFaebGeos() {
+  const R0 = 0.3, parts = [];
+  const body = new THREE.CylinderGeometry(R0, R0, 2.2, 16); body.rotateX(Math.PI / 2); parts.push(body);
+  const nose = new THREE.SphereGeometry(R0, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2); nose.scale(1, 1.9, 1); nose.rotateX(-Math.PI / 2); nose.translate(0, 0, -1.1); parts.push(nose);
+  const probe = new THREE.CylinderGeometry(0.035, 0.05, 0.95, 8); probe.rotateX(Math.PI / 2); probe.translate(0, 0, -1.67 - 0.42); parts.push(probe);
+  const tail = new THREE.CylinderGeometry(R0, 0.14, 0.8, 16); tail.rotateX(Math.PI / 2); tail.translate(0, 0, 1.5); parts.push(tail);
+  for (let i = 0; i < 4; i++) { const f = new THREE.BoxGeometry(0.03, 0.5, 0.6); f.translate(0, 0.36, 1.62); f.rotateZ(i * Math.PI / 2 + Math.PI / 4); parts.push(f); }
+  faebGeo = mergeGeometries(parts.map(g => { g.deleteAttribute('uv'); return g.index ? g.toNonIndexed() : g; }));
+  faebBandGeo = mergeGeometries([-0.75, -0.45].map(z => { const g = new THREE.CylinderGeometry(R0 + 0.006, R0 + 0.006, 0.09, 16); g.rotateX(Math.PI / 2); g.translate(0, 0, z); g.deleteAttribute('uv'); return g.toNonIndexed(); }));
+  faebMat = new THREE.MeshStandardMaterial({ color: 0x6d7356, roughness: 0.6, metalness: 0.25 });
+  // centreline pylon / adapter between the intake trunk (y ≈ -1.13) and the store
+  pylonGeo = new THREE.BoxGeometry(0.16, 0.26, 1.6); pylonGeo.translate(0, 0.37, 0.1);
+  pylonMat = new THREE.MeshStandardMaterial({ color: 0x8c9096, roughness: 0.55, metalness: 0.3 });
+}
+function faebMesh(pylon = false) {
+  const g = new THREE.Group(); g.add(new THREE.Mesh(faebGeo, faebMat), new THREE.Mesh(faebBandGeo, bandMat));
+  if (pylon) g.add(new THREE.Mesh(pylonGeo, pylonMat));
+  return g;
+}
 
-function spawnBomb(p, v, q, ej = null, cluster = false) {
+function spawnBomb(p, v, q, ej = null, cluster = false, faeb = false) {
   const b = bombs.find(b => !b.alive); if (!b) return null;
-  b.alive = true; b.pos.copy(p); b.vel.copy(v); b.t = 0; b.acc = 0; b.spin = 0; b.whistled = false; b.cluster = cluster;
+  b.alive = true; b.pos.copy(p); b.vel.copy(v); b.t = 0; b.acc = 0; b.spin = 0; b.whistled = false; b.cluster = cluster && !faeb;
+  b.faeb = faeb; b.dk = faeb ? FAEB.dragK : DRAG_K; b.gp.visible = !faeb; b.fae.visible = faeb; b.predT = 0;
   b.hasEj = !!ej; if (ej) b.ej.copy(ej);
   b.q.copy(q); b.g.quaternion.copy(q); b.g.position.copy(p); b.g.visible = true;
-  b.tti = predictImpact(p, v, b.impact, ej);
+  b.tti = predictImpact(p, v, b.impact, ej, faeb ? 60 : 30, b.dk);
   return b;
 }
-const _rp = new V3(), _rv = new V3(), _re = new V3();
+const _rp = new V3(), _rv = new V3(), _re = new V3(), _sq2 = new V3();
 function drop() {
   const { plane, game } = ctx;
   if (!game.mode || game.paused || !plane.alive || plane.onGround || plane.doomed) return;
-  if (stock <= 0) { ctx.audio.tone(300, 300, 0.06, 0.05, 'square'); return; }
+  const fae = mode === 'FAEB';
+  if (fae ? faebStock <= 0 : stock <= 0) {
+    ctx.audio.tone(300, 300, 0.06, 0.05, 'square');
+    if (fae) ctx.showMsg('FAEB: keine mehr an Bord – Nachladen nur in Innsbruck (LOWI)', 2);
+    return;
+  }
   if (dropCd > 0) return;
   dropCd = DROP_CD;
   releaseState(plane, _rp, _rv, _re);
-  if (!spawnBomb(_rp, _rv, plane.q, _re, mode === 'CLU')) return;
-  stock--; side = 1 - side;
-  ctx.emit('bombDrop', { mode, stock });
+  const b = spawnBomb(_rp, _rv, plane.q, _re, mode === 'CLU', fae);
+  if (!b) return;
+  if (fae) { faebStock--; faebState.last = b; }
+  else { stock--; side = 1 - side; }
+  ctx.emit('bombDrop', { mode, stock: fae ? faebStock : stock });
   ctx.audio.burst(0.09, 260, 'lowpass', 0.55); ctx.audio.tone(150, 70, 0.09, 0.18, 'square');
 }
 function updateBomb(b, dt) {
@@ -506,13 +545,14 @@ function updateBomb(b, dt) {
   while (b.acc >= SIM_H) {   // fixed steps: identical to predictImpact()
     b.acc -= SIM_H;
     _c.copy(b.pos);
-    stepBomb(b.pos, b.vel, b.t, b.hasEj ? b.ej : null); b.t += SIM_H;
+    stepBomb(b.pos, b.vel, b.t, b.hasEj ? b.ej : null, b.dk); b.t += SIM_H;
     const g = groundAt(b.pos.x, b.pos.z);
     if (b.pos.y <= g) {
       const h0 = _c.y - groundAt(_c.x, _c.z), h1 = b.pos.y - g, f = h0 > 0 ? h0 / (h0 - h1) : 0;
       b.pos.lerpVectors(_c, b.pos, f); b.pos.y = groundAt(b.pos.x, b.pos.z);
       b.alive = false; b.g.visible = false;
-      detonate(b.pos, b.cluster ? 0.5 : 1, b.vel.length());   // a dispenser that hit the ground before opening: small blast
+      if (b.faeb) detonateFaeb(b.pos, b.vel.length());
+      else detonate(b.pos, b.cluster ? 0.5 : 1, b.vel.length());   // a dispenser that hit the ground before opening: small blast
       return;
     }
     if (b.cluster && b.t >= Math.max(CLU_MIN_T, b.tti - CLU_BURST_T)) { burstCluster(b); return; }
@@ -523,6 +563,12 @@ function updateBomb(b, dt) {
   _q.setFromUnitVectors(NEGZ, _d).multiply(_q2.setFromAxisAngle(AXZ, b.spin));
   b.q.slerp(_q, 1 - Math.exp(-dt * 3));
   b.g.position.copy(b.pos).addScaledVector(b.vel, b.acc); b.g.quaternion.copy(b.q);   // render between fixed steps
+  // FAEB: impact countdown from the bomb's current ballistic state (re-predicted 4x/s: wind, exact terrain / roofs)
+  if (b.faeb && b.t >= EJECT_T && (b.predT -= dt) <= 0) {
+    b.predT = 0.25;
+    const t = predictImpact(b.pos, b.vel, _sq2, null, 60, b.dk);
+    if (t >= 0) { b.tti = b.t + t; b.impact.copy(_sq2); }
+  }
   // whistle in the last ~1.6 s if the camera is close to the impact point
   if (!b.whistled && b.tti > 0 && b.t > b.tti - 1.7) {
     b.whistled = true;
@@ -536,13 +582,13 @@ function updateBomb(b, dt) {
 // =====================================================================
 const _sa = new V3();
 // bus event 'bombImpact': miss = horizontal distance to the centre of the nearest live site (null: none within 2 km)
-function impactEvent(p, cluster) {
+function impactEvent(p, cluster, faeb = false) {
   let best = null, bd = 2000;
   for (const s of sites) {
     if (!s.alive || !s.active) continue;
     const d = Math.hypot(p.x - s.center.x, p.z - s.center.z); if (d < bd) { bd = d; best = s; }
   }
-  ctx.emit('bombImpact', { pos: p.clone(), cluster, miss: best ? bd : null, site: best?.name || null, hit: !!best && bd < (cluster ? CLU_R : MAX_R) });
+  ctx.emit('bombImpact', { pos: p.clone(), cluster, faeb, miss: best ? bd : null, site: best?.name || null, hit: !!best && bd < (faeb ? FAEB.killR : cluster ? CLU_R : MAX_R) });
 }
 function burstCluster(b) {
   b.alive = false; b.g.visible = false;
@@ -653,9 +699,12 @@ function legacySubFx(p) {
   if (dist < 900) shakes.push({ t: -dist / 340 * 0.6, amp: 0.8 * (1 - dist / 900) ** 2 });
 }
 function setMode(m) {
-  mode = m === 'CLU' ? 'CLU' : 'GP';
-  ctx.audio.tone(mode === 'CLU' ? 900 : 650, mode === 'CLU' ? 1200 : 650, 0.06, 0.05, 'square');
-  ctx.showMsg(mode === 'CLU' ? 'Bombs: <b>CLUSTER</b> – bursts above the CCIP circle, 12–16 bomblets' : 'Bombs: <b>GP</b> – single heavy blast', 1.6);
+  mode = m === 'CLU' || m === 'FAEB' ? m : 'GP';
+  const f = { GP: [650, 650], CLU: [900, 1200], FAEB: [420, 260] }[mode];
+  ctx.audio.tone(f[0], f[1], 0.06, 0.05, 'square');
+  ctx.showMsg(mode === 'CLU' ? 'Bombs: <b>CLUSTER</b> – bursts above the CCIP circle, 12–16 bomblets'
+    : mode === 'FAEB' ? `Bombs: <b>FAEB</b> – fuel-air bomb, ${faebStock}/${FAEB.max} · Wirkradius ${FAEB.killR} m · Abstand halten (${FAEB.dangerR} m)`
+      : 'Bombs: <b>GP</b> – single heavy blast', 1.8);
 }
 
 // =====================================================================
@@ -766,6 +815,90 @@ function detonate(p, scale, spd = 250) {
   }
 }
 
+// =====================================================================
+// FAEB: fuel-air explosive (faeb.js). Visuals from blast.js kind 'faeb'; here: sound, crater, scorch, kills, shock on the jet
+// =====================================================================
+const _fp = new V3();
+export const faebBlastOpts = (surf, delay) =>
+  ({ kind: 'faeb', energy: FAEB.energy, onWater: surf.onWater, onRoof: surf.onRoof, normal: surf.normal, delay, sound: false });
+function detonateFaeb(p, spd = 250) {
+  void spd;
+  const cam = ctx.camera.position, dist = cam.distanceTo(p);
+  // sound: thunderclap + rumble arriving with the shock front (faeb.js shockArrival; ≈ distance / 343 m/s beyond ~600 m)
+  const arr = Math.min(shockArrival(dist), 12);
+  let delay = ctx.audio.at ? ctx.audio.at(p, 'faeb', 1, { delay: arr }) : -1;
+  if (!(delay >= 0)) {
+    delay = arr;
+    if (!ctx.audio.at) {
+      const vol = Math.max(0.05, Math.min(1, 2 / (1 + dist / 900)));
+      const snd = () => { ctx.audio.burst(5, 120, 'lowpass', vol); ctx.audio.tone(48, 20, 4, 0.5 * vol, 'sine'); };
+      if (delay > 0.15) setTimeout(snd, delay * 1000); else snd();
+    }
+  }
+  const surf = surfaceAt(ctx, p.x, p.y, p.z, triHeight, _surf);
+  blastOrFallback(ctx, p, faebBlastOpts(surf, delay), () => legacyBlastFx(p, 3, dist, delay));
+  // ~120 m scorched, shallow crater; burn area (trees knocked / burnt, fires, building soot from damage.js) out to ~450 m
+  addCrater(p.x, p.z, FAEB.craterD / 2 / 0.375, FAEB.craterDepthK);
+  ctx.damage?.blast?.(p, FAEB.scorchR, 3);
+  impactEvent(p, false, true);
+  // kills: everything enemy on the ground within FAEB.killR (and helicopters below FAEB.heliAgl); civil traffic is never a target
+  let kills = 0;
+  for (const s of sites) {
+    if (!s.alive || !s.active) continue;
+    if (faebCatches('ground', p.distanceTo(s.center), 0)) { damageSite(s, 'faeb', 999); if (!s.alive) kills++; }
+  }
+  if (ctx.combat?.blastKill) kills += ctx.combat.blastKill(p, FAEB.killR, 'faeb', FAEB.heliAgl);
+  for (let i = ctx.targets.length - 1; i >= 0; i--) {   // other modules' targets (drones, balloons) caught low in the blast
+    const tg = ctx.targets[i];
+    if (!tg || !tg.alive || tg.combat || tg.kind === 'ground' || tg.kind === 'flare') continue;
+    const agl = tg.pos.y - triHeight(tg.pos.x, tg.pos.z);
+    if (faebCatches('heli', tg.pos.distanceTo(p), agl)) { tg.hit('faeb', 999); if (!tg.alive) kills++; }
+  }
+  faebState.hits = kills;
+  const txt = kills ? `FAEB — Volltreffer · ${kills} Ziel${kills > 1 ? 'e' : ''} vernichtet` : 'FAEB — Detonation, kein Ziel im Wirkradius';
+  ctx.radioCaption = { text: txt, kind: 'tower', at: performance.now() };
+  if (kills) ctx.combat?.addFeed?.(`FAEB — VOLLTREFFER · ${kills}`);
+  // shock front on the jet: tracked per frame in updateFaeb()
+  const e = faebEvents.length >= 4 ? faebEvents.shift() : { p: new V3() };
+  e.p.copy(p); e.t = 0; e.hit = false; e.passed = false; e.d = ctx.plane.pos.distanceTo(p); e.kills = kills;
+  faebEvents.push(e);
+  ctx.emit('faebBlast', { pos: p.clone(), kills, dist: e.d });
+}
+function updateFaeb(dt) {
+  const P = ctx.plane;
+  let danger = false, dd = 1e9, tti = -1;
+  // bomb still falling: predicted impact
+  for (const b of bombs) {
+    if (!b.alive || !b.faeb) continue;
+    tti = Math.max(0, b.tti - b.t);
+    const d = P.pos.distanceTo(b.impact);
+    if (d < FAEB.dangerR) { danger = true; dd = Math.min(dd, d); }
+  }
+  for (let i = faebEvents.length - 1; i >= 0; i--) {
+    const e = faebEvents[i]; e.t += dt;
+    const R = shockRadius(e.t), d = P.pos.distanceTo(e.p);
+    e.d = d;
+    if (!e.passed && R >= d) {
+      e.passed = true;
+      if (!e.hit && P.alive && !ctx.game.paused) {
+        e.hit = true;
+        const fx = shockEffect(d);
+        if (fx.k > 0) {
+          _fp.copy(P.pos).sub(e.p).normalize().multiplyScalar(fx.dv);
+          ctx.flightFx?.buffet?.(fx.shake, fx.turb);
+          ctx.flightFx?.impulse?.(_fp, rnd(-1, 1) * fx.rate * 0.5, rnd(-1, 1) * fx.rate * 0.3, rnd(-1, 1) * fx.rate);
+          if (!ctx.flightFx) shakes.push({ t: 0, amp: 6 * fx.k });
+          if (fx.dmg > 0.5) ctx.player?.damage?.(fx.dmg, 'faeb', e.p);
+          ctx.emit('faebShock', { dist: d, k: fx.k, dmg: fx.dmg, t: e.t });
+        }
+      }
+    }
+    if (!e.passed && d < FAEB.dangerR) { danger = true; dd = Math.min(dd, d); }
+    if (R > Math.max(FAEB.effectR, d + 100) && e.passed) faebEvents.splice(i, 1);
+  }
+  faebState.danger = danger && P.alive; faebState.dangerDist = danger ? dd : 0; faebState.tti = tti;
+}
+
 // ---- craters (pooled terrain-draped 3D bowls)
 // The decal grid is shaped into a real bowl (depth ≈ 0.28·R) with a raised, irregular ejecta lip (≈ 0.07·R) and lit by
 // the sun (MeshStandardMaterial), so the far wall is bright, the near wall in shade. Bowl vertices lie BELOW the terrain;
@@ -773,9 +906,9 @@ function detonate(p, scale, spd = 250) {
 // it is) -> same pixel on screen, but a depth that passes the terrain's depth test (no terrain carving needed).
 let craterMat;
 const CR_N = 32;
-function craterBowl(mesh, R) {
+function craterBowl(mesh, R, depthK = 1) {
   const g = mesh.geometry, N = g.userData.N, n = N + 1, pos = g.attributes.position.array, pull = g.attributes.aPull.array;
-  const half = g.userData.half, d = 0.28 * R, h = 0.07 * R;
+  const half = g.userData.half, d = 0.28 * R * depthK, h = 0.07 * R * depthK;
   const ph1 = Math.random() * 6.283, ph2 = Math.random() * 6.283, k1 = 3 + (Math.random() * 3 | 0), k2 = 7 + (Math.random() * 4 | 0);
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     const u = (i / N * 2 - 1) * half, v = (j / N * 2 - 1) * half, a = Math.atan2(v, u);
@@ -791,11 +924,11 @@ function craterBowl(mesh, R) {
   g.attributes.position.needsUpdate = true; g.attributes.aPull.needsUpdate = true;
   g.computeVertexNormals(); g.computeBoundingSphere();
 }
-function addCrater(x, z, half = CRATER_HALF * rnd(0.85, 1.15)) {
+function addCrater(x, z, half = CRATER_HALF * rnd(0.85, 1.15), depthK = 1) {
   const c = craters[craterIdx]; craterIdx = (craterIdx + 1) % craters.length;
   drape(c.mesh, x, z, half, Math.random() * 6.283, 0.35);
   c.mesh.geometry.userData.half = half;
-  craterBowl(c.mesh, half * 0.375);   // crater radius = 0.375·half (matches the rim drawn in the texture)
+  craterBowl(c.mesh, half * 0.375, depthK);   // crater radius = 0.375·half (matches the rim drawn in the texture)
   c.mesh.visible = true; c.x = x; c.z = z; c.t = 0; c.used = true;
 }
 function craterMaterial() {
@@ -1123,13 +1256,14 @@ function proj(p, w, h, o) {
 }
 function updateCCIP() {
   const { plane } = ctx;
-  ccip.valid = false; ccip.onTarget = null; ccip.mode = mode; ccip.radius = mode === 'CLU' ? CLU_R : FULL_R;
-  if (!plane.alive || plane.onGround || plane.doomed || stock <= 0) return;
+  const fae = mode === 'FAEB';
+  ccip.valid = false; ccip.onTarget = null; ccip.mode = mode; ccip.radius = fae ? FAEB.killR : mode === 'CLU' ? CLU_R : FULL_R;
+  if (!plane.alive || plane.onGround || plane.doomed || (fae ? faebStock <= 0 : stock <= 0)) return;
   releaseState(plane, _rp, _rv, _re);
-  const t = predictImpact(_rp, _rv, ccip.p, _re, 30);
+  const t = predictImpact(_rp, _rv, ccip.p, _re, fae ? 45 : 30, fae ? FAEB.dragK : DRAG_K);
   if (t < 0) return;
   ccip.valid = true; ccip.t = t;
-  const onR = mode === 'CLU' ? CLU_R * 0.85 : FULL_R;
+  const onR = fae ? FAEB.killR * 0.9 : mode === 'CLU' ? CLU_R * 0.85 : FULL_R;
   for (const s of sites) if (s.alive && s.active && Math.hypot(s.center.x - ccip.p.x, s.center.z - ccip.p.z) < onR) ccip.onTarget = s;
 }
 // HUD look from hud.js (ctx.hudStyle): amber lines/text with a dark halo drawn underneath, red = impact / danger.
@@ -1181,6 +1315,15 @@ function drawHud(hx, w, h) {
       hx.beginPath(); hx.moveTo(o.x - 5, o.y - 5); hx.lineTo(o.x + 5, o.y + 5); hx.moveTo(o.x + 5, o.y - 5); hx.lineTo(o.x - 5, o.y + 5); stroke2(hx, HS.dim, 1.4);
     }
   }
+  // FAEB released: big impact countdown under the HUD centre + BLAST DANGER while the jet is inside the danger radius
+  if (faebState.tti >= 0 || faebState.danger) {
+    const y0 = h * 0.5 + Math.min(215, h * 0.26);
+    hx.font = `800 16px ${FONT}`;
+    if (faebState.tti >= 0) text2(hx, `FAEB  IMPACT  ${faebState.tti.toFixed(1)} S`, w / 2, y0, HS.amber);
+    if (faebState.danger && Math.floor(performance.now() / 250) % 2 === 0) {
+      hx.font = `900 22px ${FONT}`; text2(hx, `BLAST DANGER  ${(faebState.dangerDist / 1000).toFixed(2)} KM`, w / 2, y0 + 26, HS.red);
+    }
+  }
   // falling bombs: predicted impact (red diamond) + countdown
   for (const b of bombs) {
     if (!b.alive || b.tti < 0) continue;
@@ -1223,12 +1366,12 @@ function drawHud(hx, w, h) {
     const fr = clamp(ccip.t / 10, 0, 1);   // time-to-impact arc (full = 10 s or more)
     hx.beginPath(); hx.arc(px, py, 17, -Math.PI / 2, -Math.PI / 2 + fr * 6.283); stroke2(hx, col, 2.6);
     hx.textAlign = 'left';
-    hx.font = `800 15px ${FONT}`; text2(hx, `${ccip.t.toFixed(1)} S${mode === 'CLU' ? ' CLU' : ''}`, px + 24, py - 1, col);
+    hx.font = `800 15px ${FONT}`; text2(hx, `${ccip.t.toFixed(1)} S${mode !== 'GP' ? ' ' + mode : ''}`, px + 24, py - 1, col);
     hx.font = `700 12px ${FONT}`; text2(hx, `${(rng / 1000).toFixed(1)} KM`, px + 24, py + 13, col);
     if (ccip.onTarget) { hx.textAlign = 'center'; hx.font = `800 13px ${FONT}`; text2(hx, `ON TARGET · ${ccip.onTarget.tag}`, px, py + 38, HS.red); }
   } else {
     hx.beginPath(); hx.moveTo(px - 8, py - 4); hx.lineTo(px, py + 4); hx.lineTo(px + 8, py - 4); stroke2(hx, col, 1.8);
-    hx.textAlign = 'center'; hx.font = `700 12px ${FONT}`; text2(hx, `CCIP${mode === 'CLU' ? '·CLU' : ''} ${ccip.t.toFixed(1)} S`, px, py + 20, col);
+    hx.textAlign = 'center'; hx.font = `700 12px ${FONT}`; text2(hx, `CCIP${mode !== 'GP' ? '·' + mode : ''} ${ccip.t.toFixed(1)} S`, px, py + 20, col);
   }
 }
 function drawIcon(mx, kind, x, y) {
@@ -1268,12 +1411,15 @@ function drawMini(mx, toMini) {
 // init / reset / update
 // =====================================================================
 let scorchMat;
+let railFaeb = null;
 function attachRails() {
   if (!ctx.jet) return;
   for (let i = 0; i < 2; i++) if (railBombs[i].parent !== ctx.jet) ctx.jet.add(railBombs[i]);
+  if (railFaeb && railFaeb.parent !== ctx.jet) ctx.jet.add(railFaeb);
 }
 function resetAll(mode) {
   stock = MAX_BOMBS; reloadT = 0; dropCd = 0; side = 0; autoT = -1; autoDone = false;
+  faebStock = FAEB.max; faebEvents.length = 0; faebState.danger = false; faebState.tti = -1; faebState.last = null; faebState.hits = 0;
   for (const b of bombs) { b.alive = false; b.g.visible = false; }
   for (const s of subs) { s.alive = false; s.m.visible = false; } clusters.length = 0;
   for (const c of craters) { c.used = false; c.mesh.visible = false; }
@@ -1288,7 +1434,7 @@ function resetAll(mode) {
 export async function init() {
   fxGroup = new THREE.Group(); siteGroup = new THREE.Group();
   ctx.scene.add(fxGroup, siteGroup);
-  materials(); buildBombGeos(); buildSiteGeos(); buildParticles();
+  materials(); buildBombGeos(); buildFaebGeos(); buildSiteGeos(); buildParticles();
   glowTex = glowTexture([[0, 'rgba(255,255,255,1)'], [0.18, 'rgba(255,235,190,0.95)'], [0.45, 'rgba(255,150,50,0.35)'], [1, 'rgba(255,90,0,0)']]);
   ringTex = glowTexture([[0, 'rgba(255,255,255,0)'], [0.7, 'rgba(255,255,255,0)'], [0.85, 'rgba(240,230,215,0.75)'], [0.93, 'rgba(240,230,215,0.25)'], [1, 'rgba(255,255,255,0)']]);
   for (let i = 0; i < 10; i++) {
@@ -1314,10 +1460,11 @@ export async function init() {
     debris.push({ m, v: new V3(), w: new V3(), life: 0, rest: false, hot: false, smokeT: 0 });
   }
   for (let i = 0; i < 12; i++) {
-    const g = bombMesh(); g.visible = false; fxGroup.add(g);
-    bombs.push({ g, alive: false, pos: new V3(), vel: new V3(), ej: new V3(), hasEj: false, acc: 0, q: new THREE.Quaternion(), t: 0, spin: 0, impact: new V3(), tti: -1, whistled: false });
+    const g = new THREE.Group(), gp = bombMesh(), fae = faebMesh(); fae.visible = false; g.add(gp, fae); g.visible = false; fxGroup.add(g);
+    bombs.push({ g, gp, fae, alive: false, faeb: false, dk: DRAG_K, predT: 0, pos: new V3(), vel: new V3(), ej: new V3(), hasEj: false, acc: 0, q: new THREE.Quaternion(), t: 0, spin: 0, impact: new V3(), tti: -1, whistled: false });
   }
   for (let i = 0; i < 2; i++) { const r = bombMesh(); r.position.copy(PYLON[i]); railBombs.push(r); }
+  railFaeb = faebMesh(true); railFaeb.position.copy(PYLON_C);
   const subGeo = new THREE.CylinderGeometry(0.07, 0.07, 0.42, 6).rotateX(Math.PI / 2);   // bomblet
   for (let i = 0; i < 64; i++) {
     const m = new THREE.Mesh(subGeo, bandMat); m.visible = false; fxGroup.add(m);
@@ -1336,14 +1483,18 @@ export async function init() {
     if (code !== 'KeyV' && code !== 'KeyN') return;
     const g = ctx.game; if (!g.mode || g.paused) return;
     e?.preventDefault?.();
-    if (code === 'KeyN') setMode(mode === 'GP' ? 'CLU' : 'GP'); else drop();
+    if (code === 'KeyN') setMode(nextMode(mode)); else drop();
   });
   ctx.resetHooks.push(resetAll);
   ctx.hudHooks.push(drawHud);
   ctx.miniHooks.push(drawMini);
-  ctx.statHooks.push(() => ctx.game.mode ? `<span class="k">BMB</span>${stock}/${MAX_BOMBS} ${mode}${ctx.plane.onGround ? ' SAFE' : ''}` : '');
+  ctx.statHooks.push(() => ctx.game.mode ? `<span class="k">BMB</span>${mode === 'FAEB' ? `${faebStock}/${FAEB.max}` : `${stock}/${MAX_BOMBS}`} ${mode}${ctx.plane.onGround ? ' SAFE' : ''}` : '');
   ctx.statHooks.push(() => ctx.game.mode === 'free' ? `<span class="k">TGT</span>${killed}/${sites.length} sites` : '');
-  ctx.bombs = { refill: () => { stock = MAX_BOMBS; reloadT = 0; }, get stock() { return stock; }, max: MAX_BOMBS, drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, subs, setMode, get mode() { return mode; }, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
+  // BLAST DANGER as master warning (main.js #warn + tone), after the more urgent ones of the other modules
+  const prevWarn = ctx.warning;
+  ctx.warning = () => prevWarn?.() || (faebState.danger && ctx.game.mode && !ctx.game.paused ? 'BLAST DANGER' : '');
+  ctx.bombs = { refill: () => { stock = MAX_BOMBS; reloadT = 0; faebStock = FAEB.max; }, get stock() { return stock; }, max: MAX_BOMBS,
+    get faebStock() { return faebStock; }, faebMax: FAEB.max, faeb: faebState, FAEB, detonateFaeb, drop, spawnBomb, releaseState, detonate, emit, triHeight, sites, craters, bombs, ccip, predictImpact, subs, setMode, get mode() { return mode; }, setFast: n => { FAST = Math.max(1, n); } };   // debug handle
 }
 
 function autoBomb(dt) {
@@ -1374,6 +1525,7 @@ export function update(dt, now) {
   const { game, plane, camera, renderer } = ctx;
   attachRails();
   for (let i = 0; i < 2; i++) railBombs[i].visible = stock >= (i === side ? 1 : 2);
+  railFaeb.visible = faebStock > 0;
   updateShake(game.paused ? 0 : dt);
   if (!game.mode) return;
   pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
@@ -1386,7 +1538,7 @@ export function update(dt, now) {
   uw.x += ((wd ? wd.x * 0.85 : 0) + 1.0 - uw.x) * kw; uw.y += ((wd ? wd.y * 0.4 : 0) - uw.y) * kw; uw.z += ((wd ? wd.z * 0.85 : 0) + 0.5 - uw.z) * kw;
   pMat.uniforms.uHot.value = HOT_HDR * (1 + 0.9 * night());
   // stock: refill on respawn, slow reload in the air
-  if (plane.alive && !prevAlive) { stock = MAX_BOMBS; reloadT = 0; }
+  if (plane.alive && !prevAlive) { stock = MAX_BOMBS; reloadT = 0; faebStock = FAEB.max; }
   prevAlive = plane.alive;
   if (stock < MAX_BOMBS && (reloadT += dt) >= RELOAD_T) { stock++; reloadT = 0; ctx.audio.tone(700, 900, 0.05, 0.04, 'square'); }
   if (stock >= MAX_BOMBS) reloadT = 0;
@@ -1395,6 +1547,7 @@ export function update(dt, now) {
 
   for (const b of bombs) if (b.alive) updateBomb(b, sdt);
   updateSubs(sdt);
+  updateFaeb(sdt);
   for (const s of sites) updateSite(s, sdt, now);
   updateCraters(sdt);
   updateDebris(sdt);

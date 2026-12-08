@@ -75,6 +75,7 @@
 import { ctx, THREE, DEG } from './ctx.js';
 import { save } from './save.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { faebCatches } from './faeb.js';
 
 const V3 = THREE.Vector3;
 const Q = new URLSearchParams(location.search);
@@ -95,7 +96,7 @@ const PTS = { fighter: 300, ace: 600, bomber: 800, heli: 200, vehicle: 100, aa: 
 const NAME = { fighter: 'BANDIT', ace: 'ASS', bomber: 'BOMBER', heli: 'HELI', vehicle: 'PANZER', aa: 'FLAK', sam: 'SAM', radar: 'RADAR', train: 'WAGEN' };
 const RADIUS = { fighter: 9, ace: 9, bomber: 17, heli: 8, vehicle: 5, aa: 5, sam: 6, radar: 8, train: 9 };
 const RWR_KIND = { fighter: 'fighter', ace: 'fighter', bomber: 'bomber', heli: 'heli', vehicle: 'vehicle', aa: 'aa', sam: 'sam', radar: 'sam', train: 'vehicle' };
-const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB', wingman: 'ROTTE' };
+const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB', faeb: 'FAEB', wingman: 'ROTTE' };
 const WING_SHARE = 0.5;                                      // score share of a wingman kill
 const JET = k => k === 'fighter' || k === 'ace';
 const AIR_KIND = { fighter: true, ace: true, bomber: true, heli: true };
@@ -723,6 +724,21 @@ function kill(u, src) {
       ctx.showMsg(poster('Stellung zerstört', `${S.bossName} · +1000`), 3);
     }
   }
+}
+// area kill (bombs.js FAEB): every active, alive unit the blast catches (faeb.js faebCatches: ground units within R, helicopters
+// within R below heliAgl; never jets / bombers) is destroyed, hidden (night) units included, units in the tunnel excluded.
+// Returns the number of kills. Each one goes through kill(): kill feed, score, 'kill' event with by: src.
+function blastKill(p, R, src = 'faeb', heliAgl = 300) {
+  let n = 0;
+  const F = { killR: R, heliAgl };
+  for (const u of units) {
+    if (!u.active || !u.alive || u.inTunnel) continue;
+    const agl = u.pos.y - ctx.world.heightAt(u.pos.x, u.pos.z);
+    if (!faebCatches(u.kind, u.pos.distanceTo(p), agl, F)) continue;
+    damage(u, src, 1e4);
+    if (!u.alive) n++;
+  }
+  return n;
 }
 function addFeed(text) {
   let e = feed.length >= 6 ? feed.shift() : { t: 0, text: '' };
@@ -2032,6 +2048,7 @@ export async function init() {
     state: S, units, pool, routes, convoys, feed, ROUTES, BOSS_SITES, killCam: cam, tracers, rockets, emsl,
     missionText, startWave: n => { S.phase = 'fight'; startWave(n); }, setFast: n => { FAST = Math.max(1, n | 0); },
     killAll: (src = 'missile') => { for (const u of units) if (u.active && u.alive) damage(u, src, 999); },
+    blastKill, addFeed,
     spawnFighter: (kind = 'fighter') => spawnFighter(S.wave || 1, null, kind),
     // live, visible enemy air units (fighter, ace, bomber, heli) as their ctx.targets entries (array reused per call) - for wingman.js
     enemyAir, waveSpec, isHidden: u => !!u.hidden, get train() { return train; }, beams,
@@ -2045,7 +2062,7 @@ function enemyAir() {
 }
 // unit-test hooks (node): internal functions / state
 export const _test = { S, units, pool, cam, waveSpec, startWave, damage, kill, nightHidden, nightStep, reveal, syncTarget, spawnFighter, spawnBomber,
-  spawnTrain, trainStep, trainLeft, searchlightSees, searchlightStep, fighterStep, bomberStep, enemyAir, sim, routes, get train() { return train; },
+  spawnTrain, trainStep, trainLeft, blastKill, searchlightSees, searchlightStep, fighterStep, bomberStep, enemyAir, sim, routes, get train() { return train; },
   setNightSetter: f => { setTod = f; }, resetAll, beams };
 function missionText() {
   if (S.phase === 'idle') return '';

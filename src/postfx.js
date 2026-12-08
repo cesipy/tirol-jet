@@ -166,7 +166,7 @@ void main() {
 const FINAL_FS = /* glsl */`
 uniform sampler2D tScene, tBloom, tAO, tDepth, tExp;
 uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure;
-uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto;
+uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto; uniform vec2 uFlash;
 varying vec2 vUv;
 float disc(vec2 p, float r, float soft) { return 1.0 - smoothstep(r * (1.0 - soft), r, length(p)); }
 vec3 rrtOdtFit(vec3 v) { vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }
@@ -230,7 +230,8 @@ void main() {
     float avg = exp2(texture2D(tExp, vec2(0.5)).r);
     e *= clamp(pow(uAuto.x / max(e * avg, 1e-4), uAuto.y), uAuto.z, uAuto.w);
   }
-  col = srgb(aces(col * e));
+  // blast whiteout (blast.js FAEB): extra exposure gain + white veil on top of the auto exposure (which is held meanwhile)
+  col = srgb(aces(col * (e * uFlash.x) + vec3(1.0, 0.96, 0.88) * uFlash.y));
   col += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   gl_FragColor = vec4(col, 1.0);
 }`;
@@ -268,7 +269,11 @@ export class PostPipeline {
       uAOSize: { value: new THREE.Vector2(1, 1) }, uLogF: { value: 1 }, uBloomOn: { value: 1 }, uBloomStr: { value: 0.1 }, uAOOn: { value: 1 }, uAOStr: { value: 0.75 },
       uUV: { value: this.uv }, uUVMax: { value: this.uvMax }, uAOUV: { value: this.aoUV },
       uExposure: { value: 1 }, uAuto: { value: new THREE.Vector4(0.2, Q.get('autoexp') === '0' ? 0 : 0.4, 0.72, 1.4) },
+      uFlash: { value: new THREE.Vector2(1, 0) },
     });
+    // blast whiteout, set per frame by blast.js: gain = exposure multiplier, veil = added white (linear), hold 0..1 = freeze
+    // the auto-exposure adaptation (otherwise the adapted luminance would chase the flash and cancel it)
+    this.flash = { gain: 1, veil: 0, hold: 0 };
     this.uniforms = this.final.uniforms;   // graphics.js drives the flare / grade uniforms (same names as the old FlareShader)
     this.quad = new FullScreenQuad(null);
     this.fxaa = mat(FXAAShader.fragmentShader, THREE.UniformsUtils.clone(FXAAShader.uniforms));
@@ -358,7 +363,7 @@ export class PostPipeline {
       this.blit(this.lumMat, this.lumRT);
       const prev = this.expRT[this.expI], next = this.expRT[this.expI ^ 1];
       this.adaptMat.uniforms.tPrev.value = prev.texture;
-      this.adaptMat.uniforms.uK.value = this.expFirst ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) * 1.6);
+      this.adaptMat.uniforms.uK.value = this.expFirst ? 1 : (1 - Math.exp(-Math.min(dt, 0.1) * 1.6)) * (1 - Math.min(1, Math.max(0, this.flash.hold)));
       this.blit(this.adaptMat, next);
       this.expI ^= 1; this.expFirst = false;
       U.tExp.value = next.texture;
@@ -366,6 +371,7 @@ export class PostPipeline {
     U.tScene.value = cur.texture; U.tBloom.value = this.bloom.texture; U.uBloomOn.value = this.bloomOn ? 1 : 0; U.uBloomStr.value = this.bloom.strength / this.bloom.levels;
     U.uAOOn.value = this.aoOn ? 1 : 0; U.uLogF.value = logF;
     U.uExposure.value = renderer.toneMappingExposure;
+    U.uFlash.value.set(this.flash.gain, this.flash.veil);
     if (this.aa === 'none') { this.blit(this.final, null); return; }
     this.blit(this.final, this.ldrRT);
     if (this.aa === 'smaa' && this.smaa) { this.smaa.renderToScreen = true; this.smaa.render(renderer, null, this.ldrRT); this.stats.passes += 3; }

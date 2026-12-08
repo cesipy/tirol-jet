@@ -8,7 +8,9 @@
 //   at(pos, kind = 'explosion', scale = 1) → delay s             positional one-shot at world pos {x,y,z}: arrives after
 //        distance / 340 m/s, distance attenuation, air absorption, panned. kinds: 'explosion' (missile/air burst),
 //        'bomb' (big ground blast), 'secondary' (cook-off / fuel), 'crash', 'impact' (cannon hit), 'pop' (balloon),
-//        'flare', 'launch' (missile motor whoosh), 'bell'. Returns the delay (or -1 if dropped / audio off).
+//        'flare', 'launch' (missile motor whoosh), 'bell', 'faeb' (fuel-air bomb: deep thunderclap + sub-bass + ~11 s rumble).
+//        opt.delay (s) overrides the distance / 340 m/s arrival (FAEB: the shock-front arrival time, faeb.js).
+//        Returns the delay (or -1 if dropped / audio off).
 //   duck(amount 0..1, when?)  dip the engine layers briefly (big explosions do this themselves)
 //   sonicBoom()               play the boom now (normally automatic when Mach rises through 1.0)
 //   radio(kind) → bool       tactical callout 'fox2' | 'splash' | 'missile' | 'winchester' (table RADIO in audio/mix.js):
@@ -241,6 +243,8 @@ const KINDS = {
   //          ref m, vol, lowpass body: [Hz, dur]    crack: [type, Hz, dur, vol]     sub: [f1, f2, dur, vol]
   explosion: { ref: 300, vol: 0.9, body: [380, 1.8], crack: ['bandpass', 1400, 0.45, 0.45], sub: [70, 28, 1.1, 0.3] },
   bomb: { ref: 400, vol: 1.0, body: [190, 2.6], crack: ['bandpass', 900, 0.5, 0.5], sub: [62, 24, 1.4, 0.42], tail: 1 },
+  // FAEB: deep thunderclap (low-passed crack), long sub-bass drop, a second slower sub and a ~11 s rolling rumble tail
+  faeb: { ref: 1400, vol: 1.25, body: [130, 4.2], crack: ['lowpass', 520, 0.9, 0.75], sub: [46, 17, 4.2, 0.75], sub2: [31, 19, 8, 0.45], tail: [95, 11, 0.5] },
   secondary: { ref: 250, vol: 0.75, body: [300, 1.3], crack: ['bandpass', 1100, 0.25, 0.3], sub: [80, 40, 0.6, 0.2] },
   crash: { ref: 250, vol: 1.0, body: [450, 2.2], crack: ['bandpass', 1100, 0.4, 0.5], sub: [65, 30, 1.0, 0.35] },
   impact: { ref: 70, vol: 0.55, body: [700, 0.22], crack: ['bandpass', 2200, 0.08, 0.5] },
@@ -262,7 +266,7 @@ export function at(pos, kind = 'explosion', scale = 1, opt) {
     if (est <= A.shots[qi].est) return -1;
     A.shots[qi].out.gain.setTargetAtTime(0, ac.currentTime, 0.04); A.shots.splice(qi, 1);
   }
-  const delay = Math.min(d / SOUND_SPEED, 12), w = ac.currentTime + delay + 0.01;
+  const delay = opt?.delay >= 0 ? Math.min(opt.delay, 12) : Math.min(d / SOUND_SPEED, 12), w = ac.currentTime + delay + 0.01;
   const pan = makePanner(ref, ctx.quality?.level === 'high'), abs = F('lowpass', absorptionHz(d), 0.5), out = G(K.vol * Math.min(sc, 1.6));
   setPos(pan, pos.x, pos.y, pos.z, true);
   out.connect(abs).connect(pan).connect(A.posIn);
@@ -284,7 +288,11 @@ export function at(pos, kind = 'explosion', scale = 1, opt) {
       cg.connect(out); track(noiseShot(A.white, ty, f, 0.9, v, dur, w, cg, kind === 'launch' ? 0.05 : 0.003), dur);
     }
     if (K.sub) track(oscShot('sine', K.sub[0], K.sub[1], K.sub[3], K.sub[2] * len, w, out, 0.01), K.sub[2] * len);
-    if (K.tail) track(noiseShot(A.brown, 'lowpass', 120, 0.5, 0.35, 4.5 * len, w + 0.3, out, 0.4), 4.8 * len);
+    if (K.sub2) track(oscShot('sine', K.sub2[0], K.sub2[1], K.sub2[3], K.sub2[2] * len, w + 0.15, out, 0.25), K.sub2[2] * len + 0.15);
+    if (K.tail) {   // rolling rumble (echoes off the valley walls): [lowpass Hz, s, gain]; tail: 1 = the bomb default
+      const [tf, td, tv] = Array.isArray(K.tail) ? K.tail : [120, 4.5, 0.35];
+      track(noiseShot(A.brown, 'lowpass', tf, 0.5, tv, td * len, w + 0.3, out, 0.4), td * len + 0.3);
+    }
   }
   if (last) last.onended = () => { try { out.disconnect(); pan.disconnect(); } catch (e) {} };
   A.shots.push({ end, est, out });

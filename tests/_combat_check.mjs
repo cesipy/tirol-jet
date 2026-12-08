@@ -126,15 +126,23 @@ try {
   await page.keyboard.up('Space');
   const aa = await page.evaluate(() => ({ tracers: __tj.combat.tracers.filter(t => t.on).length, int: __tj.combatIntensity, gunHits: __tj.combat.state.gunHits }));
   ok('flak fires at the jet; combat intensity > 0', aa.tracers > 0 && aa.int > 0, JSON.stringify(aa));
-  // --- boss wave
+  // --- wave 4 (n % 8 == 4): the armoured train on the Unterinntalbahn (since 48ac488), not the radar / SAM complex
   await page.evaluate(() => __tj.combat.startWave(4));
   await frames(5);
-  const boss = await page.evaluate(() => { const c = __tj.combat; return { kinds: c.units.filter(u => u.active && u.alive && u.boss).map(u => u.kind).join(','), q: c.state.fighterQueue, name: c.state.bossName }; });
+  const tr = await page.evaluate(() => { const c = __tj.combat; return { cars: c.units.filter(u => u.active && u.alive && u.train).map(u => u.variant || u.kind).join(','), loco: !!c.train?.loco?.alive, q: c.state.fighterQueue }; });
+  ok('wave 4: armoured train (loco + flak / SAM / radar cars) + escort queued', tr.loco && /loco/.test(tr.cars) && /radar/.test(tr.cars) && tr.cars.split(',').length >= 6 && tr.q >= 1, JSON.stringify(tr));
+  await page.evaluate(() => { const c = __tj.combat; c.train.loco.target.hit('bomb', 999); });
+  let bf = await page.evaluate(() => __tj.combat.feed.map(e => e.text));
+  ok('loco destroyed: train stopped in feed', bf.some(t => /PANZERZUG GESTOPPT/.test(t)), bf.slice(-3).join(' | '));
+  // --- boss wave (n % 8 == 0): radar + SAM + flak complex
+  await page.evaluate(() => __tj.combat.startWave(8));
+  await frames(5);
+  const boss = await page.evaluate(() => { const c = __tj.combat; return { kinds: c.units.filter(u => u.active && u.alive && u.boss && !u.train).map(u => u.kind).join(','), q: c.state.fighterQueue, name: c.state.bossName }; });
   ok('boss wave: radar + SAM + flak + escort queued', /radar/.test(boss.kinds) && /sam/.test(boss.kinds) && boss.q === 2, JSON.stringify(boss));
   g = await geo();
   ok('boss wave units above ground / away from towns', g.maxGroundErr < 1.5 && g.minTown >= 800, JSON.stringify(g));
-  await page.evaluate(() => { const c = __tj.combat; for (const u of c.units) if (u.boss && u.alive) u.target.hit('bomb', 999); });
-  const bf = await page.evaluate(() => __tj.combat.feed.map(e => e.text));
+  await page.evaluate(() => { const c = __tj.combat; for (const u of c.units) if (u.boss && !u.train && u.alive) u.target.hit('bomb', 999); });
+  bf = await page.evaluate(() => __tj.combat.feed.map(e => e.text));
   ok('boss destroyed bonus in feed', bf.some(t => /STELLUNG/.test(t)), bf.slice(-3).join(' | '));
   // --- 3 losses -> debrief
   for (let i = 0; i < 3; i++) {

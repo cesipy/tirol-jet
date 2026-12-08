@@ -34,7 +34,7 @@ try {
   // ---- free flight: full tanks, live mass
   await page.click('#btnFree'); await frames(10);
   let st = await G(() => { const c = window.__tj; return { lim: c.fuel.limited(), fuel: c.fuel.state.fuel, mass: c.plane.mass, set: c.fuel.setting() }; });
-  ok('free flight on normal: fuel limits on, full internal fuel, mass = empty + fuel + stores', st.lim && st.fuel > 4900 && st.mass > 17500 && st.mass < 19000 && st.set === 'real', JSON.stringify(st));
+  ok('free flight on normal: fuel limits on, full internal fuel, mass = empty + fuel + stores', st.lim && st.fuel > 4900 && st.mass > 18500 && st.mass < 20000 && st.set === 'real', JSON.stringify(st));
   // airborne high over the Wipptal, 25 km from LOWI, full reheat, burning 30x
   await G(() => {
     const c = window.__tj, p = c.plane, T = c.THREE, w = c.world, pl = w.place('Innsbruck').p;
@@ -59,7 +59,7 @@ try {
   st = await G(() => { const c = window.__tj, p = c.plane; return { out: c.fuel.state.out, fl: p.flameout, eng: p.engine, thrust: p.thrust, alive: p.alive, fuel: c.fuel.state.fuel, mass: p.mass, stats: document.getElementById('stats').innerText.replace(/\s+/g, ' ') }; });
   ok('FUEL LOW + fuelOut events', (await seen('fuelLow')).length >= 1 && (await seen('fuelOut')).length === 1);
   ok('flameout: no fuel, engines spooled down, no thrust, still flying (glide)', st.out && st.fl && st.fuel === 0 && st.eng < 0.05 && st.thrust < 2000 && st.alive && /FLAMEOUT/.test(st.stats), JSON.stringify(st));
-  ok('mass lighter with empty tanks', st.mass < 14000, `mass ${st.mass}`);
+  ok('mass lighter with empty tanks (dry + stores incl. the 950 kg FAEB)', st.mass < 15000, `mass ${st.mass}`);
   await page.screenshot({ path: `${OUT}/hud_flameout.png` });
 
   // ---- ground service at LOWI: put the jet on the runway, stopped (as after a landing); fire a missile first

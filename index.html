@@ -573,5 +573,18 @@
 <script>document.getElementById("primerControls").addEventListener("click", e => { e.preventDefault(); document.getElementById("btnControls").click(); });</script>
   <!-- Cloudflare Web Analytics (same site as cesipy.github.io) -->
   <script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "4607e4d2628345e4b4735caaa83aba09"}'></script>
+  <!-- GoatCounter: page views + "start" (first mode chosen, per mode) and "played-1min" (60 s after the first start) -->
+  <script data-goatcounter="https://cesipy.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+  <script>(() => {
+    const ev = (path, title) => { try { window.goatcounter?.count?.({ path, title, event: true }); } catch (e) {} };
+    let started = false;
+    for (const [id, mode] of [['btnFree', 'free'], ['btnRace', 'race'], ['btnCombat', 'combat'], ['btnLanding', 'landing']])
+      document.getElementById(id)?.addEventListener('click', () => {
+        ev('start-' + mode, 'Start: ' + mode);
+        if (started) return; started = true;
+        ev('start', 'Start (first of the visit)');
+        setTimeout(() => ev('played-1min', 'Still playing after 1 min'), 60000);
+      });
+  })();</script>
 </body>
 </html>

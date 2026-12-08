@@ -1,4 +1,10 @@
-// Trees: instanced low-poly conifers / broadleaf trees on the FOREST mask around the camera.
+// Trees: instanced foliage-card conifers / broadleaf trees on the FOREST mask around the camera.
+// Look: alpha-tested (not blended) cards with procedural leaf / spruce-branch textures (one atlas, built at init). Near
+// LOD = real card meshes (spruce: stem, dark core, ~46 drooping branch cards on a spiral + hanging twig curtains;
+// broadleaf: stem, limbs, 20 leaf-cluster cards on a shell + 3 inner ones, moved per tree). Far LOD = impostors of
+// exactly those meshes (rendered into the atlas on the CPU): a camera-facing side view + a horizontal top view, and
+// per instance up to 3 trees (2 satellites grow in where the instance density thins out) -> closed canopy far out.
+// The two LODs cross-fade with a complementary screen dither between uLodD.y and uLodD.x.
 // One candidate per forest pixel (~8 m, jittered, stable hash) + a second one per pixel close to the camera.
 // Density falls off with distance: tree i is shown while hash_i < keep(dist). The vertex shader evaluates keep()
 // every frame with the live camera position and shrinks trees smoothly as they leave -> no popping, no hard ring.
@@ -18,22 +24,22 @@
 // tiles hit by new circles (or restored on a reset/epoch) get colour/damage patches (iDmg: level, fall direction).
 // Level by u = distance / r: < ~0.3 knocked down (lying radially away from the impact, crown stripped), < ~0.6 burnt
 // black snag without foliage, up to the burn edge scorched brown crowns (fading out).
-// Shadows: the depth twin (shadows.js clones the material) gets a minimal vertex shader (no normals / varyings) and
-// culls invisible instances outright.
+// Shadows: the depth twin (shadows.js clones the material) gets a minimal vertex shader (no light / varyings but the
+// uv), an alpha-tested fragment shader, culls invisible instances outright and turns the far impostors to the sun.
 import { ctx, THREE } from './ctx.js';
 import * as SKY from './sky.js';
-import { TP, createCore } from './trees.worker.js';
+import { TP, KEEP_P, createCore } from './trees.worker.js';
 import { SHADOW_GLSL } from './shadows.js';
 
-const MAXN = Math.min(50000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
+const MAXN = Math.min(80000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
 const HYST = 260;                                    // margin: trees are included for a camera HYST metres closer
 const PRED_T = 1.2;                                  // look-ahead along the velocity (s)
 const UPLOAD_BYTES = 0.5e6;                          // max instance data written / uploaded per frame
 const FLUSH_EVERY = 6, MERGE_GAP = 128;
 const INFLIGHT = 48;                                 // max tile requests queued in the worker
-const IB = 16 + 16 + 3 + 2;                          // bytes per instance (iPos, iData, iCol, iDmg)
+const IB = 16 + 16 + 3 + 2 + 4;                      // bytes per instance (iPos, iData, iCol, iDmg, iExt)
 const Q = { high: { R: 4000, D0: 420 }, medium: { R: 3000, D0: 330 }, low: { R: 2000, D0: 240 } };
-const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uNight: { value: 0 }, uT: { value: 0 } };
+const U = { uCam: { value: new THREE.Vector3() }, uR: { value: 4200 }, uD0: { value: 480 }, uSun: { value: new THREE.Vector3(0, 1, 0) }, uFwd: { value: new THREE.Vector3(0, 0, -1) }, uCone: { value: 0 }, uT: { value: 0 } };
 let FM, FW, FH, PX, PZ, world, photo = null, photoW = 0, photoH = 0;
 const kinds = [];   // [conifer, broadleaf] {mesh, geo, P, D, C, M, used, low, top, cap}
 let enabled = true, seenB = null, logged = false, frame = 0;
@@ -51,207 +57,491 @@ function quality() {
   return o;
 }
 // must match the vertex shader
-const keep = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, 2.3)) * Math.min(1, Math.max(0, (R - d) / 500));
+const keep = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, KEEP_P)) * Math.min(1, Math.max(0, (R - d) / 500));
 const keep2 = (d, D0) => Math.min(1, Math.max(0, (D0 * 0.9 - d) / 200));
 
-// ---------------------------------------------------------------- geometry
-// Two LOD meshes per kind share the instance buffers: `near` (detailed crowns) draws the trees closer than uLodD.x, `far`
-// the rest (the other mesh's vertex shader moves them out of the clip volume). Between uLodD.y and uLodD.x the near
-// crown morphs into exactly the far shape (geomorph: the extra vertices slide onto the coarse surface), so the swap
-// does not pop.
-// Vertex attributes: position, normal (broadleaf crown: unit direction from the crown centre - the shape is evaluated in
-// the vertex shader per instance), aInfo = (ambient occlusion, 1 = trunk, branch id for per-tree jitter (0 none),
-// morph type: 0 none, 1 broadleaf edge midpoint of the coarse directions aPa / aPb, 2 conifer: slides to aPa).
-function geoBuilder() {
-  const B = { pos: [], nor: [], info: [], pa: [], pb: [], idx: [] };
-  B.v = (p, n, info, pa = p, pb = p) => { B.pos.push(...p); B.nor.push(...n); B.info.push(...info); B.pa.push(...pa); B.pb.push(...pb); return B.pos.length / 3 - 1; };
-  return B;
-}
-function trunk(B, sides, r0, r1, y1, ao) {   // open tapered cylinder (the crown hides its top)
-  const b = B.pos.length / 3;
-  for (let k = 0; k < sides; k++) {
-    const a = k / sides * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
-    B.v([c * r0, 0, s * r0], [c, 0, s], [ao * 0.8, 1, 0, 0]); B.v([c * r1, y1, s * r1], [c, 0, s], [ao, 1, 0, 0]);
-  }
-  for (let k = 0; k < sides; k++) { const a = b + 2 * k, c = b + 2 * ((k + 1) % sides); B.idx.push(a, c, a + 1, c, c + 1, a + 1); }
-}
-// conifer (spruce / fir): stacked drooping skirts with a star-shaped rim (branch tips low and long, notches short and
-// high). Far LOD = 2 plain cones; the 4 near tiers slide onto them (tiers 1, 2 -> cone 1, tiers 3, 4 -> cone 2).
-const CONE_FAR = [[0.1, 0.68, 0.5], [0.42, 1.0, 0.33]];   // [base y, apex y, radius]
-const CONE_NEAR = [[0.05, 0.46, 0.5, 0], [0.24, 0.66, 0.43, 0], [0.43, 0.84, 0.31, 1], [0.6, 1.0, 0.2, 1]];
-function coniferGeo(near) {
-  const B = geoBuilder(), S = 8;
-  trunk(B, near ? 5 : 3, 0.05, 0.02, 0.4, 0.5);
-  const tiers = near ? CONE_NEAR : CONE_FAR.map(t => [...t, -1]);
-  tiers.forEach(([y0, y1, r, f], ti) => {
-    const F = f >= 0 ? CONE_FAR[f] : null, top = (ti + 1) / tiers.length;
-    const apex = B.v([0, y1, 0], [0, 1, 0], [0.75 + 0.25 * top, 0, 0, F ? 2 : 0], F ? [0, F[1], 0] : undefined);
-    const ring = [];
-    for (let k = 0; k < S; k++) {
-      const a = (k / S) * Math.PI * 2 + ti * 0.9, c = Math.cos(a), s = Math.sin(a);
-      const tip = near ? k % 2 === 0 : true, rr = r * (tip ? 1 : 0.74), yy = y0 + (near ? (tip ? -0.025 : 0.03) : 0);
-      const n = new THREE.Vector3(c, tip ? 0.55 : 0.8, s).normalize();
-      const ao = (0.42 + 0.38 * top) * (tip ? 1 : 0.85);
-      ring.push(B.v([c * rr, yy, s * rr], [n.x, n.y, n.z], [ao, 0, near ? 1 + ti * S + k : 0, F ? 2 : 0], F ? [c * F[2], F[0], s * F[2]] : undefined));
+// ---------------------------------------------------------------- foliage atlas (procedural, built once at init)
+// One RGBA8 texture, 2048 x 1024, own mip chain (alpha scaled per cell and level so the alpha-tested coverage stays the
+// same in every mip: distant crowns do not thin out). R = leaf shade (0 deep inside the crown .. 1 outer leaf; albedo +
+// occlusion), G / B = normal x / y in the card's frame, A = coverage.
+//  left half, 4 cells of 512: two spruce branch fans (twigs with needles, base at the cell bottom), two broadleaf
+//    leaf clusters (layered leaf blobs, dark inside); painted with canvas 2D
+//  right half: the far-LOD impostors, rendered here on the CPU from the near meshes below with those leaf textures
+//    (z-buffered, 2x supersampled): per kind 2 variants x (side view 256 x 512 with the sphere normal baked, top view
+//    256 x 256); + a bark cell
+const ATW = 2048, ATH = 1024;
+const CELL = { fanA: [0, 0], fanB: [512, 512], leafA: [512, 0], leafB: [0, 512] };
+const IMP_X = [1024, 1536], BARK = [1032, 776, 240, 240], MASS = [1288, 776, 240, 240];   // impostor cells of kind k: x = IMP_X[k] (+ 256 for variant B)
+const HW = 0.62, BBH = 1.04;                                // impostor half width (crown widths), height (tree heights)
+const ASPECT = [0.31, 0.62];                                // representative crown width / height (impostor normals, depth)
+const mulberry = a => () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+// spruce branch seen from above: 5 main twigs fanning out of the cell's bottom centre, side twigs, needles; a dark
+// under-layer first, brighter towards the tips
+function paintFan(g, ox, oy, rnd) {
+  const S = 512, segs = [];
+  const grow = (x, y, ang, len, lvl, wd, tone) => {
+    const n = Math.max(2, Math.round(len / 5)); let side = rnd() < 0.5 ? 1 : -1;
+    for (let i = 0; i < n; i++) {
+      const t = i / n; ang += (rnd() - 0.5) * 0.1;
+      const nx = x + Math.sin(ang) * 5, ny = y - Math.cos(ang) * 5;
+      segs.push(x, y, nx, ny, ang, tone, wd * (1 - 0.65 * t));
+      x = nx; y = ny;
+      if (lvl < 2 && i > 0 && i % 3 === 0) { side = -side; grow(x, y, ang + side * (0.7 + rnd() * 0.3), len * (lvl ? 0.3 : 0.28) * (1 - 0.75 * t) + 8, lvl + 1, lvl ? 6 : 8.5, (rnd() - 0.5) * 0.3); }
     }
-    for (let k = 0; k < S; k++) B.idx.push(apex, ring[(k + 1) % S], ring[k]);
-  });
-  return mkGeo(B);
-}
-// broadleaf crown on an icosphere (far: icosahedron, near: one subdivision = 42 directions, the 30 edge midpoints morph
-// onto the midpoint of their coarse edge); the crown shape itself (lobes, per-tree variation) is made in the vertex shader
-const ICO = (() => {
-  const t = (1 + Math.sqrt(5)) / 2, v = [[-1, t, 0], [1, t, 0], [-1, -t, 0], [1, -t, 0], [0, -1, t], [0, 1, t], [0, -1, -t], [0, 1, -t], [t, 0, -1], [t, 0, 1], [-t, 0, -1], [-t, 0, 1]]
-    .map(p => new THREE.Vector3(...p).normalize());
-  const f = [[0, 11, 5], [0, 5, 1], [0, 1, 7], [0, 7, 10], [0, 10, 11], [1, 5, 9], [5, 11, 4], [11, 10, 2], [10, 7, 6], [7, 1, 8], [3, 9, 4], [3, 4, 2], [3, 2, 6], [3, 6, 8], [3, 8, 9], [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1]];
-  return { v, f };
-})();
-function broadleafGeo(near) {
-  const B = geoBuilder();
-  trunk(B, near ? 5 : 3, 0.034, 0.02, 0.44, 0.55);
-  const base = B.pos.length / 3, A = d => d.toArray();
-  ICO.v.forEach(d => B.v(A(d), A(d), [1, 0, 0, 0]));
-  if (!near) { for (const [a, b, c] of ICO.f) B.idx.push(base + a, base + b, base + c); return mkGeo(B); }
-  const mid = new Map(), M = (a, b) => {
-    const key = a < b ? a + '_' + b : b + '_' + a;
-    if (!mid.has(key)) { const d = ICO.v[a].clone().add(ICO.v[b]).normalize(); mid.set(key, B.v(A(d), A(d), [1, 0, 0, 1], A(ICO.v[a]), A(ICO.v[b]))); }
-    return mid.get(key);
   };
-  for (const [a, b, c] of ICO.f) {
-    const ab = M(a, b), bc = M(b, c), ca = M(c, a), A0 = base + a, B0 = base + b, C0 = base + c;
-    B.idx.push(A0, ab, ca, ab, B0, bc, ca, bc, C0, ab, bc, ca);
+  const A = [-0.5, -0.25, 0, 0.25, 0.5], Ls = [0.7, 0.88, 0.97, 0.88, 0.7];
+  for (let b = 0; b < 5; b++) grow(256 + A[b] * 20, 506, A[b] + (rnd() - 0.5) * 0.1, (S - 26) * Ls[b] * (0.9 + 0.1 * rnd()), 0, 9, 0);
+  g.save(); g.translate(ox, oy); g.beginPath(); g.rect(3, 3, S - 6, S - 6); g.clip(); g.lineCap = 'round';
+  const line = (x0, y0, x1, y1, w, sh) => { const v = Math.round(255 * Math.min(1, Math.max(0.05, sh))); g.strokeStyle = `rgb(${v},${v},${v})`; g.lineWidth = w; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); };
+  for (let pass = 0; pass < 3; pass++) for (let q = 0; q < segs.length; q += 7) {
+    const x = segs[q], y = segs[q + 1], x1 = segs[q + 2], y1 = segs[q + 3], ang = segs[q + 4], wd = segs[q + 6];
+    const rr = Math.min(1, Math.hypot(x - 256, y - 506) / 470), top = 0.34 + 0.42 * rr + segs[q + 5];
+    if (pass === 0) line(x, y + 3, x1, y1 + 3, wd * 1.5 + 5, 0.15 + 0.12 * rnd());           // shaded underside
+    else if (pass === 1) {
+      line(x, y, x1, y1, wd * 1.2 + 2, top + (rnd() - 0.5) * 0.16);                           // the frond
+      for (let sgn = -1; sgn <= 1; sgn += 2) for (let m = 0; m < 2; m++) {                    // needle fringe
+        const a = ang + sgn * (0.6 + 0.5 * rnd()), l = wd * 0.6 + 3 + 3 * rnd(), bx = x + (x1 - x) * rnd(), by = y + (y1 - y) * rnd();
+        line(bx, by, bx + Math.sin(a) * l, by - Math.cos(a) * l, 1.7, top + 0.1 + (rnd() - 0.5) * 0.3);
+      }
+    } else line(x, y, x1, y1, Math.max(1, wd * 0.28), top * 0.55);                            // darker midrib
   }
-  return mkGeo(B);
+  g.restore();
 }
+// broadleaf spray: ~16 leaf clusters on twigs, each three layers of small leaves (dark and wide first, bright centre last)
+function paintLeaves(g, ox, oy, rnd) {
+  const S = 512, blobs = [[256, 256, 62]];
+  for (let tries = 0; blobs.length < 17 && tries < 400; tries++) {
+    const a = rnd() * 6.283, r = S * 0.39 * Math.sqrt(rnd()) * (0.8 + 0.2 * Math.sin(a * 3 + 1)), x = 256 + Math.cos(a) * r, y = 256 + Math.sin(a) * r;
+    if (blobs.every(b => Math.hypot(b[0] - x, b[1] - y) > S * 0.115)) blobs.push([x, y, S * (0.075 + 0.05 * rnd())]);
+  }
+  const gauss = () => (rnd() + rnd() + rnd() - 1.5) * 0.82;
+  g.save(); g.translate(ox, oy); g.beginPath(); g.rect(3, 3, S - 6, S - 6); g.clip();
+  g.strokeStyle = 'rgb(50,50,50)'; g.lineCap = 'round';
+  for (const b of blobs) { g.lineWidth = 2 + 2 * rnd(); g.beginPath(); g.moveTo(256, 256); g.quadraticCurveTo((256 + b[0]) / 2 + (rnd() - 0.5) * 40, (256 + b[1]) / 2 + (rnd() - 0.5) * 40, b[0], b[1]); g.stroke(); }
+  const base = [0.24, 0.55, 0.92], spread = [1.0, 0.82, 0.55], cnt = [170, 130, 90];
+  for (let l = 0; l < 3; l++) for (const b of blobs) for (let i = 0; i < cnt[l]; i++) {
+    const x = b[0] + gauss() * b[2] * spread[l] * 1.25, y = b[1] + gauss() * b[2] * spread[l] * 1.25, a = 4 + 3.5 * rnd();
+    const v = Math.round(255 * Math.min(1, base[l] * (0.75 + 0.5 * rnd())));
+    g.fillStyle = `rgb(${v},${v},${v})`;
+    g.beginPath(); g.ellipse(x, y, a, a * (0.45 + 0.25 * rnd()), rnd() * 3.14, 0, 6.283); g.fill();
+  }
+  g.restore();
+}
+
+// ---- meshes (CPU): unit tree space (x, z in crown widths, y in tree heights), uv in atlas pixels
+// info = (occlusion, type: 0 crown card / 1 wood / 2 far side billboard / 3 far top card, card id, far sub-tree)
+const newMesh = () => ({ pos: [], nor: [], uv: [], info: [], pa: [], idx: [] });
+const addV = (M, p, n, uv, info, pa) => { M.pos.push(p[0], p[1], p[2]); M.nor.push(n[0], n[1], n[2]); M.uv.push(uv[0], uv[1]); M.info.push(info[0], info[1], info[2], info[3]); M.pa.push(...(pa || p)); return M.pos.length / 3 - 1; };
+const nrm3 = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+function wood(M, sides, r0, r1, a, b, ao) {   // tapered stem from a to b (bark cell)
+  const s0 = M.pos.length / 3;
+  for (let k = 0; k <= sides; k++) {
+    const an = k / sides * Math.PI * 2, c = Math.cos(an), s = Math.sin(an), u = BARK[0] + BARK[2] * k / sides;
+    addV(M, [a[0] + c * r0, a[1], a[2] + s * r0], [c, 0, s], [u, BARK[1] + BARK[3]], [ao * 0.8, 1, 0, 0]);
+    addV(M, [b[0] + c * r1, b[1], b[2] + s * r1], [c, 0, s], [u, BARK[1]], [ao, 1, 0, 0]);
+  }
+  for (let k = 0; k < sides; k++) { const q = s0 + 2 * k; M.idx.push(q, q + 2, q + 1, q + 2, q + 3, q + 1); }
+}
+// spruce: a stem to the tip and 34 drooping branch cards on a golden-angle spiral (no rings), long at the base, short
+// and steep at the top, each a trapezoid with a branch-fan texture; 2 crossed cards as the leader
+function coniferMesh() {
+  const M = newMesh(), rnd = mulberry(7), N = 46;
+  wood(M, 5, 0.04, 0.004, [0, 0, 0], [0, 1.0, 0], 0.5);
+  { // opaque dark core (needle mass around the stem): the crown is never see-through
+    const s0 = M.pos.length / 3, S = 6;
+    for (let k = 0; k <= S; k++) {
+      const a = k / S * Math.PI * 2, c = Math.cos(a), s = Math.sin(a), u = MASS[0] + MASS[2] * k / S;
+      addV(M, [c * 0.2, 0.15, s * 0.2], nrm3([c, 0.25, s]), [u, MASS[1] + MASS[3]], [0.22, 0, 0, 0], [0, 0.5, 0]);
+      addV(M, [c * 0.004, 0.97, s * 0.004], nrm3([c, 0.25, s]), [u, MASS[1]], [0.45, 0, 0, 0], [0, 0.5, 0]);
+    }
+    for (let k = 0; k < S; k++) { const q = s0 + 2 * k; M.idx.push(q, q + 2, q + 1, q + 2, q + 3, q + 1); }
+  }
+  for (let i = 0; i < N; i++) {
+    const f = i / (N - 1), a = i * 2.39996 + rnd() * 0.5, c = Math.cos(a), s = Math.sin(a);
+    const y = 0.11 + 0.86 * Math.pow(f, 0.92) + (rnd() - 0.5) * 0.02 * (1 - f);
+    const L = (0.47 * Math.pow(1 - f, 0.85) + 0.035) * (0.85 + 0.3 * rnd());
+    const cell = i & 1 ? CELL.fanB : CELL.fanA, id = 1 + i, piv = [c * L * 0.5, y, s * L * 0.5], tw = (rnd() - 0.5) * 0.08 * L;
+    // 3 cross sections: at the stem, half way out (still rising a little), the hanging tip (slightly twisted)
+    const sec = [[0.01, y + 0.1 * L, 0.12 * L, 60, 508, 0.3 + 0.25 * f, [c * 0.2, 0.98, s * 0.2], 0],
+      [0.55 * L, y + 0.03 * L, 0.4 * L, 190, 256, 0.55 + 0.25 * f, [c * 0.5, 0.86, s * 0.5], -0.3 * tw],
+      [L, y - 0.2 * L, 0.54 * L, 252, 4, 0.74 + 0.26 * f, [c * 0.9, 0.45, s * 0.9], tw]];
+    let v0 = M.pos.length / 3;
+    for (const [r, yy, w, du, v, ao, n, t] of sec) {
+      addV(M, [c * r + s * w, yy + t, s * r - c * w], nrm3(n), [cell[0] + 256 - du, cell[1] + v], [ao, 0, id, 0], piv);
+      addV(M, [c * r - s * w, yy - t, s * r + c * w], nrm3(n), [cell[0] + 256 + du, cell[1] + v], [ao, 0, id, 0], piv);
+    }
+    M.idx.push(v0, v0 + 1, v0 + 3, v0, v0 + 3, v0 + 2, v0 + 2, v0 + 3, v0 + 5, v0 + 2, v0 + 5, v0 + 4);
+    if (i % 2 === 0 && f < 0.9) {   // hanging twig curtain under the branch (vertical card along it): body from the side
+      const n = [-s, 0.3, c], hd = 0.3 * L; v0 = M.pos.length / 3;
+      addV(M, [c * 0.05, y + 0.08 * L, s * 0.05], nrm3([n[0] + c * 0.3, 0.5, n[2] + s * 0.3]), [cell[0] + 256, cell[1] + 500], [0.4, 0, id, 0], piv);
+      addV(M, [c * L, y - 0.2 * L, s * L], nrm3([c, 0.4, s]), [cell[0] + 256, cell[1] + 30], [0.8, 0, id, 0], piv);
+      addV(M, [c * L * 0.95, y - 0.2 * L - hd, s * L * 0.95], nrm3([c, 0.1, s]), [cell[0] + 490, cell[1] + 110], [0.6, 0, id, 0], piv);
+      addV(M, [c * 0.05, y + 0.08 * L - hd * 0.6, s * 0.05], nrm3([n[0] + c * 0.3, 0.3, n[2] + s * 0.3]), [cell[0] + 420, cell[1] + 500], [0.3, 0, id, 0], piv);
+      M.idx.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
+    }
+  }
+  return M;
+}
+// broadleaf: stem + 3 limbs, 20 leaf cards on a flattened sphere shell (roughly tangent, randomly tilted and rolled)
+// + 3 big dark cards through the middle; normals = sphere normals (soft crown shading, no card look)
+const CROWN_C = [0, 0.62, 0], CROWN_R = [0.5, 0.37, 0.5];
+function broadMesh() {
+  const M = newMesh(), rnd = mulberry(11), C = CROWN_C, R = CROWN_R, N = 20;
+  wood(M, 5, 0.03, 0.02, [0, 0, 0], [0, 0.5, 0], 0.55);
+  for (let b = 0; b < 3; b++) { const a = b * 2.1 + 0.4; wood(M, 3, 0.014, 0.004, [0, 0.4, 0], [Math.cos(a) * 0.22, 0.76, Math.sin(a) * 0.22], 0.5); }
+  const card = (ds, u, v, hs, ao, d, id, cell) => {
+    const piv = [C[0] + R[0] * ds[0], C[1] + R[1] * ds[1], C[2] + R[2] * ds[2]], fl = rnd() < 0.5 ? 1 : 0, v0 = M.pos.length / 3;
+    for (const [cx, cy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      const q = [ds[0] + (u[0] * cx + v[0] * cy) * hs, ds[1] + (u[1] * cx + v[1] * cy) * hs, ds[2] + (u[2] * cx + v[2] * cy) * hs];
+      const n = nrm3([q[0] * 0.8 + d[0] * 0.4, q[1] * 0.8 + d[1] * 0.4 + 0.12, q[2] * 0.8 + d[2] * 0.4]);
+      const ux = (fl ? -cx : cx) > 0 ? 508 : 4, uy = cy > 0 ? 4 : 508;
+      addV(M, [C[0] + R[0] * q[0], C[1] + R[1] * q[1], C[2] + R[2] * q[2]], n, [cell[0] + ux, cell[1] + uy], [ao, 0, id, 0], piv);
+    }
+    M.idx.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
+  };
+  for (let i = 0; i < N; i++) {
+    const yy = 0.95 - 1.7 * (i + 0.5) / N, r = Math.sqrt(1 - yy * yy), a = i * 2.39996 + rnd() * 0.6, d = [r * Math.cos(a), yy, r * Math.sin(a)];
+    const ds = [d[0] * 0.72, (d[1] < 0 ? d[1] * 0.62 : d[1]) * 0.72, d[2] * 0.72];
+    const n = nrm3([d[0] + (rnd() - 0.5) * 0.9, d[1] + (rnd() - 0.5) * 0.9, d[2] + (rnd() - 0.5) * 0.9]);
+    let u = nrm3(cross3(n, Math.abs(n[1]) > 0.9 ? [1, 0, 0] : [0, 1, 0])), v = cross3(n, u);
+    const ro = rnd() * 6.283, cr = Math.cos(ro), sr = Math.sin(ro);
+    [u, v] = [[u[0] * cr + v[0] * sr, u[1] * cr + v[1] * sr, u[2] * cr + v[2] * sr], [v[0] * cr - u[0] * sr, v[1] * cr - u[1] * sr, v[2] * cr - u[2] * sr]];
+    const t = Math.min(1, Math.max(0, (d[1] + 0.8) / 1.4));
+    card(ds, u, v, 0.54 + 0.2 * rnd(), 0.6 + 0.4 * t * t * (3 - 2 * t), d, 1 + i, i & 1 ? CELL.leafB : CELL.leafA);
+  }
+  for (let j = 0; j < 3; j++) {
+    const b = j * 1.047 + rnd() * 0.5;
+    card([(rnd() - 0.5) * 0.2, 0.04, (rnd() - 0.5) * 0.2], [Math.cos(b), 0, Math.sin(b)], [0, 1, 0], 0.74, 0.42, [0, 0.3, 0], 30 + j, j & 1 ? CELL.leafA : CELL.leafB);
+  }
+  return M;
+}
+// far LOD: per instance 3 trees (the instance's own + 2 satellites that grow in as the instance density thins out with
+// distance), each one camera-facing side impostor + one horizontal top-view card
+function farMesh(kind) {
+  const M = newMesh(), x0 = IMP_X[kind], cu = (x0 + 128) / ATW;
+  for (let sub = 0; sub < 3; sub++) {
+    let v0 = M.pos.length / 3;
+    const tw = kind ? 1 : 0.32;   // spruce: a trapezoid around the cone (fewer empty texels to test)
+    for (const [x, y] of [[-0.5, 0], [0.5, 0], [0.5 * tw, 1], [-0.5 * tw, 1]]) addV(M, [x, y, 0], [0, 0, 1], [x0 + 0.5 + (x + 0.5) * 255, 0.5 + (1 - y) * 511], [1, 2, 0, sub], [cu, 0, 0]);
+    M.idx.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
+    v0 = M.pos.length / 3;
+    for (const [x, z] of [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]) addV(M, [x, 0, z], [0, 1, 0], [x0 + 0.5 + (x + 0.5) * 255, 512.5 + (z + 0.5) * 255], [1, 3, 0, sub], [cu, 0, 0]);
+    M.idx.push(v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3);
+  }
+  return M;
+}
+// per-tree variation of the near mesh as in the vertex shader (for the two impostor variants)
+function jitterMesh(M, kind, seed) {
+  const P = Float32Array.from(M.pos), jit = (d, s) => { const x = Math.sin((d[0] * 12.99 + d[1] * 78.23 + d[2] * 37.72) * 43758.55 + s * 17); return x - Math.floor(x) - 0.5; };
+  for (let v = 0; v < P.length / 3; v++) {
+    if (M.info[4 * v + 1] > 0.5) continue;
+    if (kind) {
+      const pv = [M.pa[3 * v], M.pa[3 * v + 1], M.pa[3 * v + 2]], j = jit(pv, seed), j2 = jit([pv[2], pv[0], pv[1]], seed + 0.3);
+      for (let c = 0; c < 3; c++) P[3 * v + c] = pv[c] + (P[3 * v + c] - pv[c]) * (1 + 0.4 * j) + (pv[c] - CROWN_C[c]) * 0.36 * j2;
+    } else { const s = 1 + 0.16 * Math.sin(seed * 40 + M.info[4 * v + 2] * 2.3); P[3 * v] *= s; P[3 * v + 2] *= s; }
+  }
+  return P;
+}
+// software rasteriser: mesh M (positions P) seen from the side (camera on +z, x right, y up) or from above into the
+// atlas cell at (cx, cy), cw x ch pixels, 2 x 2 supersampled, alpha-tested against the leaf cells of atlas level 0
+function rasterImpostor(M, P, top, asp, A0, cx, cy, cw, ch) {
+  const SS = 2, W = cw * SS, H = ch * SS, nv = P.length / 3;
+  const dep = new Float32Array(W * H).fill(-1e9), sh = new Float32Array(W * H), nx = new Float32Array(W * H), ny = new Float32Array(W * H), cov = new Uint8Array(W * H);
+  const X = new Float32Array(nv), Y = new Float32Array(nv), D = new Float32Array(nv), UV = M.uv, NO = M.nor, IN = M.info;
+  for (let v = 0; v < nv; v++) {
+    X[v] = (P[3 * v] / (2 * HW) + 0.5) * W;
+    if (top) { Y[v] = (P[3 * v + 2] / (2 * HW) + 0.5) * H; D[v] = P[3 * v + 1]; } else { Y[v] = (1 - P[3 * v + 1] / BBH) * H; D[v] = P[3 * v + 2] * asp; }
+  }
+  for (let t = 0; t < M.idx.length; t += 3) {
+    const a = M.idx[t], b = M.idx[t + 1], c = M.idx[t + 2];
+    const area = (X[b] - X[a]) * (Y[c] - Y[a]) - (X[c] - X[a]) * (Y[b] - Y[a]); if (Math.abs(area) < 1e-6) continue;
+    const inv = 1 / area, wd = IN[4 * a + 1] > 0.5;
+    const x0 = Math.max(0, Math.floor(Math.min(X[a], X[b], X[c]))), x1 = Math.min(W - 1, Math.ceil(Math.max(X[a], X[b], X[c])));
+    const y0 = Math.max(0, Math.floor(Math.min(Y[a], Y[b], Y[c]))), y1 = Math.min(H - 1, Math.ceil(Math.max(Y[a], Y[b], Y[c])));
+    for (let py = y0; py <= y1; py++) for (let px = x0; px <= x1; px++) {
+      const fx = px + 0.5, fy = py + 0.5;
+      const w0 = ((X[b] - fx) * (Y[c] - fy) - (X[c] - fx) * (Y[b] - fy)) * inv; if (w0 < 0) continue;
+      const w1 = ((X[c] - fx) * (Y[a] - fy) - (X[a] - fx) * (Y[c] - fy)) * inv; if (w1 < 0) continue;
+      const w2 = 1 - w0 - w1; if (w2 < 0) continue;
+      const k = py * W + px, d = w0 * D[a] + w1 * D[b] + w2 * D[c]; if (d <= dep[k]) continue;
+      const u = w0 * UV[2 * a] + w1 * UV[2 * b] + w2 * UV[2 * c], v = w0 * UV[2 * a + 1] + w1 * UV[2 * b + 1] + w2 * UV[2 * c + 1];
+      const q = ((v | 0) * ATW + (u | 0)) * 4; if (A0[q + 3] < 128) continue;
+      const n0 = w0 * NO[3 * a] + w1 * NO[3 * b] + w2 * NO[3 * c], n1 = w0 * NO[3 * a + 1] + w1 * NO[3 * b + 1] + w2 * NO[3 * c + 1], n2 = w0 * NO[3 * a + 2] + w1 * NO[3 * b + 2] + w2 * NO[3 * c + 2];
+      const nl = 1 / (Math.hypot(n0, n1, n2) || 1);
+      dep[k] = d; cov[k] = 1; nx[k] = n0 * nl; ny[k] = (top ? n2 : n1) * nl;
+      const f = top ? Math.min(1, Math.max(0, d)) : Math.min(1, Math.max(0, d / asp + 0.5));   // depth cue: inside / far side / low = darker
+      sh[k] = wd ? 0.2 : A0[q] / 255 * (w0 * IN[4 * a] + w1 * IN[4 * b] + w2 * IN[4 * c]) * (top ? 0.5 + 0.5 * f : 0.72 + 0.28 * f);
+    }
+  }
+  for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
+    let n = 0, s = 0, a = 0, b = 0;
+    for (let dj = 0; dj < SS; dj++) for (let di = 0; di < SS; di++) { const k = (j * SS + dj) * W + i * SS + di; if (cov[k]) { n++; s += sh[k]; a += nx[k]; b += ny[k]; } }
+    const o = ((cy + j) * ATW + cx + i) * 4;
+    if (!n) { A0[o + 3] = 0; continue; }
+    A0[o] = Math.min(255, s / n * 255); A0[o + 1] = 128 + 127 * a / n; A0[o + 2] = 128 + 127 * b / n; A0[o + 3] = 255 * n / (SS * SS);
+  }
+}
+function buildMips(A0, cells) {
+  const levels = [{ data: A0, width: ATW, height: ATH }];
+  for (let w = ATW, h = ATH, src = A0; w > 1 || h > 1;) {
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1), dst = new Uint8Array(nw * nh * 4);
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
+      let sa = 0, r = 0, g = 0, b = 0, r0 = 0, g0 = 0, b0 = 0;
+      for (let k = 0; k < 4; k++) {
+        const q = (Math.min(h - 1, 2 * y + (k >> 1)) * w + Math.min(w - 1, 2 * x + (k & 1))) * 4, a = src[q + 3];
+        sa += a; r += src[q] * a; g += src[q + 1] * a; b += src[q + 2] * a; r0 += src[q]; g0 += src[q + 1]; b0 += src[q + 2];
+      }
+      const o = (y * nw + x) * 4;
+      if (sa > 0) { dst[o] = r / sa; dst[o + 1] = g / sa; dst[o + 2] = b / sa; } else { dst[o] = r0 / 4; dst[o + 1] = g0 / 4; dst[o + 2] = b0 / 4; }
+      dst[o + 3] = sa / 4;
+    }
+    levels.push({ data: dst, width: nw, height: nh }); src = dst; w = nw; h = nh;
+  }
+  const hist = new Uint32Array(256);
+  for (const [cx, cy, cw, ch] of cells) {   // same alpha-test coverage in every level
+    let c0 = 0;
+    for (let y = cy; y < cy + ch; y++) for (let x = cx; x < cx + cw; x++) if (A0[(y * ATW + x) * 4 + 3] >= 128) c0++;
+    c0 /= cw * ch;
+    for (let L = 1; L < levels.length; L++) {
+      const lv = levels[L], x0 = cx >> L, y0 = cy >> L, w = cw >> L, h = ch >> L; if (w < 4 || h < 4) break;
+      hist.fill(0);
+      for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) hist[lv.data[(y * lv.width + x) * 4 + 3]]++;
+      let t = 255, acc = 0; const want = c0 * w * h;
+      for (; t > 1; t--) { acc += hist[t]; if (acc >= want) break; }
+      const s = Math.min(3, Math.max(1, 128 / t)); if (s <= 1.01) continue;
+      for (let y = y0; y < y0 + h; y++) for (let x = x0; x < x0 + w; x++) { const o = (y * lv.width + x) * 4 + 3; lv.data[o] = Math.min(255, lv.data[o] * s); }
+    }
+  }
+  return levels;
+}
+async function buildAtlas(nearM) {
+  const t0 = performance.now(), A0 = new Uint8Array(ATW * ATH * 4);
+  for (let o = 0; o < A0.length; o += 4) { A0[o] = 110; A0[o + 1] = 128; A0[o + 2] = 128; }
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1024;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  paintFan(g, ...CELL.fanA, mulberry(101)); paintFan(g, ...CELL.fanB, mulberry(202));
+  await tick();
+  paintLeaves(g, ...CELL.leafA, mulberry(303)); paintLeaves(g, ...CELL.leafB, mulberry(404));
+  const im = g.getImageData(0, 0, 1024, 1024).data;
+  for (let y = 0; y < 1024; y++) for (let x = 0; x < 1024; x++) {
+    const q = (y * 1024 + x) * 4, o = (y * ATW + x) * 4, a = im[q + 3];
+    if (a < 8) continue;
+    A0[o] = im[q]; A0[o + 3] = a;
+    // relief from the painted brightness (bright = towards the viewer)
+    const hx = (im[q + 8] * im[q + 11] - im[q - 8] * im[q - 5]) / 255 || 0, hy = (im[q + 8192] * im[q + 8195] - im[q - 8192] * im[q - 8189]) / 255 || 0;
+    A0[o + 1] = Math.min(255, Math.max(0, 128 - hx * 0.45)); A0[o + 2] = Math.min(255, Math.max(0, 128 + hy * 0.45));
+  }
+  const br = mulberry(5);
+  for (let x = BARK[0] - 8; x < BARK[0] + BARK[2] + 8; x++) {
+    let v = 150 + 60 * br();
+    for (let y = BARK[1] - 8; y < BARK[1] + BARK[3] + 8; y++) { v = Math.min(230, Math.max(90, v + (br() - 0.5) * 40)); const o = (y * ATW + x) * 4; A0[o] = v; A0[o + 1] = A0[o + 2] = 128; A0[o + 3] = 255; }
+  }
+  for (let y = MASS[1] - 8; y < MASS[1] + MASS[3] + 8; y++) for (let x = MASS[0] - 8; x < MASS[0] + MASS[2] + 8; x++) { const o = (y * ATW + x) * 4; A0[o] = 70 + 90 * br() * br(); A0[o + 1] = 108 + 40 * br(); A0[o + 2] = 108 + 40 * br(); A0[o + 3] = 255; }
+  const cells = [[0, 0, 512, 512], [512, 0, 512, 512], [0, 512, 512, 512], [512, 512, 512, 512]];
+  for (let kind = 0; kind < 2; kind++) for (let vr = 0; vr < 2; vr++) {
+    await tick();
+    const P = jitterMesh(nearM[kind], kind, vr ? 0.71 : 0.23), x = IMP_X[kind] + 256 * vr;
+    rasterImpostor(nearM[kind], P, false, ASPECT[kind], A0, x, 0, 256, 512);
+    rasterImpostor(nearM[kind], P, true, ASPECT[kind], A0, x, 512, 256, 256);
+    cells.push([x, 0, 256, 512], [x, 512, 256, 256]);
+  }
+  await tick();
+  // colour of the transparent texels next to opaque ones (bilinear filtering reaches into them)
+  for (let pass = 0; pass < 2; pass++) {
+    const src = pass ? A0.slice() : A0, a0 = pass ? 1 : 8;
+    const todo = [];
+    for (let y = 1; y < ATH - 1; y++) for (let x = 1; x < ATW - 1; x++) {
+      const o = (y * ATW + x) * 4; if (src[o + 3] >= 8 || (pass && A0[o + 3] === 1)) continue;
+      let n = 0, r = 0, g2 = 0, b = 0;
+      for (const d of [-4, 4, -4 * ATW, 4 * ATW]) if (src[o + d + 3] >= a0) { n++; r += src[o + d]; g2 += src[o + d + 1]; b += src[o + d + 2]; }
+      if (n) todo.push(o, r / n, g2 / n, b / n);
+    }
+    for (let i = 0; i < todo.length; i += 4) { const o = todo[i]; A0[o] = todo[i + 1]; A0[o + 1] = todo[i + 2]; A0[o + 2] = todo[i + 3]; A0[o + 3] = 1; }
+  }
+  await tick();
+  const levels = buildMips(A0, cells);
+  const tex = new THREE.DataTexture(A0, ATW, ATH, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.mipmaps = levels; tex.generateMipmaps = false;
+  tex.minFilter = THREE.LinearMipmapLinearFilter; tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.min(4, ctx.renderer?.capabilities?.getMaxAnisotropy?.() || 1);
+  tex.needsUpdate = true;
+  tex.userData.ms = performance.now() - t0;
+  return tex;
+}
+
 let CAP = 0;   // pool size (instances per kind)
-function mkGeo(B) {
-  const g = new THREE.InstancedBufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(B.pos, 3));
-  g.setAttribute('normal', new THREE.Float32BufferAttribute(B.nor, 3));
-  g.setAttribute('aInfo', new THREE.Float32BufferAttribute(B.info, 4));
-  g.setAttribute('aPa', new THREE.Float32BufferAttribute(B.pa, 3));
-  g.setAttribute('aPb', new THREE.Float32BufferAttribute(B.pb, 3));
-  g.setIndex(B.idx);
+function mkGeo(M) {
+  const g = new THREE.InstancedBufferGeometry(), uv = new Float32Array(M.uv.length);
+  for (let i = 0; i < uv.length; i += 2) { uv[i] = M.uv[i] / ATW; uv[i + 1] = M.uv[i + 1] / ATH; }
+  g.setAttribute('position', new THREE.Float32BufferAttribute(M.pos, 3));
+  g.setAttribute('normal', new THREE.Float32BufferAttribute(M.nor, 3));
+  g.setAttribute('aUv', new THREE.BufferAttribute(uv, 2));
+  g.setAttribute('aInfo', new THREE.Float32BufferAttribute(M.info, 4));
+  g.setAttribute('aPa', new THREE.Float32BufferAttribute(M.pa, 3));
+  g.setIndex(M.idx);
   g.instanceCount = 0;
   return g;
 }
-function instAttrs() {   // one set of instance buffers per kind, shared by its near and far geometry
-  const N = CAP, P = new Float32Array(N * 4);
+function instAttrs(N) {   // instance buffers: the pool of a kind (far mesh) / the small near set (near mesh)
+  const P = new Float32Array(N * 4);
   for (let i = 0; i < N; i++) P[4 * i + 3] = 2;   // free slot: hash 2 -> never shown
   const a = new THREE.InstancedBufferAttribute(P, 4), b = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
   const c = new THREE.InstancedBufferAttribute(new Uint8Array(N * 3), 3, true);
   const dm = new THREE.InstancedBufferAttribute(new Uint8Array(N * 2), 2, true);
-  for (const x of [a, b, c, dm]) x.setUsage(THREE.DynamicDrawUsage);
-  return { iPos: a, iData: b, iCol: c, iDmg: dm };
+  const ex = new THREE.InstancedBufferAttribute(new Uint8Array(N * 4), 4, true);
+  for (const x of [a, b, c, dm, ex]) x.setUsage(THREE.DynamicDrawUsage);
+  return { iPos: a, iData: b, iCol: c, iDmg: dm, iExt: ex };
 }
 
 // ---------------------------------------------------------------- material
-// Own shader (no PBR light loop / environment map): the same light model as the terrain shader (graphics.js: hemisphere
-// ambient + sun x terrain shadow x cascaded shadow, aerial perspective), so the crown colour taken from the orthophoto
-// (trees.worker.js) reads like the photo canopy around it. Foliage: wrapped diffuse, translucency towards the sun,
-// crown self-occlusion (darker towards the crown base and in the creases between lobes), leaf clumps from a 3D noise
-// (albedo + occlusion + bumped normal, faded out with the pixel footprint).
+// Own shader (no PBR light loop / environment map), the terrain's light model (graphics.js: hemisphere ambient + sun x
+// terrain shadow x cascaded shadow, aerial perspective) so the crown colour taken from the orthophoto reads like the
+// photo canopy around it. Alpha-tested foliage cards (no blending: depth + shadow maps just work). Per fragment: one
+// atlas fetch, alpha test, LOD cross-fade dither, sphere normal + texture relief, wrapped sun + light through the leaves
+// + back-lit glow, baked leaf shade as occlusion / albedo (dark blue-green inside, yellow-green outside), near LOD:
+// cascaded shadow per fragment (the cards shadow each other: real depth in the crown). Aerial perspective, terrain
+// shadow and (far LOD) the cascaded shadow are evaluated per vertex.
+const HIDE = '{ gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }';
 const VERT_PARS = /* glsl */`
 attribute vec4 iPos;   // x y z, hash (2 = free slot)
 attribute vec4 iData;  // height, crown width, rotation, slot + 2 * birth (slot 0 = base grid, 1 = near-only extra; birth in 1/64 s)
 attribute vec3 iCol;
 attribute vec2 iDmg;   // blast damage: level/255 (1 scorched, 2 burnt snag, 3 knocked down), fall direction/(2 pi)
+attribute vec4 iExt;   // terrain gradient d/dx, d/dz (0.5 + g / 5.08), 1 = no satellites (urban tree), unused
 attribute vec4 aInfo;
-attribute vec3 aPa, aPb;
-uniform vec3 uCam; uniform float uR, uD0, uT;
-uniform vec2 uLodD;    // LOD switch distance, morph start (m)
-uniform vec2 uLodK;    // 1 = near mesh, 1 = broadleaf
-// damaged tree shape (object space, already scaled): crowns collapse onto the stem; knocked trees tilt along the fall direction
-vec3 treeDmg(vec3 p, float lv, bool isNormal, float trunk) {
-  if (!isNormal) {
-    p.xz *= mix(lv > 2.5 ? 0.45 : 0.1, 1.0, trunk);
-    if (lv < 2.5) p.y *= mix(0.85, 2.6, trunk);
-  }
-  if (lv > 2.5) {
-    float fa = iDmg.y * 6.2832, th = 1.36 + 0.18 * fract(iPos.w * 7.31);
-    vec2 fd = vec2(cos(fa), sin(fa));
-    float al = dot(p.xz, fd), sd = -p.x * fd.y + p.z * fd.x, ct = cos(th), st = sin(th);
-    float na = al * ct + p.y * st, ny = -al * st + p.y * ct;
-    p = vec3(na * fd.x - sd * fd.y, ny, na * fd.y + sd * fd.x);
-    if (!isNormal) p.y += iData.y * 0.16;
-  }
-  return p;
+attribute vec3 aPa;    // near: card pivot, far: x = centre u of the impostor cell
+attribute vec2 aUv;
+uniform vec3 uCam, uSun, uFwd; uniform float uR, uD0, uT, uCone;
+uniform vec2 uLodD;    // LOD switch distance, cross-fade start (m)
+varying vec2 vUv; varying float vFade;
+vec3 treeFall(vec3 p) {   // knocked down: the stem lies along the fall direction
+  float fa = iDmg.y * 6.2832, th = 1.36 + 0.18 * fract(iPos.w * 7.31);
+  vec2 fd = vec2(cos(fa), sin(fa));
+  float al = dot(p.xz, fd), sd = -p.x * fd.y + p.z * fd.x, ct = cos(th), st = sin(th);
+  float na = al * ct + p.y * st, ny = -al * st + p.y * ct;
+  return vec3(na * fd.x - sd * fd.y, ny + iData.y * 0.1, na * fd.y + sd * fd.x);
 }
-float treeScale(float d) {
+// k0 = the instance density kept at distance d (1 inside uD0)
+float treeScale(float d, out float k0) {
   float born = floor(iData.w * 0.5), slot = iData.w - 2.0 * born;
-  float k = (d < uD0 ? 1.0 : pow(uD0 / d, 2.3)) * clamp((uR - d) / 500.0, 0.0, 1.0);
+  k0 = d < uD0 ? 1.0 : pow(uD0 / d, ${KEEP_P.toFixed(2)});
+  float k = k0 * clamp((uR - d) / 500.0, 0.0, 1.0);
   if (slot > 0.5) k = clamp((uD0 * 0.9 - d) / 200.0, 0.0, 1.0);
   return clamp((k - iPos.w) / 0.05, 0.0, 1.0) * clamp((uT - born) * (1.0 / 45.0), 0.0, 1.0);
 }
-// broadleaf crown radius along the unit direction d: 5 bulges whose sizes vary per tree (+ the tangential gradient)
-const vec3 LB0 = vec3(0.0, 0.951, 0.309), LB1 = vec3(0.928, 0.302, 0.218), LB2 = vec3(-0.531, 0.338, 0.777);
-const vec3 LB3 = vec3(-0.452, 0.191, -0.871), LB4 = vec3(0.47, 0.358, -0.807);
-float lobeR(vec3 d, vec4 a, float a4, out vec3 g) {
-  vec3 s = max(vec3(dot(d, LB0), dot(d, LB1), dot(d, LB2)), 0.0); vec2 t = max(vec2(dot(d, LB3), dot(d, LB4)), 0.0);
-  vec3 s2 = s * s; vec2 t2 = t * t;
-  g = 3.0 * (a.x * s2.x * (LB0 - s.x * d) + a.y * s2.y * (LB1 - s.y * d) + a.z * s2.z * (LB2 - s.z * d) + a.w * t2.x * (LB3 - t.x * d) + a4 * t2.y * (LB4 - t.y * d));
-  return 0.66 + dot(a.xyz, s2 * s) + a.w * t2.x * t.x + a4 * t2.y * t.y;
-}
-// per-tree twigginess: a hash of the direction (same directions in both LODs -> the morph stays exact)
 float crownJit(vec3 d, float seed) { return fract(sin(dot(d, vec3(12.99, 78.23, 37.72)) * 43758.55 + seed * 17.0)) - 0.5; }
-vec3 crownP(vec3 d, float r) {   // crown centre 0.58 x height, radii 0.5 x width / 0.42 x height, flatter underside
-  return vec3(0.0, 0.58, 0.0) + vec3(0.5, 0.42, 0.5) * vec3(d.x, d.y < 0.0 ? d.y * 0.62 : d.y, d.z) * r;
-}
 `;
-// object-space shape (+ normal / occlusion unless TREE_DEPTH), shared by the colour and the shadow-map vertex shaders
+// world-space shape (+ light frame unless TREE_DEPTH), shared by the colour and the shadow-map vertex shaders
 const VERT_SHAPE = /* glsl */`
-  float dCam = distance(iPos.xyz, uCam);
-  float tS = treeScale(dCam);
-  if ((uLodK.x > 0.5) == (dCam >= uLodD.x)) tS = 0.0;       // the other LOD mesh draws this tree
-  if (tS <= 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }   // hidden: whole tree outside the clip volume
-  float seed = fract(iPos.w * 91.7 + iData.z * 0.37);
-  float morph = uLodK.x > 0.5 ? smoothstep(uLodD.y, uLodD.x, dCam) : 0.0;
-  float isTrunk = aInfo.y;
-  vec3 p = position, nrm = normal; float ao = aInfo.x;
-  if (uLodK.y > 0.5 && isTrunk < 0.5) {   // broadleaf crown
-    vec4 la = 0.08 + 0.42 * fract(seed * vec4(1.0, 7.31, 13.7, 29.3) + vec4(0.0, 0.31, 0.57, 0.83));
-    float la4 = 0.08 + 0.42 * fract(seed * 47.9 + 0.11);
-    vec3 g; float r = lobeR(normal, la, la4, g);
-    r *= 1.0 + 0.16 * crownJit(normal, seed);
-    p = crownP(normal, r);
-    if (aInfo.w > 0.5 && morph > 0.0) {
-      vec3 g2;
-      vec3 qa = crownP(aPa, lobeR(aPa, la, la4, g2) * (1.0 + 0.16 * crownJit(aPa, seed)));
-      vec3 qb = crownP(aPb, lobeR(aPb, la, la4, g2) * (1.0 + 0.16 * crownJit(aPb, seed)));
-      p = mix(p, 0.5 * (qa + qb), morph);
-    }
-#ifndef TREE_DEPTH
-    nrm = normalize(mix(normal, normalize((normal - g / r) / vec3(0.5, 0.42, 0.5)), 0.6));
-    ao = mix(0.34, 1.0, smoothstep(-0.85, 0.8, normal.y)) * mix(0.6, 1.08, smoothstep(0.7, 1.05, r));
+  float dCam = distance(iPos.xyz, uCam), k0;
+  float tS = treeScale(dCam, k0);
+#ifdef TREE_NEAR
+  if (dCam >= uLodD.x) tS = 0.0;
+#else
+  if (dCam <= uLodD.y) tS = 0.0;
 #endif
-  } else {
-    if (aInfo.z > 0.0) p.xz *= 1.0 + 0.14 * sin(seed * 40.0 + aInfo.z * 2.3);   // conifer: branch lengths per tree
-    if (aInfo.w > 1.5) p = mix(p, aPa, morph);
-  }
+#ifndef TREE_DEPTH
+  if (dot(iPos.xyz - uCam, uFwd) < dCam * uCone - 45.0) tS = 0.0;   // outside the view cone (cos of its half angle)
+#endif
+  if (tS <= 0.0) ${HIDE}   // hidden: outside the clip volume
+  float seed = fract(iPos.w * 91.7 + iData.z * 0.37);
+  float dLv = floor(iDmg.x * 255.0 + 0.5), kindV = aInfo.y;
+  vec2 vuv = aUv;
+  vec3 transformed, oN, oT, oB, lightP; float oAO = aInfo.x, oLeaf = 1.0, oTint = 1.0;
+#ifdef TREE_NEAR
+  vec3 p = position; float jc = 0.0;
+  if (kindV < 0.5) {
+  #ifdef TREE_BROAD
+    jc = crownJit(aPa, seed);   // per tree: every leaf card moves in / out and grows / shrinks -> clumpy, irregular crowns
+    p = aPa + (p - aPa) * (1.0 + 0.4 * jc) + (aPa - vec3(0.0, 0.62, 0.0)) * (0.36 * crownJit(aPa.zxy, seed + 0.3));
+  #else
+    jc = sin(seed * 40.0 + aInfo.z * 2.3);   // branch lengths per tree
+    p.xz *= 1.0 + 0.16 * jc;
+  #endif
+    if (dLv > 1.5) p = vec3(0.0, 0.3, 0.0);   // burnt / knocked down: no crown (degenerate cards)
+  } else oLeaf = 0.0;
   float cr = cos(iData.z), sr = sin(iData.z);
-  vec3 sc = vec3(iData.y, iData.x, iData.y);
-  vec3 transformed = vec3(cr * p.x - sr * p.z, p.y, sr * p.x + cr * p.z) * sc * tS;
-  float dLv = floor(iDmg.x * 255.0 + 0.5);
-  if (dLv > 1.5) transformed = treeDmg(transformed, dLv, false, isTrunk);
+  transformed = vec3(cr * p.x - sr * p.z, p.y, sr * p.x + cr * p.z) * vec3(iData.y, iData.x, iData.y) * tS;
+  if (dLv > 2.5) transformed = treeFall(transformed);
   transformed += iPos.xyz;
+  #ifndef TREE_DEPTH
+  oN = vec3(cr * normal.x - sr * normal.z, normal.y, sr * normal.x + cr * normal.z);
+  oT = normalize(vec3(oN.z, 0.0, -oN.x) + vec3(1e-3, 0.0, 0.0)); oB = cross(oN, oT);
+  lightP = transformed; oTint = 1.0 + 0.24 * jc;
+  #endif
+#else
+  float sub = aInfo.w, ss = 1.0;
+  vec3 base = iPos.xyz;
+  float h1 = fract(seed * 13.7 + sub * 0.37), h2 = fract(seed * 57.3 + sub * 0.71);
+  if (sub > 0.5) {   // satellite trees: fill the canopy where the instances thin out
+    ss = (iExt.z > 0.5 || dLv > 1.5) ? 0.0 : (sub < 1.5 ? 1.0 - smoothstep(0.62, 0.97, k0) : 1.0 - smoothstep(0.38, 0.72, k0));
+    if (ss <= 0.0) ${HIDE}
+    ss *= 0.7 + 0.42 * h2;
+    float a = iData.z + sub * 2.4 + h1 * 1.6;
+    vec2 o2 = vec2(cos(a), sin(a)) * (4.5 + 3.0 * h1);
+    base.xz += o2; base.y += dot((iExt.xy - 0.5) * 5.08, o2);
+  }
+  float grow = 1.0 - smoothstep(0.1, 0.5, k0);   // far out: fewer, broader crowns
+  float bw = iData.y * ${(2 * HW).toFixed(2)} * ss * tS * (1.0 + 0.25 * grow), bh = iData.x * ${BBH.toFixed(2)} * ss * tS * (1.0 + 0.2 * grow);
+  float vr = step(0.5, fract(seed * 7.13 + sub * 0.61)), mir = fract(seed * 3.7 + sub * 0.3) < 0.5 ? -1.0 : 1.0;
+  float cu = aPa.x + vr * 0.125;
+  vuv.x += vr * 0.125;
+  if (kindV < 2.5) {
+  #ifdef TREE_DEPTH
+    vec2 f2 = normalize(uSun.xz + vec2(1e-4, 0.0));   // the shadow caster faces the sun
+  #else
+    vec2 f2 = normalize(uCam.xz - base.xz + vec2(1e-4, 0.0));
+  #endif
+    vec3 right = vec3(f2.y, 0.0, -f2.x);
+    if (dLv > 1.5) { bw *= 0.16; vuv.x = cu + (vuv.x - cu) * 0.16; if (dLv > 2.5) bh *= 0.12; }   // snag: the stem strip only
+    transformed = base + right * (position.x * mir * bw) + vec3(0.0, position.y * bh, 0.0);
+    oN = vec3(f2.x, 0.0, f2.y); oT = right * mir; oB = vec3(0.0, 1.0, 0.0);
+  } else {
+    float capY = TREE_CAPY * bh;
+    if (dLv > 1.5) ${HIDE}
+  #ifndef TREE_DEPTH
+    vec3 toC = uCam - base - vec3(0.0, capY, 0.0);
+    float el = smoothstep(0.22, 0.5, abs(toC.y) / length(toC));   // seen from the side: the top card shrinks away
+    if (el <= 0.0) ${HIDE}
+    bw *= el;
+  #endif
+    float cr = cos(iData.z + sub), sr = sin(iData.z + sub);
+    oT = vec3(cr, 0.0, sr); oB = vec3(-sr, 0.0, cr); oN = vec3(0.0, 1.0, 0.0);
+    transformed = base + (oT * position.x + oB * position.z) * bw + vec3(0.0, capY, 0.0);
+  }
+  lightP = vec3(base.x, kindV < 2.5 ? mix(base.y + 0.45 * bh, transformed.y, 0.8) : transformed.y + 1.5, base.z);
+  oTint = 0.88 + 0.24 * h2;
+#endif
+  vUv = vuv; vFade = smoothstep(uLodD.y, uLodD.x, dCam);
 `;
 const VERT_MAIN = /* glsl */`
 #include <common>
-#include <logdepthbuf_pars_vertex>
+uniform float logDepthBufFC;
+${SKY.ATMOS_GLSL}
+${SHADOW_GLSL}
 ${VERT_PARS}
-varying vec3 vW, vN, vQ, vCol; varying float vAO, vTrunk;
+varying vec3 vW, vN, vT, vB, vCol, vFogA, vFogM, vL;
 void main() {
 ${VERT_SHAPE}
-  vec3 n = normalize(vec3(cr * nrm.x - sr * nrm.z, nrm.y, sr * nrm.x + cr * nrm.z) / sc);
-  if (dLv > 2.5) n = treeDmg(n, 3.0, true, isTrunk);
-  vW = transformed; vN = n; vAO = ao; vTrunk = isTrunk;
-  vQ = (transformed - iPos.xyz) * (1.0 / 2.7) + vec3(iPos.w * 173.0, 0.0, seed * 91.0);   // leaf-clump noise space (1.6 m cells)
-  vCol = isTrunk > 0.5 ? vec3(0.085, 0.072, 0.058) * (dLv > 1.5 ? 0.25 : 1.0) : iCol * (1.0 / 2.2);
-  gl_Position = projectionMatrix * viewMatrix * vec4(transformed, 1.0);
-  #include <logdepthbuf_vertex>
+  vW = transformed; vN = oN; vT = oT; vB = oB;
+  vCol = oLeaf < 0.5 ? vec3(0.2, 0.165, 0.13) * (dLv > 1.5 ? 0.22 : 1.0) : iCol * (oTint / 2.2);
+  vec3 off = transformed - cameraPosition;
+  vFogA = atmApply(vec3(0.0), cameraPosition, off); vFogM = atmApply(vec3(1.0), cameraPosition, off) - vFogA;
+  float sv = atmSunVis(lightP + vec3(0.0, 4.0, 0.0));
+#ifndef TREE_NEAR
+  if (sv > 0.0) sv *= tjSunShadow(lightP, atmSun);
+#endif
+  vL = vec3(oAO, oLeaf, sv);
+  #include <project_vertex>
+  // logarithmic depth at the vertices (the renderer's value, exact per vertex; the cards are small): no gl_FragDepth in
+  // the fragment shader -> early depth test, hidden foliage layers cost (almost) nothing
+  gl_Position.z = (log2(max(1e-6, 1.0 + gl_Position.w)) * logDepthBufFC - 1.0) * gl_Position.w;
 }
 `;
-// shadow-map depth twin: position only; hidden / free instances leave the clip volume (whole tree culled)
+// shadow-map depth twin: position + uv only; hidden / free instances leave the clip volume (whole tree culled)
 const DEPTH_VS = /* glsl */`
 #define TREE_DEPTH
 #include <common>
@@ -259,71 +549,94 @@ const DEPTH_VS = /* glsl */`
 ${VERT_PARS}
 void main() {
 ${VERT_SHAPE}
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(transformed, 1.0);
+  #include <project_vertex>
   #include <logdepthbuf_vertex>
 }
 `;
+const FRAG_PARS = /* glsl */`
+uniform sampler2D uAtlas;
+varying vec2 vUv; varying float vFade;
+float tIgn() { return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); }
+bool treeCut(float a) {   // alpha test + LOD cross-fade (near and far draw complementary dither patterns)
+  if (a < 0.5) return true;
+#ifdef TREE_NEAR
+  return vFade > 0.0 && tIgn() < vFade;
+#else
+  return vFade < 1.0 && tIgn() >= vFade;
+#endif
+}
+`;
+const DEPTH_FS = /* glsl */`
+${FRAG_PARS}
+void main() { if (treeCut(texture2D(uAtlas, vUv).a)) discard; gl_FragColor = vec4(1.0); }
+`;
 const FRAG = /* glsl */`
 #include <common>
-#include <logdepthbuf_pars_fragment>
 ${SKY.ATMOS_GLSL}
 ${SHADOW_GLSL}
-varying vec3 vW, vN, vQ, vCol; varying float vAO, vTrunk;
-float tHash(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
-float tNoise(vec3 p) {
-  vec3 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(mix(tHash(i), tHash(i + vec3(1, 0, 0)), f.x), mix(tHash(i + vec3(0, 1, 0)), tHash(i + vec3(1, 1, 0)), f.x), f.y),
-             mix(mix(tHash(i + vec3(0, 0, 1)), tHash(i + vec3(1, 0, 1)), f.x), mix(tHash(i + vec3(0, 1, 1)), tHash(i + vec3(1, 1, 1)), f.x), f.y), f.z);
-}
+${FRAG_PARS}
+varying vec3 vW, vN, vT, vB, vCol, vFogA, vFogM, vL;
 void main() {
-  #include <logdepthbuf_fragment>
-  vec3 off = vW - cameraPosition; float dist = length(off); vec3 V = -off / dist;
-  vec3 n = normalize(vN);
-  if (!gl_FrontFacing) n = -n;
-  float leaf = 1.0 - vTrunk;
-  // leaf clumps (faded out once a 1.6 m cell is smaller than ~3 px)
-  vec3 dpx = dFdx(vW), dpy = dFdy(vW);
-  float fp = max(length(dpx), length(dpy));
-  float cf = leaf * (1.0 - smoothstep(0.35, 0.6, fp));
-  float h = tNoise(vQ) * 0.65 + tNoise(vQ * 2.3 + 7.1) * 0.35;   // (outside any branch: screen derivatives below)
-  float clump = mix(0.5, smoothstep(0.12, 0.88, h), cf * 0.85), ao = vAO;
-  { float hx = dFdx(h), hy = dFdy(h);
-    vec3 r1 = cross(dpy, n), r2 = cross(n, dpx); float det = dot(dpx, r1);
-    n = normalize(abs(det) * n - sign(det) * (hx * r1 + hy * r2) * 2.4 * cf); }
-  float top = smoothstep(0.55, 1.0, vAO);   // upper, outer crown (vAO: crown height / lobe exposure)
-  ao *= mix(mix(0.62, 0.85, top), 1.05, clump);   // clump gaps darker, mostly in the lower / inner crown
-  vec3 alb = vCol * mix(0.92, 1.06, clump);
-  // light: terrain model (graphics.js) + foliage wrap + translucency
+#ifdef TREE_NEAR
+  vec4 t = texture2D(uAtlas, vUv, -0.6);
+#else
+  vec4 t = texture2D(uAtlas, vUv);
+#endif
+  if (treeCut(t.a)) discard;
+  float leaf = vL.y;
+  vec3 V = normalize(cameraPosition - vW);
+#if defined(TREE_NEAR) && defined(TREE_BROAD)
+  // cards seen edge-on (smeared texture) drop out
+  if (leaf > 0.5 && abs(dot(normalize(cross(dFdx(vW), dFdy(vW))), V)) < 0.2 + 0.1 * tIgn()) discard;
+#endif
+  vec2 g = t.gb * 2.0 - 1.0;
+  vec3 n = normalize(vN * sqrt(max(1.0 - dot(g, g), 0.04)) + vT * g.x + vB * g.y);
+  float sh = t.r * vL.x;                                 // 0 deep inside the crown .. 1 outer leaf
+  float ao = mix(0.3, 1.0, sh);
+#ifdef TREE_BROAD
+  vec3 alb = vCol * mix(vec3(1.0), mix(vec3(0.62, 0.74, 0.9), vec3(1.2, 1.16, 0.84), sh), leaf);
+#else
+  vec3 alb = vCol * mix(vec3(1.0), mix(vec3(0.6, 0.7, 0.85), vec3(1.12, 1.14, 0.95), sh), leaf);
+#endif
   float ndl = dot(n, atmSun);
-  float lam = clamp((ndl + 0.45) / 1.45, 0.0, 1.0) * mix(0.55, 1.0, ao) * mix(mix(0.55, 0.8, top), 1.0, clump)   // (gaps between clumps: the sun reaches less)
-            * (0.9 + 0.3 * top);   // sunlit outer leaves of the crown top
-  float sv = atmSunVis(vW + vec3(0.0, 4.0, 0.0));
-  if (sv > 0.0) sv *= tjSunShadow(vW, normalize(vN));
+  float lam = clamp((ndl + 0.6) / 1.6, 0.0, 1.0) * mix(0.42, 1.0, sh);
+  float day = smoothstep(-0.05, 0.12, atmSun.y);
+  float thru = clamp(0.35 - ndl, 0.0, 1.0) * 0.22 + pow(max(dot(-V, atmSun), 0.0), 4.0) * 0.55;   // through the leaves, back-lit glow
+  float sv = vL.z;
+#ifdef TREE_NEAR
+  if (sv > 0.0) sv *= tjSunShadow(vW, atmSun);
+#endif
   vec3 amb = mix(atmAmbGround, atmAmbSky, 0.55 + 0.45 * n.y) * ao;
   amb = mix(amb, vec3(dot(amb, vec3(0.2126, 0.7152, 0.0722))), 0.35 * leaf);   // skylight scattered among the leaves: less blue
-  float tr = pow(max(dot(-V, atmSun), 0.0), 5.0) * leaf * (0.3 + 0.7 * (1.0 - abs(dot(n, V)))) * smoothstep(-0.05, 0.12, atmSun.y);
-  vec3 E = amb + atmSunCol * (atmLight.y * sv) * (lam + tr * 0.6 * vec3(1.15, 1.25, 0.6)) + atmBlastLight(vW, n);
-  vec3 col = alb * E;
-  col = atmApply(col, cameraPosition, off);
+  vec3 E = amb + atmSunCol * (atmLight.y * sv) * (lam + thru * leaf * day * mix(0.5, 1.0, sh) * vec3(1.15, 1.25, 0.55)) + atmBlastLight(vW, n);
+  vec3 col = vFogA + alb * E * vFogM;
   gl_FragColor = vec4(col, 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
 `;
 
-const LODQ = { high: [420, 260], medium: [300, 180], low: [200, 120] };
-const ULOD = { value: new THREE.Vector2(300, 180) };
+const LODQ = { high: [230, 150], medium: [170, 110], low: [120, 75] };
+const ULOD = { value: new THREE.Vector2(260, 160) };
+const UATLAS = { value: null };
 function makeMaterial(near, broad) {
+  const defines = { ATM_U: '', TREE_CAPY: broad ? '0.6' : '0.2' };
+  if (near) defines.TREE_NEAR = ''; if (broad) defines.TREE_BROAD = '';
   const m = new THREE.ShaderMaterial({
-    defines: { ATM_U: '' },
-    uniforms: { ...SKY.ATM_UNIFORMS, ...U, uLodD: ULOD, uLodK: { value: new THREE.Vector2(near ? 1 : 0, broad ? 1 : 0) } },
-    vertexShader: VERT_MAIN, fragmentShader: FRAG, fog: false,
+    defines, uniforms: { ...SKY.ATM_UNIFORMS, ...U, uLodD: ULOD, uAtlas: UATLAS },
+    vertexShader: VERT_MAIN, fragmentShader: FRAG, fog: false, side: THREE.DoubleSide,
   });
   m.onBeforeCompile = function (sh) {
-    Object.assign(sh.uniforms, SKY.ATM_UNIFORMS, U, { uLodD: ULOD });   // shared objects (a clone - shadows.js depth twin - copied the values)
-    if (this !== m && this.colorWrite === false) sh.vertexShader = DEPTH_VS;   // shadows.js depth twin
+    Object.assign(sh.uniforms, SKY.ATM_UNIFORMS, U, { uLodD: ULOD, uAtlas: UATLAS });   // shared objects (a clone - shadows.js depth twin - copied the values)
+    if (this !== m && this.colorWrite === false) {   // shadows.js depth twin: own vertex shader + alpha-tested depth
+      sh.vertexShader = DEPTH_VS;
+      // shadows.js assigns its trivial depth fragment shader after this hook: keep ours (the cards need the alpha test)
+            try { Object.defineProperty(sh, 'fragmentShader', { get: () => DEPTH_FS, set() {}, enumerable: true, configurable: true }); }
+      catch (e) { sh.fragmentShader = DEPTH_FS; }
+    }
   };
-  m.customProgramCacheKey = () => 'tirol-trees-v4';
+  const key = 'tirol-trees-v5-' + (near ? 'n' : 'f') + (broad ? 'b' : 'c');
+  m.customProgramCacheKey = () => key;
   m.userData.atmWrapped = true;
   return m;
 }
@@ -346,7 +659,7 @@ function alloc(K, n, t, below = Infinity) {
   K.used += n; K.owner.set(s, t); K.ends.set(s + n, s);
   return s;
 }
-function setTop(K) { for (const m of K.meshes) m.geometry.instanceCount = K.top; }
+function setTop(K) { K.meshes[1].geometry.instanceCount = K.top; }
 function release(K, s, n) {
   if (!n) return;
   K.used -= n; K.owner.delete(s); K.ends.delete(s + n);
@@ -376,8 +689,8 @@ function compact(K) {
     const dst = F[i], m = Math.min(F[i + 1], n), src = s + n - m;
     if (F[i + 1] === m) F.splice(i, 2); else { F[i] += m; F[i + 1] -= m; }
     K.P.copyWithin(4 * dst, 4 * src, 4 * (src + m)); K.D.copyWithin(4 * dst, 4 * src, 4 * (src + m));
-    K.C.copyWithin(3 * dst, 3 * src, 3 * (src + m)); K.M.copyWithin(2 * dst, 2 * src, 2 * (src + m));
-    addRange(K.aP, 4 * dst, 4 * m); addRange(K.aD, 4 * dst, 4 * m); addRange(K.aC, 3 * dst, 3 * m); addRange(K.aM, 2 * dst, 2 * m);
+    K.C.copyWithin(3 * dst, 3 * src, 3 * (src + m)); K.M.copyWithin(2 * dst, 2 * src, 2 * (src + m)); K.E.copyWithin(4 * dst, 4 * src, 4 * (src + m));
+    addRange(K.aP, 4 * dst, 4 * m); addRange(K.aD, 4 * dst, 4 * m); addRange(K.aC, 3 * dst, 3 * m); addRange(K.aM, 2 * dst, 2 * m); addRange(K.aE, 4 * dst, 4 * m);
     upBytes += m * IB; stat.comp += m * IB;
     let j = 0; while (segs[j] !== s) j += 2;
     K.ends.delete(s + n);
@@ -391,7 +704,7 @@ function compact(K) {
 // (gaps < MERGE_GAP instances are uploaded too) -> few bufferSubData calls, one buffer update per attribute per flush
 const stat = { res: 0, patch: 0, comp: 0, dead: 0, gpu: 0, req: 0, replace: 0, late: 0 };   // cumulative bytes / counts (ctx.trees.stat)
 const pend = new Map();   // attribute -> [start, count, ...] (elements)
-function addRange(attr, start, count) { let a = pend.get(attr); if (!a) pend.set(attr, a = []); a.push(start, count); }
+function addRange(attr, start, count) { let a = pend.get(attr); if (!a) pend.set(attr, a = []); a.push(start, count); nearDirty = true; }
 let _rs = new Float64Array(1024);
 function flush() {
   for (const [attr, a] of pend) {
@@ -409,6 +722,41 @@ function flush() {
     attr.addUpdateRange(s0, e0 - s0); stat.gpu += (e0 - s0) * bpe; attr.needsUpdate = true;
     a.length = 0;
   }
+}
+
+// ---------------------------------------------------------------- near set
+// The near mesh (~400 vertices) only draws the instances within the LOD distance + NEAR_PAD of the camera: they are
+// copied from the pools of the tiles around it into a small instance set of their own, again once the camera has moved
+// 0.4 x NEAR_PAD or tile data changed (a few thousand distance tests) -> no vertex work for the far instances.
+const NEAR_CAP = 7000, NEAR_PAD = 60;
+let nearDirty = true, nearX = NaN, nearY = 0, nearZ = 0, nearR = 0;
+function refillNear(cam) {
+  const rr = ULOD.value.x + NEAR_PAD, r2 = rr * rr, cx = cam.x, cy = cam.y, cz = cam.z;
+  for (let k = 0; k < 2; k++) {
+    const K = kinds[k], P = K.P, D = K.D, C = K.C, M = K.M, E = K.E, N = K.near;
+    const nP = N.iPos.array, nD = N.iData.array, nC = N.iCol.array, nM = N.iDmg.array, nE = N.iExt.array;
+    let n = 0;
+    for (const t of live) {
+      if (!t.cnt[k]) continue;
+      const dx = Math.max(0, t.x0 - cx, cx - t.x1), dz = Math.max(0, t.z0 - cz, cz - t.z1), dy = Math.max(0, t.y0 - cy, cy - t.y1);
+      if (dx * dx + dy * dy + dz * dz > r2) continue;
+      const segs = t.segs[k];
+      for (let s = 0; s < segs.length; s += 2) for (let i = segs[s], e = i + segs[s + 1]; i < e && n < NEAR_CAP; i++) {
+        const o = 4 * i, ax = P[o] - cx, ay = P[o + 1] - cy, az = P[o + 2] - cz;
+        if (ax * ax + ay * ay + az * az > r2) continue;
+        const q = 4 * n;
+        nP[q] = P[o]; nP[q + 1] = P[o + 1]; nP[q + 2] = P[o + 2]; nP[q + 3] = P[o + 3];
+        nD[q] = D[o]; nD[q + 1] = D[o + 1]; nD[q + 2] = D[o + 2]; nD[q + 3] = D[o + 3];
+        nE[q] = E[o]; nE[q + 1] = E[o + 1]; nE[q + 2] = E[o + 2]; nE[q + 3] = E[o + 3];
+        nC[3 * n] = C[3 * i]; nC[3 * n + 1] = C[3 * i + 1]; nC[3 * n + 2] = C[3 * i + 2];
+        nM[2 * n] = M[2 * i]; nM[2 * n + 1] = M[2 * i + 1];
+        n++;
+      }
+    }
+    K.meshes[0].geometry.instanceCount = n; K.nearN = n;
+    if (n) for (const a of [N.iPos, N.iData, N.iCol, N.iDmg, N.iExt]) { a.clearUpdateRanges(); a.addUpdateRange(0, n * a.itemSize); a.needsUpdate = true; }
+  }
+  nearX = cx; nearY = cy; nearZ = cz; nearR = ULOD.value.x; nearDirty = false;
 }
 
 // ---------------------------------------------------------------- tiles
@@ -463,7 +811,7 @@ function writeInst(t, k, segs, m, born) {
   segs.push(dst, n);
   const F = m.bt.F, B = m.bt.B, f = m.f[k], b = m.b[k];
   K.P.set(F.subarray(f, f + 4 * n), 4 * dst); K.D.set(F.subarray(f + 4 * n, f + 8 * n), 4 * dst);
-  K.C.set(B.subarray(b, b + 3 * n), 3 * dst); K.M.set(B.subarray(b + 3 * n, b + 5 * n), 2 * dst);
+  K.C.set(B.subarray(b, b + 3 * n), 3 * dst); K.M.set(B.subarray(b + 3 * n, b + 5 * n), 2 * dst); K.E.set(B.subarray(b + 5 * n, b + 9 * n), 4 * dst);
   // dat.w = slot + 2 * newlyIncluded -> slot + 2 * birth (already included trees: birth 0 = no fade)
   const D = K.D, P = K.P, cam = ctx.camera.position;
   for (let o = 4 * dst + 3, e = 4 * (dst + n); o < e; o += 4) if (D[o] >= 2) {
@@ -473,7 +821,7 @@ function writeInst(t, k, segs, m, born) {
     if (P[o] < (D[o] ? keep2(d, qD0) : keep(d, qD0, qR))) stat.late++;
     D[o] += 2 * born;
   }
-  addRange(K.aP, 4 * dst, 4 * n); addRange(K.aD, 4 * dst, 4 * n); addRange(K.aC, 3 * dst, 3 * n); addRange(K.aM, 2 * dst, 2 * n);
+  addRange(K.aP, 4 * dst, 4 * n); addRange(K.aD, 4 * dst, 4 * n); addRange(K.aC, 3 * dst, 3 * n); addRange(K.aM, 2 * dst, 2 * n); addRange(K.aE, 4 * dst, 4 * n);
   return true;
 }
 function applyTile(m) {
@@ -692,19 +1040,22 @@ export async function init() {
     }
   } catch (e) { photo = null; }
   CAP = Math.ceil(MAXN * 1.25);
-  for (const [k, mkG] of [[0, coniferGeo], [1, broadleafGeo]]) {
-    const at = instAttrs(), meshes = [];
-    for (const near of [true, false]) {   // LOD meshes sharing the instance buffers
-      const geo = mkG(near);
-      for (const n in at) geo.setAttribute(n, at[n]);
+  const nearM = [coniferMesh(), broadMesh()];
+  UATLAS.value = await buildAtlas(nearM);
+  for (const k of [0, 1]) {
+    const at = instAttrs(CAP), nat = instAttrs(NEAR_CAP), meshes = [];
+    for (const near of [true, false]) {   // LOD meshes: far = the whole pool, near = the instances around the camera (refillNear)
+      const geo = mkGeo(near ? nearM[k] : farMesh(k));
+      for (const n in at) geo.setAttribute(n, near ? nat[n] : at[n]);
       const mesh = new THREE.Mesh(geo, makeMaterial(near, k === 1));
       mesh.frustumCulled = false; mesh.castShadow = true; mesh.receiveShadow = true;
       mesh.userData.shadowLayer = 'trees';   // shadows.js: trees only go into the near cascades
       mesh.userData.treeLod = near ? 'near' : 'far';
+      mesh.renderOrder = near ? 1 : 2;   // after the terrain / buildings, near trees first: most hidden foliage fails the early depth test
       ctx.scene.add(mesh); meshes.push(mesh);
       ctx.perf?.preupload?.(mesh);   // the (empty) pools go to the GPU before the trees are first drawn
     }
-    kinds.push({ meshes, aP: at.iPos, aD: at.iData, aC: at.iCol, aM: at.iDmg, P: at.iPos.array, D: at.iData.array, C: at.iCol.array, M: at.iDmg.array, free: [], cap: CAP, top: 0, used: 0, owner: new Map(), ends: new Map() });
+    kinds.push({ meshes, near: nat, aP: at.iPos, aD: at.iData, aC: at.iCol, aM: at.iDmg, aE: at.iExt, P: at.iPos.array, D: at.iData.array, C: at.iCol.array, M: at.iDmg.array, E: at.iExt.array, free: [], cap: CAP, top: 0, used: 0, owner: new Map(), ends: new Map() });
   }
   const R = world.RUNWAY;
   let rw = null;
@@ -728,7 +1079,8 @@ export function update(dt) {
   U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0; U.uT.value = nowT();
   const lq = LODQ[ctx.quality?.level] || LODQ.medium; ULOD.value.set(lq[0], lq[1]);
   U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
-  U.uNight.value = ctx.timeOfDay?.nightFactor ?? 0;
+  ctx.camera.getWorldDirection(U.uFwd.value);
+  { const c = ctx.camera, th = Math.tan((c.fov || 60) * Math.PI / 360); U.uCone.value = Math.cos(Math.min(1.5, Math.atan(th * Math.hypot(1, c.aspect || 1.6)) + 0.06)); }
   if (!meta) return;
   if (q.R !== qR || q.D0 !== qD0) { if (qR) resetAll(); qR = q.R; qD0 = q.D0; }
   syncBuildings();
@@ -741,9 +1093,10 @@ export function update(dt) {
   }
   scan(cam, dt || 0);             // new requests (frees tiles out of range)
   if (frame % FLUSH_EVERY === 0) flush();
+  if ((nearDirty && frame % FLUSH_EVERY === 0) || nearR !== ULOD.value.x || !((cam.x - nearX) ** 2 + (cam.y - nearY) ** 2 + (cam.z - nearZ) ** 2 < (0.4 * NEAR_PAD) ** 2)) refillNear(cam);
   let c0 = 0, c1 = 0;
   for (const t of live) { c0 += t.cnt[0]; c1 += t.cnt[1]; }
   const T = ctx.trees || (ctx.trees = {});
-  T.count = c0 + c1; T.conifers = c0; T.broadleaf = c1; T.slots = kinds[0].top + kinds[1].top; T.tiles = live.size; T.pending = inflight; T.queued = queue.length - qHead; T.worker = !sync; T.stat = stat;
+  T.count = c0 + c1; T.conifers = c0; T.broadleaf = c1; T.slots = kinds[0].top + kinds[1].top; T.tiles = live.size; T.pending = inflight; T.queued = queue.length - qHead; T.worker = !sync; T.stat = stat; T.atlas = UATLAS.value; T.near = (kinds[0].nearN | 0) + (kinds[1].nearN | 0);
   if (!logged && T.count && !inflight && T.queued === 0) { logged = true; console.log(`trees: ${T.count} instances (${c0} conifers) in ${live.size} tiles${sync ? ' (main thread)' : ''}`); }
 }

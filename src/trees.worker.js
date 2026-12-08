@@ -6,16 +6,17 @@
 // trees; if many held trees are no longer needed, the tile is rebuilt (replace). Per candidate: forest mask, jittered
 // position (stable hash), terrain height (same triangle formula as before), tree line, slope (bilinear heightAt like
 // world.js), runway, building footprints, species, size, colour (photo tint), blast damage. Output is already in the
-// GPU attribute layout (iPos f32x4, iData f32x4 with w = slot + 2 * newlyIncluded, iCol u8x3, iDmg u8x2), per kind
+// GPU attribute layout (iPos f32x4, iData f32x4 with w = slot + 2 * newlyIncluded, iCol u8x3, iDmg u8x2, iExt u8x4), per kind
 // (0 conifer, 1 broadleaf), sent as transferables. The worker keeps a mirror of every live tile (positions + undamaged
 // colours) so new blast circles / a damage reset become per-tile colour/damage patches here as well.
 // Messages in:  init {era,FM,FW,FH,hts,W,H,cell,WM,DM,rw,photo,photoW,photoH,photoBase,ptx0,pty0,coreJ} | bld {pts,off,box} | dmg {areas,epoch}
 //               gen {era,R,D0,HY,list:[{key,ti,tj,cx,cy,cz,force}]} | drop {key} | reset {era}
 //               buf {buf} (a 'tiles' buffer handed back for reuse)
 // Messages out: meta {ntx,nty,cnt,y0,y1} | tiles {era,buf,nf,nb,items:[{key,replace,n:[n0,n1],f:[..],b:[..]}]}
-//               (per kind: floats pos 4n + dat 4n at f[k], bytes col 3n + dmg 2n at nf*4 + b[k])
+//               (per kind: floats pos 4n + dat 4n at f[k], bytes col 3n + dmg 2n + ext 4n at nf*4 + b[k])
 //               patch {era,key,n,col,dmg}
 export const TP = 48;   // tile = 48 x 48 mask pixels (~396 m)
+export const KEEP_P = 1.8;   // instance density beyond D0: (D0 / d) ^ KEEP_P (trees.js: JS + vertex shader)
 
 const hash2 = (i, j, s) => { let n = Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(s, 83492791); n = Math.imul(n ^ (n >>> 13), 0x5bd1e995); n ^= n >>> 15; return (n >>> 0) / 4294967296; };
 const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -41,10 +42,6 @@ export function createCore(post) {
     fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
     const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
     return (hts[k] * (1 - a) + hts[k + 1] * a) * (1 - b) + (hts[k + W] * (1 - a) + hts[k + W + 1] * a) * b;
-  };
-  const slopeAt = (x, z) => {
-    const e = cell, dx = heightAt(x + e, z) - heightAt(x - e, z), dz = heightAt(x, z + e) - heightAt(x, z - e);
-    return Math.sqrt(dx * dx + dz * dz) / (2 * e);
   };
   const inRunway = (x, z) => {
     if (!rw) return false;
@@ -142,7 +139,7 @@ export function createCore(post) {
   // a candidate is included iff r < keep(max(0, |tree - C| - HY)) (keep2 for slot 1). trees.js re-requests a tile before
   // the camera gets HY away from C, so every tree the shader can show is included. Already included candidates are
   // only re-sent when the tile is rebuilt (replace: many of them no longer needed, or forced).
-  const keepF = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, 2.3)) * Math.min(1, Math.max(0, (R - d) / 500));
+  const keepF = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, KEEP_P)) * Math.min(1, Math.max(0, (R - d) / 500));
   const keep2F = (d, D0) => Math.min(1, Math.max(0, (D0 * 0.9 - d) / 200));
   let kupKey = '', KUP = null;
   function keepUpper(D0, R) {   // keep() at integer distances (keep decreases with d -> upper bound for [d, d+1))
@@ -155,7 +152,7 @@ export function createCore(post) {
   function ensure(n) {
     if (n <= cap) return;
     cap = Math.max(n, cap * 2, 1024);
-    for (let k = 0; k < 2; k++) tmp[k] = { pos: new Float32Array(cap * 4), dat: new Float32Array(cap * 4), col: new Uint8Array(cap * 3), n: 0 };
+    for (let k = 0; k < 2; k++) tmp[k] = { pos: new Float32Array(cap * 4), dat: new Float32Array(cap * 4), col: new Uint8Array(cap * 3), ext: new Uint8Array(cap * 4), n: 0 };
   }
   const NC = TP * TP * 2;
   const PSX = new Float64Array(6);
@@ -249,7 +246,8 @@ export function createCore(post) {
           const yb = Math.fround(y - 0.4), dyy = yb - cy, d = Math.max(0, Math.sqrt(dh * dh + dyy * dyy) - HY);
           if (r >= (slot ? keep2F(d, D0) : keepF(d, D0, R))) continue;
           if (y > 1850 + 120 * hash2(i, j, 9)) continue;
-          const sl = slopeAt(x, z);
+          const gx = (heightAt(x + cell, z) - heightAt(x - cell, z)) / (2 * cell), gz = (heightAt(x, z + cell) - heightAt(x, z - cell)) / (2 * cell);
+          const sl = Math.sqrt(gx * gx + gz * gz);
           if (sl > 1.0) continue;                                // > 45 deg: rock
           if (inRunway(x, z)) continue;
           if (inBuilding(x, z)) continue;
@@ -281,8 +279,10 @@ export function createCore(post) {
           const hh = hash2(i, j, 31 + slot), hw = hash2(i, j, 41);
           // Bavarian broadleaf: old park / riverside trees (lime, oak, beech, maple, chestnut) with broad crowns
           // (urban: street / courtyard trees, smaller)
-          const h = (kind ? (urb ? 9 + 11 * hh : bav ? 13 + 14 * hh : 12 + 11 * hh) : (urb ? 10 + 10 * hh : 15 + 16 * hh)) * tl;
-          const w = h * (kind ? (bav ? 0.55 + 0.25 * hw : 0.45 + 0.15 * hw) : 0.28 + 0.07 * hw);
+          // (forest: ~1 in 7 is a young / suppressed tree -> uneven canopy)
+          const yg = !urb && hash2(i, j, 91 + slot) < 0.15 ? 0.6 : 1;
+          const h = (kind ? (urb ? 9 + 11 * hh : bav ? 13 + 14 * hh : 12 + 12 * hh) : (urb ? 10 + 10 * hh : 15 + 17 * hh)) * tl * yg;
+          const w = h * (kind ? (bav ? 0.55 + 0.25 * hw : 0.5 + 0.2 * hw) : 0.3 + 0.08 * hw) * (yg < 1 ? 1.15 : 1);
           const v = hash2(i, j, 51 + slot);
           let c0, c1, c2;
           if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
@@ -313,6 +313,8 @@ export function createCore(post) {
           P[4 * n] = x; P[4 * n + 1] = yb; P[4 * n + 2] = z; P[4 * n + 3] = r;
           // dat.w = slot + 2 * (newly included: trees.js turns this into the birth time -> fade-in if late)
           D[4 * n] = h; D[4 * n + 1] = w; D[4 * n + 2] = hash2(i, j, 61) * 6.283; D[4 * n + 3] = slot + (was ? 0 : 2);
+          // ext: terrain gradient (satellite trees of the far LOD stand on the slope), 255 = no satellites (urban)
+          const E = T.ext; E[4 * n] = Math.min(255, Math.max(0, 127.5 + gx * (255 / 5.08))); E[4 * n + 1] = Math.min(255, Math.max(0, 127.5 + gz * (255 / 5.08))); E[4 * n + 2] = urb ? 255 : 0; E[4 * n + 3] = 0;
           C[3 * n] = Math.min(255, c0 * 2.2 * 255); C[3 * n + 1] = Math.min(255, c1 * 2.2 * 255); C[3 * n + 2] = Math.min(255, c2 * 2.2 * 255);
         }
       }
@@ -323,12 +325,12 @@ export function createCore(post) {
     const o = { key, replace, n: [tmp[0].n, tmp[1].n], f: [0, 0], b: [0, 0] };
     for (let k = 0; k < 2; k++) {
       const T = tmp[k], n = T.n, Rc = t.k[k];
-      stage(8 * n, 5 * n);
+      stage(8 * n, 9 * n);
       const fo = SF.n, bo = SB.n, F = SF.a, B = SB.a;
-      o.f[k] = fo; o.b[k] = bo; SF.n += 8 * n; SB.n += 5 * n;
+      o.f[k] = fo; o.b[k] = bo; SF.n += 8 * n; SB.n += 9 * n;
       F.set(T.pos.subarray(0, 4 * n), fo); F.set(T.dat.subarray(0, 4 * n), fo + 4 * n);
       const col = B.subarray(bo, bo + 3 * n), dmg = B.subarray(bo + 3 * n, bo + 5 * n);
-      col.set(T.col.subarray(0, 3 * n)); dmg.fill(0);
+      col.set(T.col.subarray(0, 3 * n)); dmg.fill(0); B.set(T.ext.subarray(0, 4 * n), bo + 5 * n);
       if (near.length) for (let q = 0; q < n; q++) if (damageOne(T.pos[4 * q], T.pos[4 * q + 2], T.col, col, dmg, q, near)) t.damaged = true;
       // mirror (append): position + hash, slot, undamaged colour
       const base = Rc.n; grow(Rc, base + n);

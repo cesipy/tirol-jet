@@ -571,11 +571,13 @@
 } }</script>
 <script type="module" src="src/main.js"></script>
 <script>document.getElementById("primerControls").addEventListener("click", e => { e.preventDefault(); document.getElementById("btnControls").click(); });</script>
-  <!-- Cloudflare Web Analytics (same site as cesipy.github.io) -->
-  <script defer src='https://static.cloudflareinsights.com/beacon.min.js' data-cf-beacon='{"token": "4607e4d2628345e4b4735caaa83aba09"}'></script>
-  <!-- GoatCounter: page views + "start" (first mode chosen, per mode) and "played-1min" (60 s after the first start) -->
-  <script data-goatcounter="https://cesipy.goatcounter.com/count" async src="//gc.zgo.at/count.js"></script>
+  <!-- Analytics, only on the published site (not on localhost / in tests): Cloudflare Web Analytics (same site as
+       cesipy.github.io) + GoatCounter: page views, "start" (first mode chosen, + per mode), "played-1min" (60 s after it) -->
   <script>(() => {
+    if (location.hostname !== 'cesipy.github.io') return;
+    const add = (src, attrs) => { const s = document.createElement('script'); s.src = src; s.async = true; for (const k in attrs) s.setAttribute(k, attrs[k]); document.body.appendChild(s); };
+    add('https://static.cloudflareinsights.com/beacon.min.js', { 'data-cf-beacon': '{"token": "4607e4d2628345e4b4735caaa83aba09"}' });
+    add('https://gc.zgo.at/count.js', { 'data-goatcounter': 'https://cesipy.goatcounter.com/count' });
     const ev = (path, title) => { try { window.goatcounter?.count?.({ path, title, event: true }); } catch (e) {} };
     let started = false;
     for (const [id, mode] of [['btnFree', 'free'], ['btnRace', 'race'], ['btnCombat', 'combat'], ['btnLanding', 'landing']])

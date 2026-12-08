@@ -68,6 +68,23 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   ridges turn blue and pale also when seen from altitude. The sky dome is drawn after the opaque geometry (`SKY_ORDER`, depth
   test on, no depth write, `gl_Position.z = w` → depth exactly 1.0 without logdepth chunks; log-depth geometry writes < 1), so
   early-z skips the sky behind terrain / buildings; transparents (cumulus −5, ground lights −6) still come after it.
+- Clouds / sky (2026-12): fair-weather cumulus are **ray-marched volumetrics** (graphics.js `VolClouds`, `VOL_FS`; all quality
+  levels; `?clouds=sprites` = old impostor field, `?clouds=0` none, live `ctx.clouds.mode`). Density = shared 2D coverage field
+  `atmCuCov` / `atmCuThr` (sky.js ATMOS_GLSL, only `atmNoise`; CPU twins `cuCovAt` / `cuThr`) x subtractive height profile (flat
+  base at `atmCloud.y`, domes) carved by a 64^3 RG Perlin-Worley `Data3DTexture` built at boot (`makeCloudVolume`, ~230 ms CPU).
+  Light: LSTEPS sun samples, Beer-Lambert in 3 scattering octaves x dual-lobe HG, powder, sky / ground ambient, terrain shadow.
+  Order per frame: `VolClouds.prepare()` (called by postfx.js BEFORE the scene) marches into a low-res 2-target MRT (premultiplied
+  radiance + alpha, alpha-weighted distance in km; `VOL_Q` scale / steps: low .34 / 30, medium .4 / 44, high .5 / 64), then
+  `VOLT_FS` reprojects last frame's result and blends 8 % of the new, per-frame-jittered march in (history clamped to the 3x3
+  neighbourhood). The scene holds one full-screen triangle `cumulusVol` (renderOrder -5, where the sprites were) that upsamples
+  the buffer and writes the cloud distance as log `gl_FragDepth`: the hardware depth test occludes it per full-res pixel, later
+  transparents draw over it. Overcast weather (sheet > 0) still uses the 2.5D `CloudPass` after the scene.
+  **Cloud shadows**: `atmSunVis()` = terrain shadow x `atmCloudShadow()` (coverage where the sun ray leaves the layer, strength
+  `atmCirrus.w`, 0 for sprites / overcast / sun below ~2 deg; no extra sampler: terrain stays at 16 units); `atmSunVisNC()` = without.
+  The mountain build-up term of the volume (atmHeightTex) is not in the shadow. Sun-glare occlusion: `volTransmittance` (CPU).
+  Cirrus (`atmCirrusLayer`): spherical shell, two fibre families ~35 deg apart in separate patches, gentle warp. Sky: zenith
+  darkens upwards, low sun shifts the haze colour towards blue above the horizon band (no purple mix). Not in the PMREM env map:
+  the cumulus (cirrus is). Any `pow()` of `atmAz()` must be clamped >= 0 (a NaN there blackens every PBR material via the env map).
 - `graphics.js` terrain shader – **16 texture units in use is the WebGL2 limit on Apple / ANGLE-D3D11** (16 now, FULL: base photo,
   hi-res chunk photo, water mask, 2 detail, terrain shadow, noise, cascade shadows, elevation + mask, shared photo-ring mask, 4 photo
   rings, ground mask): anything new in that shader must reuse a sampler. Extension hooks `ctx.terrainExt.set({pars, normal, pre,
@@ -94,10 +111,21 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   texel into N/8 extra rows of the same texture (sampler budget: the terrain has 16). The terrain multiplies its ambient
   (sky) term by it (`skyOcc`, fades out 500–850 m from the camera): a few metres at wall feet, much darker in narrow courtyards,
   the direct sun keeps its shadow map. The old flat "darken towards the wall" under the mask is reduced when AO is on.
-- `trees.js` + `trees.worker.js` – instanced trees, own ShaderMaterial (shared shadow-depth twin via `TREE_DEPTH`): conifers
-  = star-rimmed cone tiers, broadleaf = per-tree lobed, jittered icosphere crowns; near / far geometry share the instance
-  buffers and geomorph by distance (`uLodD`, per quality). Fragment: hemisphere ambient × crown AO (darker at the base and
-  inside), wrapped sun × shadow map, soft 3D leaf-clump noise faded by pixel size, back-lit translucency. In the photo area
+- `trees.js` + `trees.worker.js` – instanced trees as alpha-tested foliage cards (no blending), own ShaderMaterial. One
+  procedural RGBA atlas built at init (`buildAtlas`, ~0.5 s in slices: R = leaf shade, GB = normal, A = coverage, own mip
+  chain with per-cell coverage-preserving alpha): canvas-painted spruce branch fans + leaf clusters, and the far-LOD
+  impostors, software-rasterised from the near meshes (2 variants × side / top view per kind). Near LOD (< `uLodD.x`,
+  170 m on medium): spruce = stem + dark core + ~46 drooping branch cards on a spiral + twig curtains, broadleaf = stem,
+  limbs, 23 leaf cards moved per tree; drawn from a small near instance set (`refillNear`: copied from the tile pools
+  around the camera, so the 400-vertex mesh never runs for far instances). Far LOD: per instance a camera-facing side
+  impostor + a horizontal top card, ×3 (two satellite trees grow in as the instance density `(D0/d)^KEEP_P` thins out,
+  on the slope via `iExt` = terrain gradient) → closed canopy out to the tree radius. LODs cross-fade with a
+  complementary dither. Light: sphere normals, wrapped sun + light through the leaves, baked shade as AO / albedo;
+  aerial perspective, terrain shadow and (far) the cascaded shadow per vertex, near: cascaded shadow per fragment.
+  Depth is the renderer's log depth written per vertex (no `gl_FragDepth` → early Z; `renderOrder` 1 / 2 after the
+  terrain). Shadow twin (`TREE_DEPTH`): own vertex shader, far impostors face the sun, and its fragment shader keeps
+  the alpha test (trees.js pins `fragmentShader` on the program parameters, since shadows.js assigns a trivial one).
+  In the photo area
   (z12 tiles `data/img/t/`) the worker reads each tree's photo pixel: colour (warmed, clamped) per tree + species tone,
   rejects bright / grey forest-mask pixels in Bavaria, conifer share from altitude + dark-bluish cue. Within 11 km of
   Marienplatz it also plants urban trees on non-forest photo canopy (darker green than the 5×5 surroundings; `?urbantrees=0`),
@@ -331,7 +359,7 @@ overridable with `?q=low|medium|high`, saved in the save profile (`settings.qual
 | aa / msaa | fxaa / 0 | smaa / 0 | smaa / 4 | postfx.js: final AA pass; MSAA samples of the HDR scene target (live) |
 | ao | – | on | on | postfx.js: half-res AO from the log depth (live) |
 | bloom / bloomRes | off / .25 | on / .5 | on / 1 | postfx.js dual-filter bloom; level 0 = screen × bloomRes / 2 (live) |
-| clouds / cloudSteps | low / 12 | medium / 18 | high / 26 | graphics.js cloud pass |
+| clouds | low | medium | high | graphics.js `VOL_Q[level]`: volumetric cumulus buffer scale / steps / light steps (`cloudSteps` unused) |
 | shadows / shadowCascades / shadowMapSize | – | on / 2 / 2048 | on / 3 / 3072 | shadows.js cascaded sun shadows (live) |
 | trees / treeRadius / treeMax | on / 1.5 km / 15 k | on / 3.5 km / 60 k | on / 6 km / 150 k | trees.js |
 | buildingDetail / buildingLodDist | 0 / 4.5 km | 1 / 9 km | 2 / 16 km | buildings.js |
@@ -362,7 +390,7 @@ weather layers at init (hidden), graphics.js keeps the PMREM background program 
 Draw-call budget: eurofighter.js batches each LOD level into 3 meshes (skin / standard parts with per-vertex material slots /
 unlit lights) with per-vertex part ids + `tjPart[]` matrices for the moving parts (`?jetbatch=0` = old scene graph) and the
 afterburner plumes into 3 (shadow casters: 2 per cascade).
-Transparent order: ground light points (traffic, airport: renderOrder −6) → cumulus sprites (−5) → everything else, so clouds
+Transparent order: ground light points (traffic, airport: renderOrder −6) → volumetric cumulus composite / sprites (−5) → everything else, so clouds
 and the fog sea cover the lights; the airport lights also get the weather fog transmittance (fog sea, overcast deck).
 Profiler overlay: **F2** or **`** (also `?perf=1`): FPS, frame/CPU ms, renderer.info (counted over all composer passes:
 `info.autoReset` is off and reset once per frame), pixel ratio, terrain LOD counts, per-module update ms, boot timings.
@@ -472,3 +500,43 @@ lights). All built in init() (count 0 / empty draw range) → precompile + warmD
 `ctx.airtraffic = { flights, stands, spawnArrival({remain|frac|stand}), startDeparture(f, 26|8), goAround(f), stats(), minClearance(),
 cam (debug camera fn / {p, look}, applied in update()), timeScale }`. `?airtraffic=0` disables. Tests: `tests/_airtraffic_check.mjs`
 (clearance, full cycle, screenshots, draw calls), `tests/_at_func.mjs` (go-around, collision, quality caps), `tests/_at_perf.mjs`.
+
+### Road / rail traffic (`traffic.js`, optional module)
+Paths = every chain of data/roads.bin resampled every 10 m into one RGBA32F texture (970 k texels); motion runs in the vertex
+shaders (see the file header). The car budget is a **density** (`LEVEL.dens` 0.3 / 0.55 / 0.8 × the `ROAD` cars-per-km table,
+capped by `LEVEL.cars`), not a fixed count: ~27 k / 49 k / 71 k cars over the whole Innsbruck → Munich map, all of them light
+points at dusk / night (one Points draw), bodies only for the cars within `boxR` of the camera (`selectBoxes`, every 0.4 s,
+~1 ms; the radius shrinks while the instance cap is hit, e.g. over a dense city) and for the static vehicles (wagons, trams,
+cabins) still wider than 1/4 px for the camera (~1.1 k of ~6 k in Munich on medium). The GPU cost of these instanced draws
+is per instance and pass whether the shader culls the instance or not, so the instances are sorted by distance and each
+shadow cascade draws only the prefix within its reach (`shadowPass`: split / cos(half view diagonal) + the shadow of an 8 m
+caster at the clamped sun elevation; cabins always); the parked cars (streetlife.js) use the same reach with their
+nearest-first cells and stay out of cascades with texels > 1.5 m. `p.region` per path: 2 = Munich (> 35 % of
+the samples within 9 km of Marienplatz: main streets ×1.4–1.5, trains every 2.2 km of track at 60 % speed, trams every 1.1 km,
+DB / MVG liveries via `aC.g` = 1), 1 = rural Bavaria (country roads ×0.55–0.75, DB liveries), 0 = Tyrol. Aerialway ropes /
+pylons (LineSegments) fade out with distance (opaque < 600 m, gone by 2.5 km). `ctx.traffic.stats` (`?trafficlog`): cars,
+`munich {cars, trains, trams}`, `boxes` (cars), `statics`, `boxR`, `selMs`. Not modelled: junction stops, parked cars, U-Bahn; trains loop on
+their chain and fade in / out at its ends (no terminus stop at Hauptbahnhof).
+
+### Street life (`streetlife.js`, optional module after `traffic`)
+The static layer on the streets for low flight: parked cars, street lamps. Input = `ctx.traffic.paths` (10 m samples with
+heights; traffic.js also lends `bodyMat` and its uniforms). Index once after traffic is ready (time-sliced, ~1 s): 10 m road /
+rail segments of the towns in a 32 m CSR grid; a 128 m cell is *urban* when its 3×3 neighbourhood has ≥ 200 m of residential
+street (= Munich within 8 km + the Tyrolean towns: roads.bin has no residential streets in rural Bavaria).
+**Parked cars**: 5.7 m slots on both kerbs (lateral = carriageway half width + 0.95 m) of residential / living streets and
+of secondary / tertiary / unclassified streets; kept by hash × a slow noise along the kerb (Munich ~0.8, Tyrol ~0.5), not
+within half width + 6 m of another street's centre line (junctions), 2.5 m of a tram track / rail, on bridges / in tunnels, or
+where the slot or the point 1.5 m outside it is in a building footprint (`ctx.buildings.topAt`; Bavarian cells wait until
+their building tile is loaded). Pure function of (path, slot, side). They are instances of the traffic body shader with
+speed 0 and `aB.y = 2` (→ visibility radius `uParkR` instead of `uBoxR`) in a second instanced mesh `parkedCars`
+(castShadow on medium / high, per cascade only the nearest cells within `ctx.traffic.shadowPass` reach, none in
+cascades with texels > 1.5 m; `aS.w` carries the terrain height difference to the centre line).
+**Lamps**: every 32 m (main, 8 m poles) / 38 m (residential, 5 m), jittered, alternating sides, ~77 k for the whole map in one
+static `THREE.Points` (`streetLamps`, renderOrder −6, night only: same `uI` as the car lights, per-lamp switch-on stagger,
+warm white or sodium per street, thinned and dimmed with distance, off inside a blast's blackout radius once the shock
+front has passed: newest 8 `ctx.damage.areas`). Near the camera: instanced poles (`lampPoles`) and additive light pools on
+the ground (`lampPools`, terrain-aligned quads, medium / high).
+Cells within the radius (cars 420 / 600 / 850 m, lamps 300 / 420 / 600 m; caps 3 k / 6.5 k / 13 k cars, 0.5 k / 1.1 k / 2.2 k
+poles) are generated by a generator in ≤ 0.8 ms slices per frame, dropped 2.5 cells beyond, and repacked nearest-first into
+the instance buffers (≤ 1.2 ms, at most every 0.35 s while cells arrive). `ctx.streetlife = { ready, stats {cars, poles,
+pools, cells, lamps, genMsMax, packMs, reject} }`; `?streetlife=0`, `?streetlog`, `?poolgain=`.

@@ -38,7 +38,7 @@ export const PRESETS = [
     ambSky: [0.052, 0.066, 0.11], ambGround: [0.016, 0.015, 0.016], light: [0.3, 0.0, 0.0, 1.0],
     alpen: [0, 0, 0], cloud: [0.45, 2900, 1800, 0.8, 0], cirrus: [0.5, 8500], night: 0.85, exposure: 1.9, env: 0.7 },
   { name: 'Midday', el: 56, az: 172, sun: [1.0, 0.95, 0.88], sunI: 1.0, hiSun: [1.0, 0.97, 0.92],
-    zenith: [0.06, 0.15, 0.42], horSun: [0.50, 0.60, 0.74], horAnti: [0.44, 0.54, 0.70], belt: [0, 0, 0],
+    zenith: [0.048, 0.13, 0.40], horSun: [0.50, 0.60, 0.74], horAnti: [0.44, 0.54, 0.70], belt: [0, 0, 0],
     mie: [0.25, 0.75, 0.25, 0.25], beta: [2.0e-5, 2.6e-5, 3.6e-5], base: 520, scale: 1350, ray: 1.0,
     ambSky: [0.30, 0.36, 0.46], ambGround: [0.09, 0.085, 0.07], light: [0.6, 1.0, 0.0, 0.6],
     alpen: [0, 0, 0], cloud: [0.32, 3000, 1700, 0.35, 0], cirrus: [0.35, 9000], night: 0.0, exposure: 0.95, env: 1.0 },
@@ -59,7 +59,7 @@ export const ATM_UNIFORMS = {
   atmParams: { value: new THREE.Vector4() },   // haze base height, haze scale height, night factor, terrain-shadow strength
   atmLight: { value: new THREE.Vector4() },    // terrain: wrap, direct-sun gain, alpenglow gain, object shadow floor
   atmCloud: { value: new THREE.Vector4() },    // cumulus coverage, base height, thickness, darkness
-  atmCirrus: { value: new THREE.Vector4() },   // cirrus coverage, height, time (s), unused
+  atmCirrus: { value: new THREE.Vector4() },   // cirrus coverage, height, time (s), cumulus ground-shadow strength (0 = off)
   atmShape: { value: new THREE.Vector4(1, 1, 0, 0) },   // haze glow sharpness towards the sun, horizon band exponent, Rayleigh strength, unused
   // weather (weather.js through WX below; all zero = clear, every weather branch in the shaders is skipped)
   atmFogSea: { value: new THREE.Vector4(1100, 0, 0, 0) },  // inversion fog sea: top (m), amount 0..1, extinction below the fog base (1/m), unused
@@ -126,10 +126,16 @@ vec3 atmSky(vec3 rd, float disc) {
   float y = rd.y, h = max(y, 0.0), mu = dot(rd, atmSun), m = max(mu, 0.0), az = atmAz(rd);
   // relative air mass along the view ray (Kasten-Young) -> optical thickness -> horizon brightening, no hard band
   float am = 1.0 / (h + 0.15 * pow(93.885 - degrees(acos(h)), -1.253));
-  float hor = 1.0 - exp(-(am - 1.0) * 0.11);
+  float hor = 1.0 - exp(-(am - 1.0) * 0.125);
   if (atmShape.y != 1.0) hor = pow(max(hor, 0.0), atmShape.y);   // >1: tighter horizon band
   vec3 zen = atmZenith * (0.85 + 0.15 * (1.0 + mu * mu)) + atmSunCol * atmMie.w * 0.04 * atmHG(mu, 0.6);
-  vec3 c = mix(zen, atmHaze(rd), hor);
+  zen *= 1.0 - 0.22 * smoothstep(0.25, 0.95, y);                       // deeper towards the zenith (less air, less scattering)
+  vec3 hz = atmHaze(rd);
+  // low sun: the red only survives along the long horizon paths; higher up the scattered light turns blue again
+  // (a red horizon colour mixed straight into the blue zenith gave a purple sky)
+  float tw = (1.0 - smoothstep(0.03, 0.13, atmSun.y)) * (1.0 - hor);
+  if (tw > 0.0) hz = mix(hz, dot(hz, vec3(0.30, 0.55, 0.15)) * vec3(0.50, 0.86, 1.30), tw * 0.85);
+  vec3 c = mix(zen, hz, hor);
   // belt of Venus over the earth's shadow, opposite the low sun
   float anti = pow(1.0 - az, 2.0);
   c += atmBelt * anti * exp(-pow((y - 0.10) / 0.08, 2.0));
@@ -152,28 +158,64 @@ float atmWxSun(float y) {
   if (atmDeck.w > 0.0) f *= 1.0 - atmDeck.w * (1.0 - smoothstep(atmDeck.x - 250.0, atmDeck.x + 150.0, y));
   return f;
 }
-// direct-sun visibility at world position p from the terrain shadow map (1 = lit)
-float atmSunVis(vec3 p) {
+// fair-weather cumulus: 2D coverage field (~0.2..0.8; a cloud stands where it exceeds atmCuThr()). Shared by the volumetric
+// clouds (graphics.js VOL_FS), their shadow on the ground (below) and the CPU twin cuCovAt(). Only atmNoise: the terrain
+// shader has no free texture unit. Drifts with a light westerly (atmCirrus.z = time).
+float atmCuCov(vec2 xz, float lod) {
+  vec2 q = (xz + atmCirrus.z * vec2(4.5, -1.5)) * (1.0 / 21000.0);
+  q = vec2(q.x * 0.891 - q.y * 0.454, q.x * 0.454 + q.y * 0.891);                    // off the axes of the noise lattice
+  vec4 b = textureLod(atmNoise, q * 0.19 + vec2(0.61, 0.17), 0.0);                   // regional: cloud streets / clear areas, + warp
+  vec4 a = textureLod(atmNoise, q + (b.ba - 0.5) * 0.06, lod);
+  return dot(a.rgb, vec3(0.42, 0.40, 0.18)) * 0.76 + dot(b.rg, vec2(0.6, 0.4)) * 0.24;
+}
+float atmCuThr() { return mix(0.74, 0.54, clamp(atmCloud.x / 0.42, 0.0, 1.0)); }
+// shadow of the cumulus field at p (1 = lit): the coverage where the sun ray leaves the cloud layer
+float atmCloudShadow(vec3 p) {
+  if (atmCirrus.w <= 0.0) return 1.0;
+  float t = (atmCloud.y + atmCloud.z * 0.25 - p.y) / max(atmSun.y, 0.06);
+  if (t <= 0.0) return 1.0;
+  float e = atmCuCov(p.xz + atmSun.xz * t, 0.0) - atmCuThr();
+  return 1.0 - atmCirrus.w * smoothstep(0.04, 0.12, e);
+}
+// direct-sun visibility at world position p from the terrain shadow map (1 = lit), without / with the cloud shadows
+float atmSunVisNC(vec3 p) {
   float S = texture2D(atmShadowTex, p.xz * atmShadowXf.xy + atmShadowXf.zw).r;
   return mix(1.0, smoothstep(-30.0, 30.0, p.y - S), atmParams.w) * atmWxSun(p.y);
 }
-// thin high cirrus / cirrostratus streaks seen from ro along rd: rgb + alpha
+float atmSunVis(vec3 p) {
+  float v = atmSunVisNC(p);
+  return v > 0.0 ? v * atmCloudShadow(p) : v;
+}
+// thin high cirrus seen from ro along rd: rgb + alpha. Patches of fibrous ice cloud on a spherical shell (no pile-up of
+// streaks on an infinite plane's horizon): short fibres (~4 km x 0.5 km) along a wind direction that a slow warp field
+// bends (hooks, no ruler-straight lines converging on a vanishing point), gathered in ~30 km patches with clear sky between.
 vec4 atmCirrusLayer(vec3 ro, vec3 rd) {
   float H = atmCirrus.y, cov = atmCirrus.x;
-  if (cov <= 0.001 || rd.y <= 0.004 || ro.y > H) return vec4(0.0);
-  float t = (H - ro.y) / rd.y;
-  vec2 p = ro.xz + rd.xz * t;
-  vec2 q = vec2(dot(p, vec2(0.83, 0.56)), dot(p, vec2(-0.56, 0.83))) / vec2(70000.0, 14000.0) + vec2(atmCirrus.z * 0.0006, 0.0);
-  vec4 nt = texture2D(atmNoise, q), nt2 = texture2D(atmNoise, q * vec2(1.0, 2.6) + vec2(0.31, nt.r * 0.4));
-  float n = dot(nt.rg, vec2(0.65, 0.35));                                               // low octaves only: no aliasing streaks
-  float d = smoothstep(1.0 - cov, 1.0 - cov + 0.3, n) * (0.45 + 0.55 * smoothstep(0.3, 0.7, nt2.r));
+  if (cov <= 0.001 || rd.y <= 0.012 || ro.y > H) return vec4(0.0);
+  float Re = 6371000.0 + ro.y, dh = H - ro.y, bb = Re * rd.y;
+  float t = sqrt(bb * bb + dh * (2.0 * Re + dh)) - bb;
+  vec2 p = ro.xz + rd.xz * t + atmCirrus.z * vec2(14.0, 3.0);
+  vec4 big = texture2D(atmNoise, p / 310000.0 + vec2(0.27, 0.63));                       // patches (cells 40 / 20 km)
+  vec4 wf = texture2D(atmNoise, p / 120000.0 + vec2(0.71, 0.13));                        // warp field (cells 15 / 7 km)
+  vec2 pw = p + (wf.rg - 0.5) * 2600.0;
+  // two families of fibres ~35 degrees apart, each in its own patches
+  vec2 q1 = vec2(dot(pw, vec2(0.87, 0.49)) / 110000.0, dot(pw, vec2(-0.49, 0.87)) / 24000.0);
+  vec2 q2 = vec2(dot(pw, vec2(0.45, 0.89)) / 90000.0, dot(pw, vec2(-0.89, 0.45)) / 28000.0) + vec2(0.43, 0.21);
+  vec4 f1 = texture2D(atmNoise, q1), f2 = texture2D(atmNoise, q2), f3 = texture2D(atmNoise, q1 * vec2(1.9, 2.3) + vec2(0.37, 0.11));
+  float m1 = smoothstep(0.66 - cov * 0.5, 0.96 - cov * 0.5, dot(big.rg, vec2(0.6, 0.4)) * 0.8 + wf.r * 0.2);
+  float m2 = smoothstep(0.70 - cov * 0.5, 1.00 - cov * 0.5, dot(big.gb, vec2(0.55, 0.45)) * 0.8 + wf.g * 0.2);
+  float fa = dot(f1.gba, vec3(0.45, 0.35, 0.20)) * 0.75 + f3.b * 0.25, fb = dot(f2.gba, vec3(0.45, 0.35, 0.20)) * 0.75 + f3.g * 0.25;
+  float d = m1 * smoothstep(0.46, 0.74, fa) + m2 * smoothstep(0.48, 0.76, fb);
+  d *= 0.4 + 0.9 * f3.r;                                                                   // uneven thickness
   if (d <= 0.001) return vec4(0.0);
-  float mu = dot(rd, atmSun), m = max(mu, 0.0);
-  float lit = smoothstep(-0.14, -0.02, atmSun.y);                                     // high clouds keep the sun longer
-  vec3 col = atmZenith * 2.5 + atmAmbSky * 0.6 + atmHiSun * lit * (0.22 + 0.6 * atmHG(mu, 0.7) + 0.35 * pow(m, 3.0));
-  float fog = 1.0 - exp(-t / 90000.0);
+  float mu = dot(rd, atmSun), mm = max(mu, 0.0);
+  float lit = smoothstep(-0.14, -0.02, atmSun.y);                                       // high clouds keep the sun longer
+  float low = 1.0 - smoothstep(0.03, 0.30, atmSun.y);                                   // low sun: lit on the sun side only
+  vec3 sunC = atmHiSun * lit * (0.30 + 0.55 * atmHG(mu, 0.7) + 0.5 * pow(mm, 4.0)) * mix(1.0, 0.25 + 0.75 * pow(max(atmAz(rd), 0.0), 1.5), low);
+  vec3 col = atmAmbSky * 0.55 + atmZenith * 0.9 + sunC;
+  float fog = 1.0 - exp(-t / 110000.0);
   col = mix(col, atmHaze(rd), fog);
-  return vec4(col, d * 0.5 * (1.0 - fog * 0.7) * smoothstep(0.0, 0.06, rd.y));
+  return vec4(col, min(d, 1.0) * 0.5 * (1.0 - fog * 0.8) * smoothstep(0.012, 0.10, rd.y));
 }
 #endif
 // fraction of the straight segment y0 -> y1 that lies inside the height band [a, b]
@@ -307,6 +349,17 @@ export function noiseChan(u, v, c) {
   return (p(j * N + i) * (1 - a) + p(j * N + i1) * a) * (1 - b) + (p(j1 * N + i) * (1 - a) + p(j1 * N + i1) * a) * b;
 }
 export const cpuFbm = (u, v) => noiseAt(u, v) * 0.72 + noiseAt(u * 3.17 + 0.37, v * 3.17 + 0.71) * 0.28;
+// CPU twins of atmCuCov / atmCuThr (cumulus coverage field: sun-glare occlusion in graphics.js)
+export function cuCovAt(x, z) {
+  const t = ATM_UNIFORMS.atmCirrus.value.z, qx = (x + t * 4.5) / 21000, qz = (z - t * 1.5) / 21000;
+  const u = qx * 0.891 - qz * 0.454, v = qx * 0.454 + qz * 0.891, bu = u * 0.19 + 0.61, bv = v * 0.19 + 0.17;
+  const au = u + (noiseChan(bu, bv, 2) - 0.5) * 0.06, av = v + (noiseChan(bu, bv, 3) - 0.5) * 0.06;
+  return (noiseChan(au, av, 0) * 0.42 + noiseChan(au, av, 1) * 0.40 + noiseChan(au, av, 2) * 0.18) * 0.76
+    + (noiseChan(bu, bv, 0) * 0.6 + noiseChan(bu, bv, 1) * 0.4) * 0.24;
+}
+export const cuThr = () => 0.74 - 0.20 * Math.max(0, Math.min(1, ATM_UNIFORMS.atmCloud.value.x / 0.42));
+// cumulus ground shadows: graphics.js switches them on when the volumetric clouds are drawn (the sprite fallback has none)
+export const cloudShadow = { on: false, strength: 0.82 };
 
 // The dome sits on the far plane (gl_Position.z = w -> depth 1.0, any radius, never far-clipped) and is depth-TESTED but
 // writes no depth: drawn after the opaque geometry (renderOrder SKY_ORDER), early-z skips every sky pixel behind terrain /
@@ -537,6 +590,10 @@ function applyPreset(p0) {
   U.atmLight.value.fromArray(p.light);
   U.atmCloud.value.fromArray(p.cloud);
   U.atmCirrus.value.x = p.cirrus[0]; U.atmCirrus.value.y = p.cirrus[1];
+  // cumulus ground shadows: none under an overcast sheet (the deck dims the sun itself), without cumulus, or with the sun
+  // near the horizon (the shadows of clouds 50+ km away would land here)
+  U.atmCirrus.value.w = cloudShadow.on ? cloudShadow.strength * (1 - Math.min(1, p.cloud[4] ?? 0)) * Math.max(0, Math.min(1, p.cloud[0] / 0.1))
+    * Math.max(0, Math.min(1, (SUN_DIR.y - 0.035) / 0.09)) : 0;
   U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, (p.ray ?? 0) * (1 - 0.5 * WX.grey), 0);
   U.atmFogSea.value.set(WX.fogTop, WX.fog, WX.fogLow, 0);
   U.atmDeck.value.set(WX.deckBase, WX.deckTop, WX.deckFog, WX.deckSun);

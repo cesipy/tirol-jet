@@ -165,7 +165,7 @@ void main() {
 // ---- final merged pass (flare + grade + exposure + ACES + sRGB + dither + AO + bloom)
 const FINAL_FS = /* glsl */`
 uniform sampler2D tScene, tBloom, tAO, tDepth, tExp;
-uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure;
+uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure, uRays;
 uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto; uniform vec2 uFlash;
 varying vec2 vUv;
 float disc(vec2 p, float r, float soft) { return 1.0 - smoothstep(r * (1.0 - soft), r, length(p)); }
@@ -197,6 +197,19 @@ void main() {
   }
   if (uBloomOn > 0.5) col += texture2D(tBloom, vUv).rgb * uBloomStr;
   vec2 asp = vec2(uAspect, 1.0);
+  if (uRays > 0.002) {
+    // light shafts: share of open sky (depth = far; terrain, buildings and the cumulus write depth) on the way to the sun,
+    // 10 jittered depth taps. Open paths add sun-coloured in-scatter around the sun, blocked ones stay dark = rays.
+    vec2 dir = uSun - vUv;
+    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))), acc = 0.0;
+    for (int i = 0; i < 10; i++) {
+      vec2 p = vUv + dir * ((float(i) + jit) * 0.1);
+      acc += any(greaterThan(abs(p - 0.5), vec2(0.5))) ? 1.0 : step(0.99999, texture2D(tDepth, min(p * uUV, uUVMax)).x);
+    }
+    acc *= 0.1;
+    float rr = length(dir * asp);
+    col += uSunCol * (uRays * acc * acc * (0.045 * exp(-rr * 2.4) + 0.02 * exp(-rr * 0.9)));
+  }
   if (uVis > 0.002) {
     vec3 sc = uSunCol * uVis;
     vec2 d = (vUv - uSun) * asp; float r = length(d);
@@ -231,7 +244,12 @@ void main() {
     e *= clamp(pow(uAuto.x / max(e * avg, 1e-4), uAuto.y), uAuto.z, uAuto.w);
   }
   // blast whiteout (blast.js FAEB): extra exposure gain + white veil on top of the auto exposure (which is held meanwhile)
-  col = srgb(aces(col * (e * uFlash.x) + vec3(1.0, 0.96, 0.88) * uFlash.y));
+  // soft highlight knee before the tone curve: sunlit white plaster / snow keep their texture instead of clipping to paper
+  // white (hue kept: the whole pixel is scaled by its brightest channel's compression)
+  col *= e * uFlash.x;
+  float hk = max(col.r, max(col.g, col.b));
+  if (hk > 0.75) col *= (0.75 + (hk - 0.75) / (1.0 + (hk - 0.75) / 1.5)) / hk;
+  col = srgb(aces(col + vec3(1.0, 0.96, 0.88) * uFlash.y));
   col += (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   gl_FragColor = vec4(col, 1.0);
 }`;
@@ -240,8 +258,8 @@ const _one = new THREE.Vector2(1, 1);
 const mat = (fs, uniforms, defines = {}) => new THREE.ShaderMaterial({ vertexShader: QUAD_VS, fragmentShader: fs, uniforms, defines, depthTest: false, depthWrite: false });
 
 export class PostPipeline {
-  constructor({ renderer, scene, camera, clouds = null }) {
-    Object.assign(this, { renderer, scene, camera, clouds });
+  constructor({ renderer, scene, camera, clouds = null, vol = null }) {
+    Object.assign(this, { renderer, scene, camera, clouds, vol });   // vol: volumetric cumulus (graphics.js VolClouds), marched before the scene
     this.w = 1; this.h = 1;
     const HF = THREE.HalfFloatType;
     this.sceneRT = new THREE.WebGLRenderTarget(1, 1, { type: HF });
@@ -268,7 +286,7 @@ export class PostPipeline {
       uGrade: { value: new THREE.Vector4(0.97, 1.05, 0.3, 0.14) }, uNight: { value: 0 }, uTint: { value: new THREE.Vector3(1, 1, 1) },
       uAOSize: { value: new THREE.Vector2(1, 1) }, uLogF: { value: 1 }, uBloomOn: { value: 1 }, uBloomStr: { value: 0.1 }, uAOOn: { value: 1 }, uAOStr: { value: 0.75 },
       uUV: { value: this.uv }, uUVMax: { value: this.uvMax }, uAOUV: { value: this.aoUV },
-      uExposure: { value: 1 }, uAuto: { value: new THREE.Vector4(0.2, Q.get('autoexp') === '0' ? 0 : 0.4, 0.72, 1.4) },
+      uExposure: { value: 1 }, uRays: { value: 0 }, uAuto: { value: new THREE.Vector4(0.2, Q.get('autoexp') === '0' ? 0 : 0.4, 0.72, 1.4) },
       uFlash: { value: new THREE.Vector2(1, 0) },
     });
     // blast whiteout, set per frame by blast.js: gain = exposure multiplier, veil = added white (linear), hold 0..1 = freeze
@@ -310,7 +328,7 @@ export class PostPipeline {
     this.final.uniforms.uAOSize.value.set(aw, ah);
     this.final.uniforms.uAspect.value = innerWidth / innerHeight;
     this.bloom.setSize(w, h, this.bloomRes);
-    this.clouds?.setSize?.(w, h);
+    this.clouds?.setSize?.(w, h); this.vol?.setSize(w, h);
     this.fxaa.uniforms.resolution.value.set(1 / w, 1 / h);
     this.smaa?.setSize(w, h);
     this.applyScale(this.scale, true);
@@ -329,7 +347,7 @@ export class PostPipeline {
     for (const rt of [this.sceneRT, this.pingRT]) { rt.viewport.set(0, 0, this.sw, this.sh); rt.scissor.set(0, 0, this.sw, this.sh); rt.scissorTest = s < 1 && this.opt.scissor; }
     for (const rt of [this.aoRT, this.aoRT2]) rt.viewport.set(0, 0, this.asw, this.ash);
     this.aoMat.uniforms.uTexel.value.set(1 / this.sw, 1 / this.sh);   // one scene pixel in view uv
-    this.clouds?.setView?.(this.uv, this.uvMax, s);
+    this.clouds?.setView?.(this.uv, this.uvMax, s); this.vol?.setView(this.uv, this.uvMax, s);
   }
   // (draws into the target's own viewport: the sub-rectangle for the scaled scene / AO targets)
   blit(material, target) { this.quad.material = material; this.renderer.setRenderTarget(target); this.quad.render(this.renderer); this.stats.passes++; }
@@ -344,6 +362,7 @@ export class PostPipeline {
       renderShadows(au);
       const rs = ctx.perf?.renderScale ?? 1;
       if (rs !== this.scale) this.applyScale(rs);
+      if (this.vol) { this.vol.prepare(renderer); if (this.vol.active) this.stats.passes++; }
       renderer.setRenderTarget(this.sceneRT);
       renderer.render(scene, camera);
     } finally { scene.matrixWorldAutoUpdate = au; }
@@ -383,6 +402,7 @@ export class PostPipeline {
     const r = this.renderer, prev = r.getRenderTarget();
     try {
       if (this.clouds) this.clouds.render(r, this.pingRT, this.sceneRT, 0, false);
+      this.vol?.prepare(r, true);
       this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, this.pingRT);
     } catch (e) { console.warn('post warm', e); } finally { r.setRenderTarget(prev); }
   }

@@ -98,6 +98,67 @@ const RUNWAY = { a: rwA, b: rwB, width: 45, elev: 0, hdg: 0, length: rwA.distanc
 // LOD's worst edge error); on the map border the skirt reaches down to the ground ring (GROUND_Y).
 // Attributes: position (f32), normal (i8 normalised), uv (f32, whole map), color (u8 normalised). (The chunk uv of the
 // per-chunk photo is derived from uv in the terrain shader: graphics.js hiXf.)
+// Ground beyond the map edge ("ground ring"): its inner edge follows the terrain's border heights (a flat ring at one
+// height floated ~80 m above the plain north of Munich - a pale gap under it - and stood as a cliff under the Alps). Per map
+// side: border samples every RING_STEP cells, y = the lowest border height within +-12 cells - 8 m (so the ring is never
+// above any terrain LOD at the edge; the border skirts reach below it).
+const RING_STEP = 8, RING_D = [0, 4000, 25000, 250000], RING_FAR_Y = 520;
+let _ring = null;
+function ringProfile() {
+  if (_ring) return _ring;
+  const side = (n, at) => {
+    const idx = _sampleList(n, RING_STEP), y = new Float32Array(idx.length), lp = new Float32Array(idx.length);
+    idx.forEach((c, m) => { let lo = 1e9; for (let q = Math.max(0, c - 12); q <= Math.min(n - 1, c + 12); q++) lo = Math.min(lo, at(q)); y[m] = lo - 8; });
+    for (let m = 0; m < y.length; m++) { let a = 0, k = 0; for (let q = Math.max(0, m - 16); q <= Math.min(y.length - 1, m + 16); q++) { a += y[q]; k++; } lp[m] = a / k; }
+    return { idx, y, lp, n };
+  };
+  const R = { n: side(W, i => hts[i]), s: side(W, i => hts[(H - 1) * W + i]), w: side(H, j => hts[j * W]), e: side(H, j => hts[j * W + W - 1]) };
+  for (const [a, ea, b, eb] of [['n', 0, 'w', 0], ['n', 1, 'e', 0], ['s', 0, 'w', 1], ['s', 1, 'e', 1]]) {   // shared corners
+    const ia = ea ? R[a].y.length - 1 : 0, ib = eb ? R[b].y.length - 1 : 0, v = Math.min(R[a].y[ia], R[b].y[ib]);
+    R[a].y[ia] = R[b].y[ib] = v; R[a].lp[ia] = R[b].lp[ib] = (R[a].lp[ia] + R[b].lp[ib]) / 2;
+  }
+  return _ring = R;
+}
+// inner ring height at grid index c (cells along the side) of side 'n' | 's' | 'w' | 'e'
+function ringEdgeY(sd, c) {
+  const S = ringProfile()[sd], f = Math.min(c / RING_STEP, S.y.length - 1.0001), m = Math.floor(f), m1 = Math.min(m + 1, S.y.length - 1);
+  const c0 = S.idx[m], c1 = S.idx[m1], t = c1 > c0 ? Math.min(1, Math.max(0, (c - c0) / (c1 - c0))) : 0;
+  return S.y[m] + (S.y[m1] - S.y[m]) * t;
+}
+function buildGroundRing() {
+  const R = ringProfile(), x0 = X0 + cell * 0.5 + 2, x1 = X1 - cell * 0.5 - 2, z0 = Z0 + cell * 0.5 + 2, z1 = Z1 - cell * 0.5 - 2;
+  const P = [], IX = [], K = RING_D.length;
+  const hk = (S, m, k) => k === 0 ? S.y[m] : k === 1 ? S.lp[m] : k === 2 ? S.lp[m] * 0.15 + RING_FAR_Y * 0.85 : RING_FAR_Y;
+  const tri = (a, b, c) => {   // upward-facing whatever the order given
+    const ux = P[3 * b] - P[3 * a], uz = P[3 * b + 2] - P[3 * a + 2], vx = P[3 * c] - P[3 * a], vz = P[3 * c + 2] - P[3 * a + 2];
+    if (uz * vx - ux * vz >= 0) IX.push(a, b, c); else IX.push(a, c, b);
+  };
+  const first = {};
+  for (const [sd, nx, nz] of [['n', 0, -1], ['s', 0, 1], ['w', -1, 0], ['e', 1, 0]]) {
+    const S = R[sd], M = S.idx.length, base = P.length / 3; first[sd] = { base, M };
+    for (let m = 0; m < M; m++) {
+      const c = S.idx[m] / (S.n - 1), px = nx ? (nx < 0 ? x0 : x1) : x0 + (x1 - x0) * c, pz = nz ? (nz < 0 ? z0 : z1) : z0 + (z1 - z0) * c;
+      for (let k = 0; k < K; k++) P.push(px + nx * RING_D[k], hk(S, m, k), pz + nz * RING_D[k]);
+    }
+    for (let m = 0; m < M - 1; m++) for (let k = 0; k < K - 1; k++) {
+      const a = base + m * K + k, b = a + 1, c = a + K, d = c + 1;
+      tri(a, b, c); tri(b, d, c);
+    }
+  }
+  // corners: the square sector between two sides' offset lines
+  for (const [a, ea, b, eb, sx, sz] of [['n', 0, 'w', 0, -1, -1], ['n', 1, 'e', 0, 1, -1], ['s', 0, 'w', 1, -1, 1], ['s', 1, 'e', 1, 1, 1]]) {
+    const A = first[a].base + (ea ? first[a].M - 1 : 0) * K, B = first[b].base + (eb ? first[b].M - 1 : 0) * K, E = P.length / 3;
+    const cx = sx < 0 ? x0 : x1, cz = sz < 0 ? z0 : z1;
+    for (let k = 0; k < K; k++) P.push(cx + sx * RING_D[k], (P[3 * (A + k) + 1] + P[3 * (B + k) + 1]) / 2, cz + sz * RING_D[k]);
+    for (let k = 0; k < K - 1; k++) { tri(A + k, A + k + 1, E + k + 1); if (k) tri(A + k, E + k + 1, E + k); tri(E + k, E + k + 1, B + k + 1); if (k) tri(E + k, B + k + 1, B + k); else tri(A, E + 1, B + 1); }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  const nrm = new Float32Array(P.length); for (let i = 1; i < nrm.length; i += 3) nrm[i] = 1;
+  g.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  g.setIndex(IX);
+  return g;
+}
 const terrain = new THREE.Group();
 const chunks = [];
 const LOD_STRIDES = [1, 2, 4, 8];
@@ -166,15 +227,15 @@ function* vertexJob(m, I, J) {
   }
   // skirt vertices: a copy of every edge vertex, lowered. Order: north (j=0), east (i=gw-1), south (j=gh-1), west (i=0)
   const vid = (a, b) => b * gw + a, skN = N, skE = N + gw, skS = N + gw + gh, skW = N + 2 * gw + gh, depth = u.skirt, bd = u.border;
-  const copyV = (dst, src, isBorder) => {
+  const copyV = (dst, src, ringY) => {   // ringY: the ground ring's height there on a map-border edge, else null
     pos[3 * dst] = pos[3 * src]; pos[3 * dst + 2] = pos[3 * src + 2];
     const y = pos[3 * src + 1] - depth;
-    pos[3 * dst + 1] = isBorder ? Math.min(y, GROUND_Y - 6) : y;
+    pos[3 * dst + 1] = ringY !== null ? Math.min(y, ringY - 6) : y;
     for (let c = 0; c < 3; c++) { nor[3 * dst + c] = nor[3 * src + c]; col[3 * dst + c] = col[3 * src + c]; }
     uv[2 * dst] = uv[2 * src]; uv[2 * dst + 1] = uv[2 * src + 1];
   };
-  for (let a = 0; a < gw; a++) { copyV(skN + a, vid(a, 0), bd.n); copyV(skS + a, vid(a, gh - 1), bd.s); }
-  for (let b = 0; b < gh; b++) { copyV(skE + b, vid(gw - 1, b), bd.e); copyV(skW + b, vid(0, b), bd.w); }
+  for (let a = 0; a < gw; a++) { const i = i0 + I[a]; copyV(skN + a, vid(a, 0), bd.n ? ringEdgeY('n', i) : null); copyV(skS + a, vid(a, gh - 1), bd.s ? ringEdgeY('s', i) : null); }
+  for (let b = 0; b < gh; b++) { const j = j0 + J[b]; copyV(skE + b, vid(gw - 1, b), bd.e ? ringEdgeY('e', j) : null); copyV(skW + b, vid(0, b), bd.w ? ringEdgeY('w', j) : null); }
   const attrs = {
     position: new THREE.BufferAttribute(pos, 3), normal: new THREE.BufferAttribute(nor, 3, true),
     uv: new THREE.BufferAttribute(uv, 2), color: new THREE.BufferAttribute(col, 3, true),
@@ -220,7 +281,7 @@ function buildTerrain(baseTexture) {
     const box = { x0: (i0 + 0.5) * cell + X0, x1: (i0 + nw - 0.5) * cell + X0, z0: (j0 + 0.5) * cell + Z0, z1: (j0 + nh - 0.5) * cell + Z0, y0, y1 };
     const skirt = skirtDepth(dims);
     const border = { n: cy === 0, s: cy === NCY - 1, w: cx === 0, e: cx === NCX - 1 };
-    const yLow = Math.min(y0 - skirt, border.n || border.s || border.w || border.e ? GROUND_Y - 6 : 1e9);
+    const yLow = Math.min(y0 - skirt, border.n || border.s || border.w || border.e ? y0 - 400 : 1e9);   // (border skirts reach below the ground ring)
     box3.min.set(box.x0, yLow, box.z0); box3.max.set(box.x1, y1, box.z1); box3.getBoundingSphere(sph);
     const mesh = new THREE.Mesh(undefined, new THREE.MeshBasicMaterial({ map: baseTexture, vertexColors: true, color: new THREE.Color(1.12, 1.12, 1.12) }));   // colour attr is u8 = shade / 1.12
     mesh.userData = { cx, cy, dims, lods: [null, null, null, null], lod: 2, skirt, border, box, full: false, job: null, d: 0,
@@ -230,19 +291,10 @@ function buildTerrain(baseTexture) {
     terrain.add(mesh); chunks.push(mesh);
     if (ctx.perf?.preupload) { ctx.perf.preupload(mesh); ctx.perf.preupload(new THREE.Mesh(mesh.userData.lods[3], mesh.material)); }
   }
-  // ground beyond the map edge: a flat ring (frame) around the map rectangle - no overdraw under the terrain
+  // ground beyond the map edge: a ring (frame) around the map rectangle following the border heights (buildGroundRing) - no overdraw under the terrain
   {
-    const R = 250000, x0 = X0 + cell * 0.5 + 2, x1 = X1 - cell * 0.5 - 2, z0 = Z0 + cell * 0.5 + 2, z1 = Z1 - cell * 0.5 - 2;
-    const cxm = (X0 + X1) / 2, czm = (Z0 + Z1) / 2;
-    const v = [cxm - R, 0, czm - R, cxm + R, 0, czm - R, cxm + R, 0, czm + R, cxm - R, 0, czm + R, x0, 0, z0, x1, 0, z0, x1, 0, z1, x0, 0, z1];
-    const idx = [];
-    for (let k = 0; k < 4; k++) { const o0 = k, o1 = (k + 1) % 4, i0 = 4 + k, i1 = 4 + (k + 1) % 4; idx.push(o0, i0, o1, o1, i0, i1); }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
-    g.setAttribute('normal', new THREE.Float32BufferAttribute(new Array(8).fill([0, 1, 0]).flat(), 3));
-    g.setIndex(idx);
-    const skirt = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x5d6b52 }));
-    skirt.position.y = GROUND_Y; skirt.frustumCulled = false; skirt.name = 'groundRing';
+    const skirt = new THREE.Mesh(buildGroundRing(), new THREE.MeshBasicMaterial({ color: 0x5d6b52 }));
+    skirt.frustumCulled = false; skirt.name = 'groundRing';
     terrain.add(skirt);
   }
   // full detail right away around the first camera positions (menu fly-by start, spawn): no coarse terrain on the first frames

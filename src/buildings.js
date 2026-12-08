@@ -28,7 +28,7 @@ const FURN_R = 1200;       // chimneys / rooftop units ('furn' cell meshes) are 
 const SMALL_AREA = 130;    // small buildings (area < this, low) sink into the ground beyond the LOD range
 const MAX_DMG = 32;
 const uniforms = { uNight: { value: 0 }, uTime: { value: 0 }, uSinkR: { value: 4500 },
-  uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 } };
+  uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 }, uPhotoRoof: { value: 1 } };
 const meshes = [];
 let records = [];
 const MAT = { big: null, small: null };
@@ -109,7 +109,10 @@ function triangulate(P) {   // -> flat index list
 }
 
 // ---------------------------------------------------------------- colours (sRGB 0..255)
-const PLASTER = [[246, 244, 236], [242, 235, 216], [238, 224, 188], [240, 220, 206], [246, 238, 204], [228, 227, 221], [236, 231, 220], [244, 241, 230]];
+// Tyrolean render: whites and creams, but also the yellows / pale pinks / greiges / pale greens of real Inn valley towns
+// (8 near-whites made every town one paper-white mass); the first 3 = farm houses (white / cream / pale yellow)
+const PLASTER = [[238, 234, 224], [232, 224, 204], [228, 212, 170], [224, 200, 152], [228, 204, 188], [214, 214, 208], [206, 198, 184],
+  [216, 222, 204], [240, 236, 228], [232, 222, 196], [212, 192, 162], [226, 218, 208], [220, 206, 196], [236, 228, 210]];
 const OLDTOWN = [[232, 192, 128], [222, 160, 130], [205, 214, 190], [196, 208, 222], [242, 218, 150], [236, 198, 186], [246, 241, 230], [226, 176, 110]];
 const COMMERCIAL = [[208, 207, 202], [192, 194, 197], [216, 210, 196], [178, 182, 186], [226, 224, 218]];
 const SHED = [[150, 112, 78], [128, 92, 62], [205, 200, 190], [170, 166, 158]];
@@ -119,16 +122,18 @@ const CITY = [[226, 216, 194], [218, 204, 172], [230, 214, 170], [214, 196, 160]
 const CITY_COM = [[196, 196, 192], [182, 184, 186], [206, 200, 188], [170, 174, 178], [214, 212, 206], [160, 158, 154]];
 // Bavarian walls (linear 0..255, in place): city facades are weathered render, albedo ~0.45-0.6, not 0.85+ white; the
 // fresh-white palette made every block glow brighter than the sunlit street even in its own shade. Tagged CSS-like
-// colours also lose 15 % of their chroma.
+// colours and the palettes lose 38 % of their chroma (pink / mint / yellow blocks side by side read as a toy town).
 function cityWall(c, r) {
   const Y = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255, cap = 0.46 + 0.14 * r, k = Y > cap ? cap / Y : 1;
-  for (let i = 0; i < 3; i++) c[i] = Math.round((c[i] * 0.85 + Y * 255 * 0.15) * k);
+  for (let i = 0; i < 3; i++) c[i] = Math.round((c[i] * 0.62 + Y * 255 * 0.38) * k);
 }
 // Munich facade families (styleAll, city tiles): post-war render is paler and greyer than the Gruenderzeit ochres; office
 // spandrels = stone / metal panels; curtain walls = the mullion / spandrel colour (the glass tint comes from the shader)
 // Gruenderzeit: more colour than the generic CITY render (ochre, sand, salmon, pale green / blue-grey, yellow, a few creams)
 const ALTBAU = [[226, 204, 158], [232, 214, 170], [216, 182, 152], [204, 210, 184], [196, 200, 204], [236, 226, 204], [224, 196, 138],
   [230, 222, 208], [208, 190, 168], [220, 174, 142], [214, 206, 176], [228, 212, 186]];
+// Munich Altstadt: creams, sand, ochre, warm grey, one faded salmon (the Tyrolean OLDTOWN pastels read as candy here)
+const MUC_OLD = [[230, 214, 180], [224, 200, 160], [236, 226, 206], [214, 206, 192], [224, 192, 166], [206, 204, 196], [232, 216, 170], [218, 208, 186]];
 const POSTWAR = [[224, 220, 208], [214, 212, 204], [228, 222, 202], [206, 206, 200], [232, 226, 212], [218, 208, 190], [200, 202, 198], [226, 214, 196]];
 const OFFICE = [[190, 186, 178], [168, 170, 172], [204, 198, 186], [150, 152, 156], [182, 176, 166], [120, 124, 128]];
 const CURTAIN = [[72, 78, 84], [96, 98, 100], [60, 62, 66], [110, 104, 92]];
@@ -144,6 +149,9 @@ const LANDMARKS = [
   { ll: [48.14166, 11.57491], r: 30, mat: 1, type: 4 },                          // Salvatorkirche (brick gothic)
   { ll: [48.14401, 11.56414], r: 45, mat: 1, type: 4 },                          // Basilika St. Bonifaz (brick)
   { ll: [48.13650, 11.57589], r: 30, mat: 0, col: [236, 230, 214], type: 4 },   // Alter Peter: white / cream plaster
+  { ll: [48.17447, 11.55387], r: 22, mat: 3, col: [176, 174, 168], style: 0 },   // Olympiaturm: bare concrete shaft, no window grid
+  { ll: [48.17689, 11.55917], r: 32, mat: 5, col: [150, 154, 158] },             // BMW Vierzylinder: silver aluminium ribbons
+  { ll: [48.21882, 11.62474], r: 125, mat: 3, col: [226, 228, 230], style: 0 },  // Allianz Arena: white ETFE shell, no windows
 ];
 let OLDCENTRES = [], MUC = { x: 0, z: 0 };
 
@@ -465,6 +473,7 @@ function emitBox(cx, cz, x, z, ax, az, hl, hw, y0, y1, sideCol, topCol) {
   else { IX[ni++] = t0; IX[ni++] = t0 + 1; IX[ni++] = t0 + 2; IX[ni++] = t0; IX[ni++] = t0 + 2; IX[ni++] = t0 + 3; }
   cur.style = style; cur.part = part;
 }
+const PHOTO_ROOFS = new URLSearchParams(globalThis.location?.search || '').get('photoroofs') !== '0';   // debug: ?photoroofs=0
 const NO_FURNITURE = new URLSearchParams(globalThis.location?.search || '').get('furn') === '0';   // debug: ?furn=0
 const CHIMNEY_TOP = [40, 38, 37], UNIT_SIDE = [150, 153, 156], UNIT_TOP = [118, 121, 124];   // linear 0..255
 
@@ -718,8 +727,56 @@ function simplifyPolys(b, polys) {
 
 // roof furniture ('furn' variant, ~10 triangles each): a chimney near the ridge of houses / farms / town houses,
 // ventilation / AC units on larger flat roofs. Sits on the near-LOD roof (same height field as emitBuilding).
+// Balconies as real boxes (part of the 'furn' variant: near only, no shadows): the facades were flat boxes with painted
+// windows. Tyrolean houses / farms: a dark wooden balcony along the whole wall on the first (big houses: + second) floor
+// of the 1-2 sunniest long walls; apartment blocks / Altbau / post-war: stacks of single balconies in some window columns
+// (the same column / storey grid as the facade shader: colW per style, floorH) on up to 2 long walls, <= 14 per building.
+// Walls with another footprint 1.5 m in front (party walls, re-entrant corners) get none.
+const WOOD_BALC = [34, 19, 10], WOOD_TOP = [22, 13, 8], SLAB_TOP = [58, 56, 54], NO_BALC = new URLSearchParams(globalThis.location?.search || '').get('balconies') === '0';
+function emitBalconies(b) {
+  if (NO_BALC || b.type === 2 || b.type === 4 || b.type === 5 || b.area < 45) return;
+  const st = b.style & 63, tyrol = st === 1 || st === 4, block = st === 2 || st === 6 || st === 10 || st === 11;
+  if (!tyrol && !block) return;
+  const fh = Math.max(b.fh * 0.1, 2.4), seed = b.seed / 255, nFl = Math.floor((b.eave - 0.35) / fh);
+  if (nFl < 2 || (block && hash(b.id * 41 + 9) < (st === 10 || st === 6 ? 0.45 : 0.2))) return;
+  const n = b.n, F = Array.from(locOf(b).subarray(0, 2 * n)), cx = b.cx, cz = b.cz, g0 = b.g0, top = ctx.buildings?.topAt;
+  const E = [];
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n, x0 = F[2 * i], z0 = F[2 * i + 1], dx = F[2 * j] - x0, dz = F[2 * j + 1] - z0, L = Math.hypot(dx, dz);
+    if (L < (tyrol ? 5.5 : 7.5)) continue;
+    const ax = dx / L, az = dz / L, nx = -az, nz = ax;
+    const mx = x0 + dx * 0.5 + nx * 1.5, mz = z0 + dz * 0.5 + nz * 1.5;
+    if (inFoot(b, mx + cx, mz + cz) || (top && top(mx + cx, mz + cz) > -1e9)) continue;
+    E.push({ x0, z0, ax, az, nx, nz, L, i, sc: nz - 0.4 * nx + 0.5 * hash(b.id * 7 + i * 13) + Math.min(L, 20) * 0.02 });
+  }
+  E.sort((p, q) => q.sc - p.sc);
+  cur.g0 = g0; cur.eaveY = g0 + b.eave;
+  if (tyrol) {
+    const walls = hash(b.id * 23 + 1) < 0.35 ? 2 : 1;
+    for (const e of E.slice(0, walls)) for (let fi = 1; fi < Math.min(nFl, b.area > 160 ? 3 : 2); fi++) {
+      const hl = e.L * 0.5 - 0.35, d = 0.5, m = e.L * 0.5, y = g0 + fi * fh;
+      emitBox(cx, cz, e.x0 + e.ax * m + e.nx * d, e.z0 + e.az * m + e.nz * d, e.ax, e.az, hl, d, y - 0.14, y + 0.95, WOOD_BALC, WOOD_TOP);
+    }
+    return;
+  }
+  const colW = st === 2 ? 2.8 : st === 10 ? 3.2 + 0.4 * seed : st === 11 ? 3.0 + 0.9 * seed : 3.4, pCol = st === 10 || st === 6 ? 0.22 : 0.42;
+  const side = b.wallCol.map(v => Math.round(v * 0.82 + 14));
+  let left = 14;
+  for (const e of E.slice(0, 2)) {
+    const nCol = Math.max(1, Math.floor(e.L / colW)), cw = e.L / nCol;
+    for (let ci = 0; ci < nCol && left > 0; ci++) {
+      if (hash(b.id * 53 + e.i * 17 + ci * 5) > pCol) continue;
+      const u = (ci + 0.5) * cw, hl = Math.min(cw * 0.42, 1.5), d = 0.55;
+      for (let fi = 1; fi < nFl && left > 0; fi++, left--) {
+        const y = g0 + fi * fh;
+        emitBox(cx, cz, e.x0 + e.ax * u + e.nx * d, e.z0 + e.az * u + e.nz * d, e.ax, e.az, hl, d, y - 0.12, y + 0.98, side, SLAB_TOP);
+      }
+    }
+  }
+}
 function emitFurniture(b) {
   if (b.flags & 8) return;
+  emitBalconies(b);
   const cx = b.cx, cz = b.cz, g0 = b.g0, eaveY = g0 + b.eave, topY = g0 + b.h;
   const S = b.rv ? null : roofSides(b, eaveY), pitched = b.rv ? b.roof !== 0 : S.length > 0, RP = b.rv ? roofPolys(b) : null;
   const hf = (x, z) => {
@@ -778,7 +835,7 @@ const SINK_VERT = /* glsl */`
 #endif
 `;
 const SHADER_FRAG_PARS = /* glsl */`
-uniform float uNight, uTime;
+uniform float uNight, uTime, uPhotoRoof;
 uniform vec4 uDmg[32]; uniform int uDmgN; uniform float uDmgNow;   // blast circles (x, z, r, t) from damage.js
 varying vec4 vBA; varying vec4 vBC; varying vec3 vBW; varying float vBN;
 // (linear ramps over lo/hi +- aa: cheaper than 4 smoothsteps, same footprint)
@@ -808,6 +865,28 @@ vec3 bDamage(vec3 w, float sd) {
   }
   return o;
 }
+// Photo roofs (B_PHOTO: photostream.js rings, finest -> coarsest like the terrain's ext.cover): the orthophoto at the roof's
+// own x/z = the real roof (dormers, roof windows, solar panels, sheet metal, gravel, plant) instead of one colour per building.
+// rgb = photo (premultiplied by the coverage), a = coverage 0..1; fine = share of that from the z17 / z18 rings (< 1 m/px).
+#ifdef B_PHOTO
+uniform vec3 psGain; uniform sampler2D psMask;
+uniform sampler2D psTex0, psTex1, psTex2, psTex3; uniform vec4 psXf0, psXf1, psXf2, psXf3, psWin0, psWin1, psWin2, psWin3;
+#define B_RING(T, XF, WIN, CH, FINE) if (rem > 0.002 && WIN.w > 0.0) { \
+    vec2 uv = xz * XF.xy + XF.zw, q = uv - WIN.xy; \
+    if (min(q.x, q.y) > 0.0 && max(q.x, q.y) < 1.0) { \
+      vec2 gx = dx * XF.xy, gy = dy * XF.xy; \
+      float lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20)) + WIN.z; \
+      float w = clamp((textureLod(psMask, uv, 0.0).CH - 0.5) * 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.5, 5.5, lod)); \
+      if (w > 0.0) { acc += textureGrad(T, uv, gx, gy).rgb * (w * rem); fine += FINE * w * rem; rem *= 1.0 - w; } } }
+vec4 bPhoto(vec2 xz, vec2 dx, vec2 dy, out float fine) {
+  vec3 acc = vec3(0.0); float rem = 1.0; fine = 0.0;
+  B_RING(psTex3, psXf3, psWin3, a, 1.0)
+  B_RING(psTex2, psXf2, psWin2, b, 1.0)
+  B_RING(psTex1, psXf1, psWin1, g, 0.0)
+  B_RING(psTex0, psXf0, psWin0, r, 0.0)
+  return vec4(acc * psGain, 1.0 - rem);
+}
+#endif
 // sky seen in window glass: a cheap gradient from the live atmosphere uniforms (horizon colour by azimuth -> zenith, ground
 // below the horizon). Was atmSky() per wall pixel (acos / pow / 2 x haze): the reflections are small and blurred anyway.
 vec3 bSky(vec3 r) {
@@ -835,6 +914,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
   float brick = step(63.5, vBC.y), style = vBC.y - 64.0 * brick;            // style bit 64 = brick (setMaterial)
   float seed = vBC.z / 255.0, floorH = max(vBC.w * 0.1, 2.4);
   float dist = length(vViewPosition);
+  vec2 bDx = dFdx(vBW.xz), bDy = dFdy(vBW.xz);   // (outside the branches: derivatives)
   float detail = 1.0 - smoothstep(600.0, 950.0, dist);   // (windows ~2 px at 950 m: the average colour beyond)
   float detailE = 1.0 - smoothstep(1500.0, 6000.0, dist);
   vec3 wN = normalize((vec4(normal, 0.0) * viewMatrix).xyz);
@@ -1125,6 +1205,20 @@ const SHADER_FRAG_MAIN = /* glsl */`
     float aaR = fwidth(hAG / 0.34) * 1.5, aaC = fwidth(along) * 1.5;
     vec2 sq = vec2(dot(vBW.xz, te) / 3.6, (eRel - 1.0) / 2.6);
     vec2 saa = fwidth(sq) * vec2(2.9, 2.1) + 0.005;
+    float pCov = 0.0, pFine = 0.0;
+#ifdef B_PHOTO
+    if (uPhotoRoof > 0.0) {
+      vec4 ph = bPhoto(vBW.xz, bDx, bDy, pFine);
+      if (ph.a > 0.0) {
+        // the photo carries its own (midday) sunlight: scaled down to an albedo for the PBR light loop, capped; a part
+        // of the building's material colour stays (keeps the clay / slate families readable and hides photo seams)
+        vec3 pc = min(ph.rgb / ph.a * 0.66, vec3(0.5));
+        pCov = ph.a * uPhotoRoof;
+        col = mix(col, mix(pc, col * (0.35 + 1.3 * dot(pc, vec3(0.3, 0.59, 0.11)) / max(dot(col, vec3(0.3, 0.59, 0.11)), 0.02)), 0.22), pCov);
+      }
+    }
+#endif
+    float proc = 1.0 - pCov * pFine;   // procedural skylights only where no sharp photo shows the real ones
     if (detail > 0.0) {   // (tile courses, gravel, skylights: near only)
       float tile = mix(0.72, 1.0, smoothstep(0.0, 0.22 + aaR, fract(hAG / 0.34)));
       tile *= mix(0.86, 1.0, smoothstep(0.0, 0.12 + aaC, fract(along)));
@@ -1135,7 +1229,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
       // every lived-in pitched roof has them; glass = dark + glossy (the env map supplies the sky), a few lit at night
       vec2 sc = floor(sq);
       float sr = bHash(vec3(sc, seed * 37.0 + 5.0));
-      if (slope > 0.5 && eRel > 0.6 && sr < 0.26 && sc.y > -0.5 && sc.y < 2.5) {
+      if (slope > 0.5 && eRel > 0.6 && sr < 0.26 * step(0.5, proc) && sc.y > -0.5 && sc.y < 2.5) {
         vec2 sp = (fract(sq) - 0.5) * vec2(3.6, 2.6);
         float sg = bBox(sp, vec2(-0.5, -0.38), vec2(0.5, 0.38), saa) * detail;
         float sf = clamp(bBox(sp, vec2(-0.6, -0.47), vec2(0.6, 0.47), saa) * detail - sg, 0.0, 1.0);
@@ -1145,7 +1239,7 @@ const SHADER_FRAG_MAIN = /* glsl */`
         emis += vec3(1.0, 0.62, 0.3) * sg * uNight * pwr * 1.8 * step(sr, 0.08);
       }
     }
-    col *= mix(1.0, 0.84 + 0.26 * vBN, detailE);
+    col *= mix(1.0, 0.84 + 0.26 * vBN, detailE * (1.0 - 0.7 * pCov));
     col *= 1.0 - 0.1 * slope * detailE * (1.0 - smoothstep(0.0, 1.6, eRel));   // grime along the gutters
     rough = mix(0.88, 0.9, slope);   // matte clay / slate (0.75 gave every pitched roof a sky-blue sheen: salmon-pink tiles)
     col *= 1.0 - 0.18 * (1.0 - smoothstep(0.0, 0.35, abs(eRel))) * slope;   // ridge / eave lines
@@ -1192,6 +1286,9 @@ function makeMaterial(sink = false) {
   const atm = typeof SKY.ATMOS_GLSL === 'string' && SKY.ATMOS_GLSL.includes('atmSky') ? SKY.ATMOS_GLSL : null;
   m.onBeforeCompile = sh => {
     sh.uniforms.uNight = uniforms.uNight; sh.uniforms.uTime = uniforms.uTime; sh.uniforms.uSinkR = uniforms.uSinkR;
+    const PS = PHOTO_ROOFS && ctx.photostream?.uniforms;   // photo roofs: the streamed orthophoto rings (photostream.js)
+    if (PS) { for (const k in PS) if (/^ps(Tex|Xf|Win)\d$|^psGain$|^psMask$/.test(k)) sh.uniforms[k] = PS[k];
+      sh.uniforms.uPhotoRoof = uniforms.uPhotoRoof; sh.fragmentShader = '#define B_PHOTO\n' + sh.fragmentShader; }
     sh.uniforms.uDmg = uniforms.uDmg; sh.uniforms.uDmgN = uniforms.uDmgN; sh.uniforms.uDmgNow = uniforms.uDmgNow;
     if (sink) sh.vertexShader = '#define B_SINK\n' + sh.vertexShader;
     if (SKY.ATM_UNIFORMS && atm && !sh.fragmentShader.includes('#define ATM_U')) {   // live time-of-day atmosphere uniforms
@@ -1206,7 +1303,7 @@ function makeMaterial(sink = false) {
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat bSkyOcc = 1.0;\n' + SHADER_FRAG_MAIN)
       .replace('#include <aomap_fragment>', '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= bSkyOcc; reflectedLight.indirectSpecular *= bSkyOcc;');
   };
-  m.customProgramCacheKey = () => 'tirol-buildings-v5' + (sink ? 's' : '');
+  m.customProgramCacheKey = () => 'tirol-buildings-v6' + (sink ? 's' : '') + (PHOTO_ROOFS && ctx.photostream?.uniforms ? 'p' : '');
   m.userData.atmWrapped = true;   // we inject the atmosphere uniforms ourselves
   return m;
 }
@@ -1320,6 +1417,7 @@ function applyMaterials(t) {
       if (L.type !== undefined && b.type !== L.type) continue;
       if (Math.hypot(b.cx - p.x, b.cz - p.z) > L.r && !inFoot(b, p.x, p.z)) continue;
       setMaterial(b, L.mat, L.col, L.dome);
+      if (L.style !== undefined) b.style = L.style;
     }
   }
 }
@@ -1708,7 +1806,7 @@ function styleAll(list, city = false) {
       case 5: style = 0; wall = SHED[Math.floor(r2 * SHED.length)]; break;
       default: style = 1; fh = 2.9; wall = PLASTER[Math.floor(r2 * PLASTER.length)];
     }
-    if (old && (b.type === 0 || b.type === 1)) { style = 6; fh = 3.6; wall = OLDTOWN[Math.floor(r2 * OLDTOWN.length)]; }
+    if (old && (b.type === 0 || b.type === 1)) { style = 6; fh = 3.6; wall = (city ? MUC_OLD : OLDTOWN)[Math.floor(r2 * (city ? MUC_OLD : OLDTOWN).length)]; }
     if (tower) style = 5;
     const fhL = b.levels && b.eave > 3 ? b.eave / b.levels : 0;
     if (city && b.gasl !== undefined && !tower && b.type !== 4 && b.type !== 5) {
@@ -1726,7 +1824,7 @@ function styleAll(list, city = false) {
         if (fhL >= 3.35) pAlt = Math.min(0.95, pAlt + 0.35); else if (fhL && fhL < 3.0) pAlt *= 0.4;
         if (b.eave > 26 || b.eave < 7) pAlt *= 0.2;
         style = r3 < pAlt ? 10 : 11; fh = style === 10 ? 3.7 : 2.95;
-        wall = style === 10 ? (old ? OLDTOWN[Math.floor(r2 * OLDTOWN.length)] : ALTBAU[Math.floor(r2 * ALTBAU.length)]) : POSTWAR[Math.floor(r2 * POSTWAR.length)];
+        wall = style === 10 ? (old ? MUC_OLD[Math.floor(r2 * MUC_OLD.length)] : ALTBAU[Math.floor(r2 * ALTBAU.length)]) : POSTWAR[Math.floor(r2 * POSTWAR.length)];
       }
     }
     if (fhL) fh = Math.max(2.5, Math.min(6, fhL));
@@ -1734,6 +1832,8 @@ function styleAll(list, city = false) {
     b.style = style; b.fh = Math.round(fh * 10); b.city = city;
     b.wallCol = wall.map(v => Math.round(s2l(v) * 255));
     if (city) cityWall(b.wallCol, r);
+    else { const Y = (0.2126 * b.wallCol[0] + 0.7152 * b.wallCol[1] + 0.0722 * b.wallCol[2]) / 255, cap = 0.42 + 0.14 * r;   // Tyrol: white plaster as albedo ~0.42-0.56 (0.9 clipped to paper white in the sun) (paper-white blocks that clip in the sun)
+      if (Y > cap) for (let i = 0; i < 3; i++) b.wallCol[i] = Math.round(b.wallCol[i] * cap / Y); }
     b.overhang = b.type === 0 || b.type === 3 ? 0.9 : b.type === 1 ? 0.5 : b.type === 5 ? 0.3 : 0.4;
     if (tower || b.area < 20) b.overhang = 0;
     b.soffitCol = b.type === 0 || b.type === 3 ? [26, 14, 7] : b.wallCol;
@@ -1772,14 +1872,16 @@ function roofMaterial(c, roof, id) {
   return [Math.round(v * (1 + warmth)), Math.round(v), Math.round(v * (1 - 1.6 * warmth))];
 }
 // Tagged roof:colour values are CSS-like names (orange = 230,150,70, cyan = 150,210,210): in the city they glowed as
-// flat orange / cyan patches. Warm tags go through the same clay mapping as the photo colours, others lose 30 % chroma
+// flat orange / cyan patches. Warm tags go through the same clay mapping as the photo colours, others lose 50 % chroma (cyan = copper patina)
 // and are capped in brightness (a white membrane stays light, a cyan copper roof becomes a patina green-grey).
 function tameRoof(c, b) {
   const r = c[0], g = c[1], bl = c[2], mx = Math.max(r, g, bl), mn = Math.min(r, g, bl);
   const warm = mx === r && (r - Math.max(g, bl)) > 0.02 * 255 && g >= bl && (mx - mn) > 13;
   if (warm && b.roof !== 0) return roofMaterial(c, b.roof, b.id);
-  const Y = 0.299 * r + 0.587 * g + 0.114 * bl, k = Math.min(1, 185 / Math.max(Y, 1));
-  return [r, g, bl].map(v => Math.round((Y + (v - Y) * 0.7) * k));
+  const Y = 0.299 * r + 0.587 * g + 0.114 * bl;
+  if (g > r + 20 && bl > r + 10) return [104, 138, 122].map(v => Math.round(v * (0.9 + 0.2 * hash(b.id * 3 + 1))));   // cyan / turquoise tags = copper: weathered patina
+  const k = Math.min(1, 170 / Math.max(Y, 1));
+  return [r, g, bl].map(v => Math.round((Y + (v - Y) * 0.5) * k));
 }
 function roofColours(list, city = false) {
   for (const b of list) {

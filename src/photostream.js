@@ -190,7 +190,7 @@ class Ring {
   }
   wantX(s) { return this.ox + mod(s % this.n - this.ox, this.n); }
   wantY(s) { return this.oy + mod(((s / this.n) | 0) - this.oy, this.n); }
-  inMap(tx, ty) { const X = this.xf; return tx + 1 > X.tW && tx < X.tE && ty + 1 > X.tN && ty < X.tS; }
+  inMap(tx, ty) { const X = this.xf, A = this.area; return A ? srHas(A, tx, ty) : tx + 1 > X.tW && tx < X.tE && ty + 1 > X.tN && ty < X.tS; }   // (SR ring: only its area)
   edgeW(tx, ty) {
     const n = this.n, a = tx - this.ox, b = ty - this.oy, e = Math.min(a, n - 1 - a, b, n - 1 - b);
     return e <= 0 ? 0 : e === 1 ? 0.5 : 1;
@@ -350,7 +350,40 @@ function bavShare(z, tx, ty) {
   }
   return n / 9;
 }
+// Super-resolved core areas (tools/build_sr.py: data/sr/<name>.json + data/sr/<z>/<x>/<y>.jpg, z19 ≈ 0.2 m/px, the 30 cm
+// photo upscaled with Real-ESRGAN and mixed with the original): while the camera is low over such an area the finest photo
+// ring is swapped from z18 to the area's zoom (half the window, twice the detail; z17 / z18-as-streamed cover the rest).
+// No extra sampler, no extra GPU memory. ?sr=0 off. Slots of that ring outside the area stay empty (Ring.inMap; coarser ring shows).
+const SR_AREAS = Q.get('sr') === '0' ? [] : [];
+const sr = [];   // loaded manifests {z, x0, y0, x1, y1}
+let srOn = null; // manifest the finest ring currently follows
+function loadSR() {
+  for (const n of SR_AREAS) fetch(`data/sr/${n}.json`).then(r => r.ok ? r.json() : null).then(m => { if (m && m.z > 18) sr.push(m); }).catch(() => {});
+}
+const srHas = (m, tx, ty) => tx >= m.x0 && tx <= m.x1 && ty >= m.y0 && ty <= m.y1;
+// the area to use at the camera: inside it (plus `margin` tiles) and below ~900 m above ground (1100 m to leave)
+function srWanted() {
+  if (!sr.length || !cfg || cfg.photo.length < SLOTS) return null;
+  const agl = ctx.camera.position.y - ctx.world.heightAt(camX, camZ);
+  for (const m of sr) {
+    const X = tileXf(m.z), tx = camX * X.kx + X.bx, ty = camZ * X.kz + X.bz, on = srOn === m, mg = on ? 4 : 1;
+    if (agl < (on ? 1100 : 900) && tx > m.x0 - mg && tx < m.x1 + 1 + mg && ty > m.y0 - mg && ty < m.y1 + 1 + mg) return m;
+  }
+  return null;
+}
+function srSwap(m) {
+  const k = photoRings.length - 1, old = photoRings[k];
+  old.dispose();
+  const r = new Ring('photo', m ? m.z : cfg.photo[k].z, old.n, old.slot, sharedMask);
+  r.area = m;
+  photoRings[k] = r; allRings[allRings.indexOf(old)] = r; r.bind();
+  srOn = m; stats.srSwaps = (stats.srSwaps || 0) + 1;
+  if (ctx.photostream) ctx.photostream.rings = allRings;
+}
 function photoSource(z, tx, ty) {
+  if (z > 18) {
+    for (const m of sr) if (m.z === z && srHas(m, tx, ty)) return { url: `data/sr/${z}/${tx}/${ty}.jpg`, check: false, dop: false };
+  }
   const b = bavShare(z, tx, ty);
   return b >= 0.5 ? { url: DOP_URL(z, tx, ty), check: b < 1, dop: true } : { url: PHOTO_URL(z, tx, ty), check: b > 0 || !aux.bav, dop: false };
 }
@@ -409,6 +442,7 @@ function build(lv) {
   for (const r of allRings) r.dispose();
   for (const [, v] of lru) if (v && v.close) v.close();
   lru.clear(); uploads.length = 0;
+  srOn = null;
   level = lv; cfg = CONFIG[lv] || CONFIG.medium;
   sharedMask?.tex.dispose();
   sharedMask = makeMask(cfg.photo[0].n);   // (all photo rings of a level have the same n)
@@ -596,7 +630,8 @@ export async function init() {
     }
   } catch (e) { worker = null; }
   sendFix();   // (if dopfix.png was faster than this)
-  ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG, pending };
+  ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG, pending, uniforms: U, SLOTS };   // uniforms: the ring samplers, also read by buildings.js (photo roofs)
+  loadSR();
   build(ctx.quality?.level || 'medium');
   ctx.terrainExt.set(shaderExt());
   ctx.onQualityChange?.push(q => {
@@ -619,6 +654,8 @@ export function update(dt, now) {
   // camera (each shift re-requests a whole row of tiles and drops the ones just loaded); a spin averages out to ~centred.
   const k = stats.frames === 0 ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) / 0.8);
   aheadX += (_fwd.x - aheadX) * k; aheadZ += (_fwd.z - aheadZ) * k;
+  const want = srWanted();
+  if (want !== srOn) srSwap(want);
   for (const r of allRings) {
     const ahead = 0.2 * r.n * r.tileM;
     r.track(camX + aheadX * ahead, camZ + aheadZ * ahead);

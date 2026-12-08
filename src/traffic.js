@@ -10,11 +10,13 @@
 //   a dwell at the stations. Vehicles are oriented by two lookups (front / back) -> they follow curves and gradients.
 // Draw calls (4): 1 THREE.Points with all lights (car head/tail lights - white towards the camera, red away from it -,
 //   train head/tail lights; HDR, alpha-blended, faded with nightFactor; aerial perspective via the fog chunks),
-//   1 instanced Lambert box mesh for all bodies (static: train wagons, trams, funicular cars, cabins/chairs; dynamic:
-//   the car bodies within ~2 km of the camera, re-selected on the CPU every 0.4 s from the paths near the camera only),
+//   1 instanced Lambert box mesh for the bodies, re-selected on the CPU every 0.4 s (selectBoxes): the train wagons, trams,
+//   funicular cars, cabins / chairs still wider than 1/4 px + the cars within ~2 km of the camera (paths near the camera
+//   only), sorted by distance so each shadow cascade draws only the prefix that can shadow its receivers (shadowPass),
 //   1 LineSegments for ropes + pylons. Window lights of trains/trams/cabins are emissive at night.
-// Counts follow ctx.quality.level (cars 7k / 14k / 20k, car bodies 1.2k / 2.5k / 4k).
-// ctx.traffic = { ready, stats, timeOffset, ropes: [{ name, cls, pts: [[x,y,z]...] (rope polyline, both ropes = ±lateral) , lateral }] }
+// Counts follow ctx.quality.level: car density 0.3 / 0.55 / 0.8 of the ROAD table over the whole map (~27k / 49k / 71k
+//   light points), car bodies 1.2k / 2.5k / 4k near the camera (radius shrinks where the city is denser than the cap).
+// ctx.traffic = { ready, stats, timeOffset, paths, bodyMat, uniforms, shadowPass (for streetlife.js), ropes: [{ name, cls, pts: [[x,y,z]...] (rope polyline, both ropes = ±lateral) , lateral }] }
 //   (ropes are not collidable yet - a future wire hazard can test against ctx.traffic.ropes)
 import { ctx, THREE } from './ctx.js';
 
@@ -23,10 +25,14 @@ const TW = 2048;              // path texture width (texels)
 const DWELL = 40;             // s at each station (shuttle mode)
 const Q = new URLSearchParams(location.search);
 const LEVEL = {
-  low: { cars: 7000, boxes: 1200, boxR: 1400 },
-  medium: { cars: 14000, boxes: 2500, boxR: 2000 },
-  high: { cars: 20000, boxes: 4000, boxR: 2500 },
+  low: { dens: 0.3, cars: 40000, boxes: 1200, boxR: 1400 },
+  medium: { dens: 0.55, cars: 75000, boxes: 2500, boxR: 2000 },
+  high: { dens: 0.8, cars: 110000, boxes: 4000, boxR: 2500 },
 };
+// The budget is a DENSITY (fraction of the ROAD table below, cars per km), capped by `cars`: a fixed car count spread over
+// the whole Innsbruck -> Munich map (8 700 km of roads instead of the core's 1 800 km) left one car every few hundred metres.
+// All cars are light points (vertex-shader only, drawn at dusk / night); bodies exist near the camera only (selectBoxes).
+const MUNICH = [48.1374, 11.5755], MUNICH_R = 9000;   // urban area: busier main streets, S-Bahn / tram frequencies, DB / MVG liveries
 // cars per km per direction (relative, scaled to the budget), default speed m/s, lane half-offset (two-way roads)
 const ROAD = {
   0: { dens: 26, v: 33, link: 5, vl: 17 }, 1: { dens: 18, v: 24 }, 2: { dens: 17, v: 15 }, 3: { dens: 12, v: 14 },
@@ -124,7 +130,7 @@ void main() {
 }`;
 
 // ------------------------------------------------------------------------------------------------ bodies (instanced boxes)
-// unit box x,z in [-0.5, 0.5], y in [0, 1] with a middle ring at y = 0.5 (car bonnet line / cabin hanger)
+// unit box x,z in [-0.5, 0.5], y in [0, 1] with two middle rings at y = 1/3, 2/3 (car bonnet line + cabin base / cabin hanger); flat shaded
 const BODY_PARS_V = /* glsl */`
 attribute vec4 aA, aB, aS;   // aS = (length, width, height, lift)
 attribute vec3 aC;
@@ -146,10 +152,14 @@ const BODY_FRAME = /* glsl */`
   vec2 tp = normalize((pf - pb).xz + vec2(1e-5, 0.0));
   vec3 ctr = (kind > 5.5 ? pc.xyz : (pf + pb) * 0.5) + vec3(-tp.y, 0.0, tp.x) * aB.x;
   float vis = fade > 0.02 && pc.w < 0.5 ? 1.0 : 0.0;
-  if (kind < 1.5) vis *= 1.0 - smoothstep(uBoxR * 0.8, uBoxR, distance(ctr, cameraPosition));
+  float visR = aB.y > 1.5 ? uParkR : uBoxR;         // aB.y = 2: parked car (streetlife.js), its own radius
+  if (kind < 1.5) vis *= 1.0 - smoothstep(visR * 0.8, visR, distance(ctr, cameraPosition));
   vec3 lp = position;
-  if (kind < 1.5 && lp.y > 0.75) lp.xz *= kind < 0.5 ? vec2(0.86, 0.5) : vec2(1.0, 1.0);   // car cabin
-  if (kind < 0.5 && lp.y > 0.25 && lp.y < 0.75) lp.y = 0.55;
+  if (kind < 0.5) {                                // car: body up to the bonnet line, cabin base ring, roof
+    if (lp.y > 0.8) { lp.xz *= vec2(0.78, 0.4); lp.z -= 0.05; }
+    else if (lp.y > 0.5) { lp.xz *= vec2(0.9, 0.6); lp.z -= 0.05; lp.y = 0.6; }
+    else if (lp.y > 0.2) lp.y = 0.55;
+  }
   float ly = lp.y;
   if (kind > 5.5) {                                // cabin / chair body [0, mid], then a tapered hanger up to the rope
     if (position.y > 0.75) { lp.xz *= 0.06; ly = 1.0; } else if (position.y > 0.25) ly = kind > 7.5 ? 0.25 : 0.62; else ly = 0.0;
@@ -175,9 +185,10 @@ const BODY_COLOR = /* glsl */`
     float along = (vL.z + 0.5) * vS.x, nW = max(1.0, floor(vS.x / 2.6));
     float wz = fract(along / vS.x * nW);
     float win = side * step(0.48, y) * step(y, 0.74) * step(0.12, wz) * step(wz, 0.88) * step(0.6, along) * step(along, vS.x - 0.6);
-    if (k < 2.5) bc = y < 0.3 ? vec3(0.06, 0.06, 0.065) : y < 0.44 ? vec3(0.32, 0.32, 0.33) : vec3(0.30, 0.012, 0.02);   // Railjet
-    else if (k < 3.5) bc = y < 0.22 ? vec3(0.05) : y < 0.4 ? vec3(0.42, 0.02, 0.025) : vec3(0.78, 0.78, 0.76);              // Cityjet
-    else if (k < 4.5) bc = y < 0.25 ? vec3(0.07) : vec3(0.55, 0.03, 0.03);                                                  // tram
+    bool db = vBody.g > 0.5;                         // Bavaria: DB / MVG liveries
+    if (k < 2.5) bc = y < 0.3 ? vec3(0.06, 0.06, 0.065) : db ? (y < 0.4 ? vec3(0.55, 0.02, 0.03) : vec3(0.80, 0.80, 0.78)) : y < 0.44 ? vec3(0.32, 0.32, 0.33) : vec3(0.30, 0.012, 0.02);   // Railjet | ICE
+    else if (k < 3.5) bc = y < 0.22 ? vec3(0.05) : db ? vec3(0.56, 0.025, 0.03) : y < 0.4 ? vec3(0.42, 0.02, 0.025) : vec3(0.78, 0.78, 0.76);   // Cityjet | S-Bahn (verkehrsrot)
+    else if (k < 4.5) bc = y < 0.25 ? vec3(0.07) : db ? (y < 0.46 ? vec3(0.02, 0.12, 0.42) : vec3(0.80, 0.80, 0.78)) : vec3(0.55, 0.03, 0.03);   // tram: IVB red | MVG blue / white
     else bc = y < 0.3 ? vec3(0.12) : vec3(0.75, 0.76, 0.78);                                                                // funicular
     if (vL.y > 0.97) bc = vec3(0.25, 0.25, 0.26);
     if (win > 0.5) {
@@ -192,7 +203,7 @@ const BODY_COLOR = /* glsl */`
   } else if (k > 7.5) {
     if (vL.y > 0.27) bc = vec3(0.15);
   } else {                                          // cars / trucks
-    if (k < 0.5 && vL.y > 0.6 && vL.y < 0.97) bc = mix(bc, vec3(0.04, 0.05, 0.06), 0.85);   // glass
+    if (k < 0.5 && vL.y > 0.62 && vL.y < 0.97) bc = mix(bc, vec3(0.04, 0.05, 0.06), 0.85);   // glass
     if (k > 0.5 && vL.z > 0.33 && vL.y > 0.55) bc = vec3(0.03, 0.04, 0.05);                  // truck cab window
   }
   diffuseColor.rgb = bc;
@@ -313,10 +324,10 @@ function ropeChain(c) {
 // ------------------------------------------------------------------------------------------------ module state
 const traffic = { ready: false, stats: {}, ropes: [], timeOffset: 0 };   // timeOffset (s): debug/tests shift of the traffic clock
 let paths = [], pathTex = null, lightMat = null, bodyMat = null, lights = null, bodies = null, ropes = null;
-let cars = null, nStatic = 0, boxCap = 0, selT = 0, chainsCache = null;
+let cars = null, stat = null, nStatic = 0, boxCap = 0, selT = 0, chainsCache = null;
 const U = {
   uPath: { value: null }, uTime: { value: 0 }, uScale: { value: 600 }, uMinPx: { value: 1.6 }, uI: { value: 0 },
-  uNight: { value: 0 }, uBoxR: { value: 2000 },
+  uNight: { value: 0 }, uBoxR: { value: 2000 }, uParkR: { value: 600 },
 };
 
 function buildPaths(chains) {
@@ -366,10 +377,19 @@ function buildVehicles() {
   const roadPaths = paths.filter(p => p.c.cls < 10);
   // raw demand -> scale to the budget
   const lanesOf = p => p.c.oneway ? Math.max(1, Math.min(4, p.c.lanes || (p.c.cls === 0 && !p.c.link ? 2 : 1))) : 1;
-  const densOf = p => { const r = ROAD[p.c.cls]; return p.c.link ? (r.link ?? r.dens * 0.4) : r.dens; };
+  // region: 2 Munich (main streets busier, Mittlerer Ring = trunk), 1 rural Bavaria (country roads quieter), 0 Tyrol
+  const muc = ctx.world.ll2world(...MUNICH), coreZ = ctx.world.CORE_Z0 ?? -1e9;
+  for (const p of paths) {
+    let inM = 0, cnt = 0;
+    for (let i = 0; i < p.n; i += 8, cnt++) if ((p.x[i] - muc.x) ** 2 + (p.z[i] - muc.z) ** 2 < MUNICH_R * MUNICH_R) inM++;
+    p.region = inM > 0.35 * cnt ? 2 : p.z[p.n >> 1] < coreZ ? 1 : 0;
+  }
+  const REG = [[1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 0.75, 0.6, 0.55, 0.6, 1, 1], [1.1, 1.5, 1.5, 1.4, 1.4, 1.2, 1, 1]];
+  const densOf = p => { const r = ROAD[p.c.cls]; return (p.c.link ? (r.link ?? r.dens * 0.4) : r.dens) * REG[p.region][p.c.cls]; };
   let demand = 0;
   for (const p of roadPaths) demand += densOf(p) * p.L / 1000 * (p.c.oneway ? 1 : 2);
-  const scale = lv.cars / Math.max(1, demand);
+  const scale = Math.min(lv.dens, lv.cars / Math.max(1, demand));
+  const regCars = [0, 0, 0];
   const A = [], B = [], S = [], C = [];
   const pathCars = new Map();
   for (const p of roadPaths) {
@@ -392,6 +412,7 @@ function buildVehicles() {
       }
     }
     pathCars.set(p, [start, A.length / 4 - start]);
+    regCars[p.region] += A.length / 4 - start;
   }
   const nCars = A.length / 4;
   // ----- rail vehicles, cabins (static instances) + their lights
@@ -401,20 +422,24 @@ function buildVehicles() {
   const rails = paths.filter(p => p.c.cls >= 10 && p.c.cls < 20 && p.c.cls !== 13);
   railDirections(rails);
   let nTrains = 0, nTrams = 0, nCab = 0;
+  const regRail = { trains: 0, trams: 0 };
   for (const p of rails) {
-    const tram = p.c.cls === 12 || p.c.cls === 11;
-    if (p.L < (tram ? 400 : 1500)) continue;
-    const every = tram ? (p.c.cls === 11 ? 3500 : 1600) : 9000;
+    const tram = p.c.cls === 12 || p.c.cls === 11, city = p.region === 2, by = p.region > 0;
+    if (p.L < (tram ? (city ? 250 : 400) : city ? 800 : 1500)) continue;
+    // Munich: S-Bahn / regional trains every ~2.2 km of track into Hauptbahnhof / Ostbahnhof, trams every ~1.1 km
+    const every = tram ? (p.c.cls === 11 ? 3500 : city ? 1100 : 1600) : city ? 2200 : 9000;
     const n = Math.max(1, Math.round(p.L / every));
+    const liv = by ? 1 : 0;   // aC.g: 0 ÖBB / IVB, 1 DB (ICE white, S-Bahn / regional traffic red) / MVG blue
     for (let t = 0; t < n; t++) {
       const s0 = (t + rnd() * 0.6) * p.L / n;
       let kind, nw, wl, gap, w, h, v;
       if (tram) { kind = 4; nw = p.c.cls === 11 ? 2 : 3; wl = 9.4; gap = 0.4; w = 2.4; h = 3.4; v = (p.c.cls === 11 ? 11 : 7.5) * (0.9 + 0.2 * rnd()); nTrams++; }
-      else if (rnd() < 0.55) { kind = 2; nw = 7; wl = 26.5; gap = 0.8; w = 2.85; h = 4.05; v = 30 + rnd() * 8; nTrains++; }
+      else if (rnd() < (city ? 0.2 : 0.55)) { kind = 2; nw = 7; wl = 26.5; gap = 0.8; w = 2.85; h = 4.05; v = 30 + rnd() * 8; nTrains++; }
       else { kind = 3; nw = 3 + Math.floor(rnd() * 2); wl = 25; gap = 0.8; w = 2.85; h = 4.0; v = 25 + rnd() * 6; nTrains++; }
+      if (city) { v *= tram ? 1.15 : 0.6; if (tram) regRail.trams++; else regRail.trains++; }
       const a = [p.p0, p.n, s0, v * p.dir];
       const len = nw * (wl + gap);
-      for (let k = 0; k < nw; k++) addVeh(a, 0, kind, -(k + 0.5) * (wl + gap), [wl, w, h, 0.35], [rnd(), 0, 0]);
+      for (let k = 0; k < nw; k++) addVeh(a, 0, kind, -(k + 0.5) * (wl + gap), [wl, w, h, 0.35], [rnd(), liv, 0]);
       LA.push(...a, ...a); LB.push(0, rnd(), 1, 0, 0, rnd(), 2, -len);
     }
   }
@@ -464,6 +489,13 @@ function buildVehicles() {
   boxCap = lv.boxes;
   U.uBoxR.value = lv.boxR;
   cars = { A: new Float32Array(A), B: new Float32Array(B), S: new Float32Array(S), C: new Float32Array(C), n: nCars, pathCars, boxR: lv.boxR };
+  const byP0 = new Map(paths.map(p => [p.p0, p]));
+  stat = { A: new Float32Array(SA), B: new Float32Array(SB), S: new Float32Array(SS), C: new Float32Array(SC), groups: [] };
+  // runs of static vehicles on the same path: [path, first, count, widest] -> one box test per run in selectBoxes
+  for (let j = 0; j < nStatic; j++) {
+    const p = byP0.get(SA[4 * j]), G = stat.groups, last = G.length - 4;
+    if (last >= 0 && G[last] === p) { G[last + 2]++; G[last + 3] = Math.max(G[last + 3], SS[4 * j + 1]); } else G.push(p, j, 1, SS[4 * j + 1]);
+  }
 
   // ---- lights geometry: all cars + train head/tail lights
   const nL = nCars + LA.length / 4;
@@ -476,24 +508,24 @@ function buildVehicles() {
   lg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
 
   // ---- bodies geometry: static part + dynamic car part
-  const base = new THREE.BoxGeometry(1, 1, 1, 1, 2, 1); base.translate(0, 0.5, 0);
+  const base = new THREE.BoxGeometry(1, 1, 1, 1, 3, 1); base.translate(0, 0.5, 0);
   const bg = new THREE.InstancedBufferGeometry();
   bg.index = base.index;
   for (const k of ['position', 'normal']) bg.setAttribute(k, base.getAttribute(k));
   const cap = nStatic + boxCap;
   const ia = new Float32Array(cap * 4), ib = new Float32Array(cap * 4), is = new Float32Array(cap * 4), ic = new Float32Array(cap * 3);
-  ia.set(SA); ib.set(SB); is.set(SS); ic.set(SC);
   bg.setAttribute('aA', new THREE.InstancedBufferAttribute(ia, 4).setUsage(THREE.DynamicDrawUsage));
   bg.setAttribute('aB', new THREE.InstancedBufferAttribute(ib, 4).setUsage(THREE.DynamicDrawUsage));
   bg.setAttribute('aS', new THREE.InstancedBufferAttribute(is, 4).setUsage(THREE.DynamicDrawUsage));
   bg.setAttribute('aC', new THREE.InstancedBufferAttribute(ic, 3).setUsage(THREE.DynamicDrawUsage));
-  bg.instanceCount = nStatic;
+  bg.instanceCount = 0;   // filled by selectBoxes (static vehicles in range + cars near the camera)
   bg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
 
   const rg = new THREE.BufferGeometry();
   rg.setAttribute('position', new THREE.Float32BufferAttribute(ropeVerts, 3));
   traffic.stats = { paths: paths.length, samples: pathTex.image.width * pathTex.image.height, cars: nCars, lights: nL, trains: nTrains, trams: nTrams,
-    cabins: nCab, staticBodies: nStatic, boxCap, ropeSegs: ropeVerts.length / 6 };
+    cabins: nCab, staticBodies: nStatic, boxCap, ropeSegs: ropeVerts.length / 6, scale: +scale.toFixed(3),
+    munich: { cars: regCars[2], ...regRail }, bavariaCars: regCars[1], tyrolCars: regCars[0] };
   return { lg, bg, rg };
 }
 
@@ -504,13 +536,13 @@ function makeMaterials() {
     transparent: true, depthWrite: false, fog: true,
   });
   Object.assign(lightMat.uniforms, { uPath: U.uPath, uTime: U.uTime, uScale: U.uScale, uMinPx: U.uMinPx, uI: U.uI });
-  bodyMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  bodyMat = new THREE.MeshLambertMaterial({ color: 0xffffff, flatShading: true });
   const atm = THREE.Material.prototype.onBeforeCompile;
   bodyMat.onBeforeCompile = function (sh, r) {
     atm.call(this, sh, r);
-    Object.assign(sh.uniforms, { uPath: U.uPath, uTime: U.uTime, uNight: U.uNight, uBoxR: U.uBoxR });
+    Object.assign(sh.uniforms, { uPath: U.uPath, uTime: U.uTime, uNight: U.uNight, uBoxR: U.uBoxR, uParkR: U.uParkR });
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nuniform float uBoxR;\n' + BODY_PARS_V)
+      .replace('#include <common>', '#include <common>\nuniform float uBoxR, uParkR;\n' + BODY_PARS_V)
       .replace('#include <beginnormal_vertex>', BODY_FRAME + '\nvec3 objectNormal = normalize(rt * normal.x + up * normal.y + fw * normal.z);')
       .replace('#include <begin_vertex>', 'vec3 transformed = ctr + rt * (lp.x * aS.y) + up * (ly * aS.z + aS.w) + fw * (lp.z * aS.x);\nif (vis < 0.5) transformed = vec3(0.0, -1e5, 0.0);');
     sh.fragmentShader = sh.fragmentShader
@@ -522,50 +554,147 @@ function makeMaterials() {
   bodyMat.userData.atmWrapped = true;
 }
 
+// ropes + pylons: a 1 px line is metres wide from afar (a black stroke up the Nordkette) -> alpha fades with the distance
+function ropeMaterial() {
+  const m = new THREE.LineBasicMaterial({ color: srgb(0.16, 0.16, 0.17), transparent: true, depthWrite: false });
+  const atm = THREE.Material.prototype.onBeforeCompile;
+  m.onBeforeCompile = function (sh, r) {
+    atm.call(this, sh, r);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vRopeD;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvRopeD = length(mvPosition.xyz);');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vRopeD;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.a *= 1.0 - smoothstep(600.0, 2500.0, vRopeD);\nif (diffuseColor.a < 0.004) discard;');
+  };
+  m.customProgramCacheKey = () => 'traffic-ropes';
+  m.userData.atmWrapped = true;
+  return m;
+}
+
 function rebuild() {
   const { lg, bg, rg } = buildVehicles();
   const scene = ctx.scene;
   for (const o of [lights, bodies, ropes]) if (o) { scene.remove(o); o.geometry.dispose(); }
   ropes?.material.dispose();
   lights = new THREE.Points(lg, lightMat); lights.frustumCulled = false; lights.name = 'trafficLights'; lights.renderOrder = -6;   // ground lights before the cumulus sprites (-5, depthWrite off): a cloud between camera and street covers them
-  bodies = new THREE.Mesh(bg, bodyMat); bodies.frustumCulled = false; bodies.name = 'trafficBodies'; bodies.castShadow = true;
-  ropes = new THREE.LineSegments(rg, new THREE.LineBasicMaterial({ color: srgb(0.16, 0.16, 0.17) })); ropes.name = 'aerialwayRopes';
+  bodies = new THREE.Mesh(bg, bodyMat); bodies.frustumCulled = false; bodies.name = 'trafficBodies'; bodies.castShadow = true; bodies.userData.shadowLayer = 'trees';   // small casters: near cascades only (shadows.js treeCascades)
+  bodies.onBeforeRender = bodiesPassStart; bodies.onAfterRender = bodiesPassEnd;
+  _sel.m = 0;
+  ropes = new THREE.LineSegments(rg, ropeMaterial()); ropes.name = 'aerialwayRopes';
   scene.add(lights, bodies, ropes);
   selT = 0;
 }
 
-// CPU: pick the cars within boxR of the camera (only on paths whose box is near) and copy them into the dynamic instances
-const _sel = { x: 1e9, z: 1e9 };
+// CPU, every 0.4 s: the body instances = static vehicles (trains, trams, cabins) still wider than 1/4 px for the main camera
+// + the cars within boxR, sorted by distance for the shadow passes (see shadowPass): GPU cost of the body draws is per instance and
+// pass, culled in the shader or not (M1 Pro, medium: the ~6 k static vehicles of the whole map drawn in every pass were
+// ~0.3 ms/frame in Munich), so instances that cannot show are not in the draw at all.
+const _sel = { x: 1e9, y: 0, z: 1e9, keys: null, src: null, m: 0 };
 function selectBoxes(now) {
-  const cam = ctx.camera.position, R = cars.boxR, R2 = R * R;
+  const t0 = performance.now();
+  const cam = ctx.camera.position, R = cars.boxR * (cars.rk ??= 1), R2 = R * R;
+  U.uBoxR.value = R;
   const g = bodies.geometry, ia = g.attributes.aA, ib = g.attributes.aB, is = g.attributes.aS, ic = g.attributes.aC;
-  let m = 0;
+  const cap = nStatic + boxCap;
+  if (!_sel.keys || _sel.keys.length < cap) { _sel.keys = new Float64Array(cap); _sel.src = new Int32Array(cap); }
+  const keys = _sel.keys, src = _sel.src;
+  let n = 0, m = 0;
+  // static vehicles: centre sample as in the shader's travel(); kept while wider than 1/4 px (+ 60 m motion slack)
+  const px4 = U.uScale.value * 4, SA = stat.A, SB = stat.B, SS = stat.S, G = stat.groups;
+  for (let q = 0; q < G.length; q += 4) {
+    const p = G[q], j0 = G[q + 1], R0 = G[q + 3] * px4 + 250;   // + the longest train
+    if (cam.x < p.box[0] - R0 || cam.x > p.box[1] + R0 || cam.z < p.box[2] - R0 || cam.z > p.box[3] + R0) continue;
+    for (let j = j0; j < j0 + G[q + 2]; j++) {
+      const a = 4 * j, kind = SB[a + 2], L = (p.n - 1) * D, w = SA[a + 3];
+      let s;
+      if (kind > 4.5 && kind < 6.5) {     // shuttle (funicular, jig-back cable car)
+        const v = Math.abs(w), T = L / v, P = 2 * (T + DWELL), ph = (((now + SA[a + 2]) % P) + P) % P;
+        let u = ph < T ? ph / T : ph < T + DWELL ? 1 : ph < 2 * T + DWELL ? 1 - (ph - T - DWELL) / T : 0;
+        u += (u * u * (3 - 2 * u) - u) * 0.4;
+        s = Math.min(L - 1, Math.max(1, u * L));
+      } else {
+        s = (SA[a + 2] + w * now + SB[a + 3] * (w < 0 ? -1 : 1)) % L; if (s < 0) s += L;
+      }
+      const k = Math.min(p.n - 1, Math.round(s / D)), dx = p.x[k] - cam.x, dy = p.y[k] - cam.y, dz = p.z[k] - cam.z;
+      const d2 = dx * dx + dy * dy + dz * dz, lim = SS[a + 1] * px4 + SS[a] + 60;
+      if (d2 > lim * lim) continue;
+      keys[n] = kind > 5.5 ? 0 : Math.sqrt(d2);   // cabins hang high above the ground (long shadows): every pass
+      src[n++] = j;
+    }
+  }
+  // cars near the camera (only on paths whose box is near); flat [path, start, count] list built once (no garbage)
   const agl = cam.y - ctx.world.heightAt(cam.x, cam.z);
-  // flat [path, start, count] list (built once): no Map-entry / subarray garbage every 0.4 s
   const PL = cars.pathList ??= [...cars.pathCars].flatMap(([p, [st, cnt]]) => [p, st, cnt]);
-  const A = cars.A, Bv = cars.B, Cv = cars.C, Sv = cars.S, aA = ia.array, aB = ib.array, aS = is.array, aC = ic.array;
-  if (agl < R) for (let q = 0; q < PL.length; q += 3) {
+  const A = cars.A;
+  if (agl < R) for (let q = 0; q < PL.length && m < boxCap; q += 3) {
     const p = PL[q], st = PL[q + 1], cnt = PL[q + 2];
     if (!cnt || cam.x < p.box[0] - R || cam.x > p.box[1] + R || cam.z < p.box[2] - R || cam.z > p.box[3] + R) continue;
     for (let i = st; i < st + cnt && m < boxCap; i++) {
-      const a = 4 * i, v = cars.A[a + 3];
-      let s = (cars.A[a + 2] + v * now) % p.L; if (s < 0) s += p.L;
+      const a = 4 * i, v = A[a + 3];
+      let s = (A[a + 2] + v * now) % p.L; if (s < 0) s += p.L;
       const k = Math.min(p.n - 1, Math.round(s / D)), dx = p.x[k] - cam.x, dz = p.z[k] - cam.z, dy = p.y[k] - cam.y;
-      if (dx * dx + dz * dz + dy * dy > R2) continue;
-      const o = 4 * (nStatic + m), oc = 3 * (nStatic + m);
-      aA[o] = A[a]; aA[o + 1] = A[a + 1]; aA[o + 2] = A[a + 2]; aA[o + 3] = A[a + 3];
-      aB[o] = Bv[a]; aB[o + 1] = Bv[a + 1]; aB[o + 2] = Cv[a + 3]; aB[o + 3] = 0;
-      aS[o] = Sv[a]; aS[o + 1] = Sv[a + 1]; aS[o + 2] = Sv[a + 2]; aS[o + 3] = Sv[a + 3];
-      aC[oc] = Cv[a]; aC[oc + 1] = Cv[a + 1]; aC[oc + 2] = Cv[a + 2];
-      m++;
+      const d2 = dx * dx + dz * dz + dy * dy;
+      if (d2 > R2) continue;
+      keys[n] = Math.sqrt(d2); src[n++] = -1 - i; m++;
     }
   }
-  for (const at of [ia, ib, is]) { at.clearUpdateRanges(); at.addUpdateRange(4 * nStatic, 4 * Math.max(1, m)); at.needsUpdate = true; }
-  ic.clearUpdateRanges(); ic.addUpdateRange(3 * nStatic, 3 * Math.max(1, m)); ic.needsUpdate = true;
-  g.instanceCount = nStatic + m;
-  traffic.stats.boxes = m;
-  _sel.x = cam.x; _sel.z = cam.z;
+  // sort by key (packed key | slot in one Float64Array: native sort, no comparator), then write the instances in that order
+  if (!_sel.sorted || _sel.sorted.length < cap) { _sel.sorted = new Float64Array(cap); _sel.pk = new Float64Array(cap); }
+  const ord = _sel.pk.subarray(0, n), sorted = _sel.sorted, PK = 1048576;   // key (m) * 2^20 + slot < 2^53
+  for (let i = 0; i < n; i++) ord[i] = Math.floor(keys[i]) * PK + i;
+  ord.sort();
+  const aA = ia.array, aB = ib.array, aS = is.array, aC = ic.array, Bv = cars.B, Cv = cars.C, Sv = cars.S, SC = stat.C;
+  for (let o4 = 0, o3 = 0, r = 0; r < n; r++, o4 += 4, o3 += 3) {
+    const slot = ord[r] % PK, id = src[slot];
+    sorted[r] = (ord[r] - slot) / PK;
+    if (id >= 0) {
+      const a = 4 * id, c = 3 * id;
+      for (let t = 0; t < 4; t++) { aA[o4 + t] = SA[a + t]; aB[o4 + t] = SB[a + t]; aS[o4 + t] = SS[a + t]; }
+      aC[o3] = SC[c]; aC[o3 + 1] = SC[c + 1]; aC[o3 + 2] = SC[c + 2];
+    } else {
+      const a = 4 * (-1 - id);
+      aA[o4] = A[a]; aA[o4 + 1] = A[a + 1]; aA[o4 + 2] = A[a + 2]; aA[o4 + 3] = A[a + 3];
+      aB[o4] = Bv[a]; aB[o4 + 1] = Bv[a + 1]; aB[o4 + 2] = Cv[a + 3]; aB[o4 + 3] = 0;
+      aS[o4] = Sv[a]; aS[o4 + 1] = Sv[a + 1]; aS[o4 + 2] = Sv[a + 2]; aS[o4 + 3] = Sv[a + 3];
+      aC[o3] = Cv[a]; aC[o3 + 1] = Cv[a + 1]; aC[o3 + 2] = Cv[a + 2];
+    }
+  }
+  for (const at of [ia, ib, is]) { at.clearUpdateRanges(); at.addUpdateRange(0, 4 * Math.max(1, n)); at.needsUpdate = true; }
+  ic.clearUpdateRanges(); ic.addUpdateRange(0, 3 * Math.max(1, n)); ic.needsUpdate = true;
+  g.instanceCount = _sel.m = n;
+  // dense city: the cap would cut the list in path order (holes) -> shrink the radius until the nearest cars fit
+  if (m >= boxCap) cars.rk = Math.max(0.3, cars.rk * 0.85); else if (m < boxCap * 0.7) cars.rk = Math.min(1, cars.rk * 1.08);
+  traffic.stats.boxes = m; traffic.stats.statics = n - m; traffic.stats.boxR = Math.round(R);
+  traffic.stats.selMs = +(0.9 * (traffic.stats.selMs ?? 0) + 0.1 * (performance.now() - t0)).toFixed(3);
+  _sel.x = cam.x; _sel.y = cam.y; _sel.z = cam.z;
 }
+
+// Shadow cascade i (shadows.js) only needs the casters whose shadow can land on its receivers: view depth < split i, i.e.
+// within split / cos(half diagonal of the view) of the camera, plus the shadow length of an 8 m caster at the (clamped,
+// >= 4 deg) sun elevation. coarse: texels > 1.5 m (streetlife.js leaves the parked cars out there: the shader's uParkR test
+// against the shadow camera's position, ~2 km away in such a cascade, already dropped them). null for any other camera.
+function shadowPass(camera) {
+  const S = ctx.shadows?.state;
+  if (!camera.isOrthographicCamera || !S?.on) return null;
+  const i = S.cams.indexOf(camera);
+  if (i < 0 || i >= S.n) return null;
+  const c = ctx.camera, tanD = Math.tan(c.fov * Math.PI / 360) * Math.hypot(1, c.aspect);
+  const reach = S.splits[i] * Math.sqrt(1 + tanD * tanD) + 8 / Math.max(camera.matrixWorld.elements[9], 0.07);
+  return { reach, coarse: 2 * camera.right / S.size > 1.5 };
+}
+// bodies in a shadow pass: the prefix of the sorted instances within reach (+ slack: vehicle motion and camera movement
+// since the selection, vehicle size); restored after the draw
+function bodiesPassStart(r, sc, camera, geometry) {
+  const sp = shadowPass(camera);
+  if (!sp) return;
+  const cam = ctx.camera.position, keys = _sel.sorted, n = _sel.m;
+  const lim = sp.reach + 60 + Math.hypot(cam.x - _sel.x, cam.y - _sel.y, cam.z - _sel.z);
+  let lo = 0, hi = n;                   // first index with keys > lim
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (keys[mid] <= lim) lo = mid + 1; else hi = mid; }
+  geometry.instanceCount = lo;
+}
+function bodiesPassEnd(r, sc, camera, geometry) { geometry.instanceCount = _sel.m; }
 
 async function build() {
   const t0 = performance.now();
@@ -581,6 +710,7 @@ async function build() {
   paths = r.paths; pathTex = r.tex; U.uPath.value = pathTex;
   makeMaterials();
   rebuild();
+  Object.assign(traffic, { paths, bodyMat, uniforms: U, shadowPass });   // streetlife.js: parked cars = static instances of the same body shader
   ctx.onQualityChange?.push((q, prev) => { if (q.level !== prev?.level) rebuild(); });
   traffic.ready = true;
   traffic.stats.ms = Math.round(performance.now() - t0);

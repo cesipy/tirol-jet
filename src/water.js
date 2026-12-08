@@ -329,7 +329,7 @@ function makeMaterial(low) {
       ...ATM_UNIFORMS,
       tN1: { value: makeNormalTex(1234, 2, 9, 48) }, tN2: { value: makeNormalTex(987, 6, 26, 72) }, tHor: { value: horTex },
       uTime: timeU, uMtn: { value: 1 }, uDrift: { value: new THREE.Vector2() },
-      uShallow: { value: srgb(0x6f8f86) }, uDeep: { value: srgb(0x3f5a55) }, uFoam: { value: srgb(0xd8e2de) },
+      uShallow: { value: srgb(0x7b8c78) }, uDeep: { value: srgb(0x48584a) }, uFoam: { value: srgb(0xd8e2de) },
       uTol: { value: new THREE.Vector2(1.5, 0.0008) },
     },
     vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: true, fog: false,

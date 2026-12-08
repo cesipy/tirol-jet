@@ -63,6 +63,24 @@ const PRE = /* glsl */`
   }
 `;
 const ALBEDO = /* glsl */`
+  #ifdef GM_DESHADOW
+  // De-shadow the photo: the orthophoto has its own building shadows baked in (a fixed late-morning sun), next to the game's
+  // real ones for the current time of day. Where buildings stand close (the sky-view field skyOcc < 1 = an omnidirectional
+  // "a building could shade this" gate: no photo sun direction needed, it differs per flight campaign) AND the photo pixel is
+  // shadow-dark, the ground is lifted to a lit asphalt / paving / lawn brightness and its blue cast removed.
+  {
+    float gate = smoothstep(0.03, 0.16, 1.0 - skyOcc) * gmW;
+    if (gate > 0.0) {
+      float sl = dot(alb, vec3(0.2126, 0.7152, 0.0722));
+      float grn = step(max(alb.r, alb.b) * 1.1, alb.g);                  // lawns / trees: darker target, weaker
+      float dark = 1.0 - smoothstep(0.04, 0.15, sl);
+      float gain = clamp(mix(0.16, 0.08, grn) / max(sl, 0.012), 1.0, 2.8);
+      // (shadow pixels are blue-tinted JPEG noise: the lifted colour keeps only a third of its chroma, else blue blotches)
+      vec3 lit = mix(vec3(sl), alb, mix(0.3, 0.8, grn)) * gain * mix(vec3(1.06, 1.0, 0.92), vec3(1.0), grn);
+      alb = mix(alb, lit, gate * dark * mix(0.9, 0.55, grn));
+    }
+  }
+  #endif
   if (gmM > 0.0) {
     float gmL = dot(alb, vec3(0.2126, 0.7152, 0.0722));
     alb = mix(alb, vec3(gmL), 0.2 * gmM);                              // leftover roof colour: a little less saturated
@@ -85,6 +103,17 @@ const ALBEDO = /* glsl */`
       float gmL = dot(alb, vec3(0.2126, 0.7152, 0.0722));
       float inC = 1.0 - smoothstep(-1.2, -0.3, de);
       alb = mix(alb, vec3(gmL) * vec3(0.93, 0.96, 1.0) * 0.86, inC * rf * 0.4);   // asphalt: darker, neutral
+    }
+    // photo cars: on the carriageway and the parking strip beside it (2.2 m) everything that is not asphalt-grey (white /
+    // dark / coloured cars, their shadows, lane paint) is pulled to a mid asphalt tone - the 3D traffic and parked cars
+    // (traffic.js) stand there instead of flat car smears. Overhanging tree crowns (green) stay.
+    float cf = gmP.x * gmW * (1.0 - gmM) * (1.0 - smoothstep(700.0, 1300.0, dist)) * (1.0 - smoothstep(1.2, 2.2, de));
+    if (cf > 0.0 && alb.g < max(alb.r, alb.b) * 1.08) {
+      float cl = dot(alb, vec3(0.2126, 0.7152, 0.0722)), tl = clamp(cl, 0.11, 0.2);
+      float odd = max(smoothstep(0.0, 0.07, abs(cl - tl)), smoothstep(0.03, 0.1, max(alb.r, max(alb.g, alb.b)) - min(alb.r, min(alb.g, alb.b))));
+      alb = mix(alb, vec3(tl) * vec3(0.97, 0.99, 1.0), cf * odd * 0.9);
+    }
+    if (rf > 0.0 && de < 1.0) {
       float kw = 0.16, ka = max(fp, kw);
       float kerb = (1.0 - smoothstep(0.0, ka, abs(de - 0.08))) * kw / ka;
       float gut = (1.0 - smoothstep(0.0, ka * 1.6, abs(de + 0.35))) * kw / ka;
@@ -202,7 +231,7 @@ export async function init() {
   U.gmTex.value = black;
   const f = x => x.toFixed(1);   // (GLSL float literals)
   ctx.terrainExt.add('groundmask', { pars: PARS, pre: PRE, albedo: ALBEDO, uniforms: U, defines: { GM_VS: VS.toFixed(9), ...(AO ? { GM_AO: '', GM_N: f(N), GM_M: f(N / 2), GM_NT: f(NT) } : {}),
-    ...(Q.get('gmroads') === '0' ? {} : { GM_ROADS: '' }), ...(Q.has('gmdebug') ? { GM_DEBUG: '' } : {}) } });
+    ...(Q.get('gmroads') === '0' ? {} : { GM_ROADS: '' }), ...(AO && Q.get('gmshadow') !== '0' ? { GM_DESHADOW: '' } : {}), ...(Q.has('gmdebug') ? { GM_DEBUG: '' } : {}) } });
   ctx.groundmask = { stats, busy: () => !!job || (enabled && active && !win), get window() { return win; } };
   active = true;
 }

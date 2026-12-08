@@ -11,6 +11,10 @@ Tiles: 2 x 2 km in ETRS89 / UTM 32N (EPSG:25832), named by the south-west corner
   python3 tools/fetch_lod2.py --bbox 48.128,11.562,48.147,11.589 [--max-gb 2]   download the tiles touching a lat/lon box
   python3 tools/fetch_lod2.py --tiles 688_5332,690_5334      explicit tiles (prototype: E 688-692 x N 5332-5336, 1.0 GB)
   python3 tools/fetch_lod2.py --munich [--max-gb 2]         all tiles of Munich city (Kreis 09162) inside the map
+  /usr/bin/python3 tools/fetch_lod2.py --munich --pipeline [--jobs 5] [--raw-gb 2]
+      disk-light rollout: download (sha256) -> encode_lod2 parse -> parsed/E_N.json -> delete the raw .gml at once; tiles
+      that already have a parsed file are skipped (their raw .gml, if any, is deleted). Never more than --raw-gb of raw
+      CityGML on disk (downloads wait); encoding runs in --jobs processes (needs a Python with a working pyexpat).
 
 The meta4 files are parsed with the standard XML parser (no entity expansion needed; downloads are data only). Every
 downloaded tile is checked against its sha256 from the meta4 and written atomically. Next: tools/encode_lod2.py.
@@ -128,6 +132,62 @@ def download(name, size, sha):
     return p
 
 
+def pipeline(names, M, jobs, raw_gb, dl=4):
+    """download -> parse -> delete raw, bounded raw bytes on disk, parsing in a process pool"""
+    import json, threading, time
+    from concurrent.futures import ProcessPoolExecutor
+    import encode_lod2 as E
+    os.makedirs(E.OUT, exist_ok=True)
+    todo = []
+    for t in names:
+        raw, out = os.path.join(DIR, t + ".gml"), os.path.join(E.OUT, t + ".json")
+        if os.path.exists(out):
+            if os.path.exists(raw): os.remove(raw)
+            continue
+        todo.append(t)
+    print(f"pipeline: {len(todo)} of {len(names)} tiles to do ({sum(M[t][0] for t in todo) / 1e9:.2f} GB raw), {jobs} parse jobs", flush=True)
+    lock = threading.Condition(); state = {"raw": 0, "peak": 0, "done": 0, "fail": []}
+    limit = raw_gb * 1e9
+    pool = ProcessPoolExecutor(max_workers=jobs)
+    futs = []
+
+    def finished(t, size):
+        def cb(f):
+            p = os.path.join(DIR, t + ".gml")
+            try:
+                msg = f.result(); print(f"  [{state['done'] + 1}/{len(todo)}] {msg}", flush=True)
+            except Exception as e:
+                state["fail"].append(t); print(f"  {t}: parse FAILED {e}", flush=True)
+            if os.path.exists(p): os.remove(p)
+            with lock: state["raw"] -= size; state["done"] += 1; lock.notify_all()
+        return cb
+
+    def dl_worker(q):
+        while True:
+            with lock:
+                if not q: return
+                t = q.pop(0); size = M[t][0]
+                while state["raw"] > 0 and state["raw"] + size > limit: lock.wait()
+                state["raw"] += size; state["peak"] = max(state["peak"], state["raw"])
+            for attempt in range(4):
+                try: download(t, *M[t]); break
+                except Exception as e:
+                    print(f"  {t}: download attempt {attempt + 1} failed: {e}", flush=True); time.sleep(5 * (attempt + 1))
+            else:
+                state["fail"].append(t)
+                with lock: state["raw"] -= size; lock.notify_all()
+                continue
+            f = pool.submit(E.parse_tile, t); f.add_done_callback(finished(t, size)); futs.append(f)
+
+    q = sorted(todo, key=lambda t: -M[t][0])   # big ones first (better packing of the parse pool)
+    th = [threading.Thread(target=dl_worker, args=(q,)) for _ in range(dl)]
+    t0 = time.time()
+    for x in th: x.start()
+    for x in th: x.join()
+    pool.shutdown(wait=True)
+    print(f"pipeline done in {time.time() - t0:.0f} s; raw peak {state['peak'] / 1e9:.2f} GB; failed: {state['fail'] or 'none'}", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--plan", action="store_true")
@@ -135,6 +195,10 @@ def main():
     ap.add_argument("--munich", action="store_true")
     ap.add_argument("--tiles", help="E_N,E_N,... (tile names)")
     ap.add_argument("--max-gb", type=float, default=2.0)
+    ap.add_argument("--pipeline", action="store_true")
+    ap.add_argument("--jobs", type=int, default=5)
+    ap.add_argument("--dl", type=int, default=4)
+    ap.add_argument("--raw-gb", type=float, default=2.0)
     a = ap.parse_args()
     M = all_meta()
     muc = set(meta("09162"))
@@ -152,6 +216,7 @@ def main():
     elif a.munich: names = sorted(t for t in muc if tile_in_map(t))
     else: ap.error("--plan, --tiles, --bbox or --munich")
     names = [t for t in names if t in M]
+    if a.pipeline: return pipeline(names, M, a.jobs, a.raw_gb, a.dl)
     tot = sum(M[t][0] for t in names)
     print(len(names), "tiles", f"{tot / 1e9:.2f} GB")
     if tot > a.max_gb * 1e9: sys.exit(f"over the limit of {a.max_gb} GB: narrow the box or raise --max-gb")

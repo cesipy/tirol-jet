@@ -138,6 +138,19 @@ def parse(path):
     return out
 
 
+def parse_tile(n):
+    """parse DIR/n.gml -> OUT/n.json (atomic); returns a one-line summary (used by fetch_lod2.py --pipeline)"""
+    import time
+    t0 = time.time()
+    src, dst = os.path.join(DIR, n + ".gml"), os.path.join(OUT, n + ".json")
+    recs = parse(src)
+    tmp = dst + ".part"
+    with open(tmp, "w") as f: json.dump({"tile": n, "buildings": recs}, f, separators=(",", ":"))
+    os.replace(tmp, dst)
+    nr = sum(len(r["roofs"]) for r in recs); nh = sum(len(r["ground"]) - 1 for r in recs)
+    return f"{n}: {len(recs)} buildings, {nr} roof polygons, {nh} courtyards -> {os.path.getsize(dst) // 1024} KB ({time.time() - t0:.0f} s)"
+
+
 def main():
     force = "--force" in sys.argv
     os.makedirs(OUT, exist_ok=True)

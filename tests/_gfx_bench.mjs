@@ -34,15 +34,15 @@ try {
     }, c);
     await sleep(8000);
     if (cn === 'munich') {   // far from the start: wait until the building / terrain streaming has settled
-      await page.evaluate(() => { const R = window.__tj.buildings?.region, S = window.__regMs = { max: 0, over6: 0, n: 0 };
-        const f = () => { const ms = R?.stats.ms || 0; S.max = Math.max(S.max, ms); if (ms > 6) S.over6++; S.n++; if (!S.stop) requestAnimationFrame(f); }; f(); });
+      await page.evaluate(() => { const R = window.__tj.buildings?.region, S = window.__regMs = { max: 0, over3: 0, over6: 0, n: 0 }; if (R) R.stats.stepMax = 0;
+        const f = () => { const ms = R?.stats.ms || 0; S.max = Math.max(S.max, ms); if (ms > 6) S.over6++; if (ms > 3) S.over3++; S.n++; if (!S.stop) requestAnimationFrame(f); }; f(); });
       for (let i = 0, calm = 0; i < 120 && calm < 4; i++) {
         await sleep(1000);
         const busy = await page.evaluate(() => { const R = window.__tj.buildings?.region; return !!R?.job || R?.list?.some(t => t.state === 1 || t.state === 2); });
         calm = busy ? 0 : calm + 1;
       }
       await sleep(3000);
-      console.log(Q, cn, 'regMs', await page.evaluate(() => { const S = window.__regMs; S.stop = true; return JSON.stringify({ max: +S.max.toFixed(1), over6: S.over6, frames: S.n }); }));
+      console.log(Q, cn, 'regMs', await page.evaluate(() => { const S = window.__regMs; S.stop = true; const R = window.__tj.buildings?.region; return JSON.stringify({ max: +S.max.toFixed(1), over3: S.over3, over6: S.over6, frames: S.n, stepMax: +(R?.stats.stepMax || 0).toFixed(1), stepKind: R?.stats.stepKind }); }));
     }
     const res = await page.evaluate(async () => {
       const T = window.__tj, R = T.renderer, gl = R.getContext(), px = new Uint8Array(4), q = T.quality;
@@ -86,9 +86,9 @@ try {
       if (location.search.includes('bld=1')) {
         const B = []; T.scene.traverse(o => { if (isBld(o)) B.push(o); });
         const vis = v => B.filter(o => o.visible && o.userData.variant === v);
-        out.bldVisible = ['near', 'small', 'far', 'furn'].map(v => v + ':' + vis(v).length + '/' + Math.round(vis(v).reduce((s, o) => s + o.geometry.index.count / 3, 0) / 1000) + 'k');
+        out.bldVisible = ['near', 'mid', 'small', 'far', 'furn'].map(v => v + ':' + vis(v).length + '/' + Math.round(vis(v).reduce((s, o) => s + o.geometry.index.count / 3, 0) / 1000) + 'k');
         out.bldTris = T.buildings?.region?.stats && { tris: T.buildings.region.stats.tris, furnTris: T.buildings.region.stats.furnTris };
-        for (const v of ['near', 'small', 'far', 'furn']) { u = hide(o => isBld(o) && o.userData.variant === v); out['no_' + v] = bench(); u(); }
+        for (const v of ['near', 'mid', 'small', 'far', 'furn']) { u = hide(o => isBld(o) && o.userData.variant === v); out['no_' + v] = bench(); u(); }
         const basic = new T.THREE.MeshBasicMaterial({ color: 0x888888 }), saved = B.map(o => o.material);
         B.forEach(o => o.material = basic); out.bldBasicMat = bench(); B.forEach((o, i) => o.material = saved[i]);
         const tryMat = (name, m) => { B.forEach(o => o.material = m); bench(3); out[name] = bench(); B.forEach((o, i) => o.material = saved[i]); };

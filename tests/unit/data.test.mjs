@@ -3,6 +3,7 @@ import { loadData, hasData, ROOT } from '../lib/setup.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { decodeBuildings } from '../lib/decode.mjs';
 
 loadData('terrain');
@@ -110,11 +111,38 @@ test('Bavarian building tiles (data/bld): index matches the files, records decod
   for (const k of keys) {
     const [tx, ty] = k.split('_').map(Number);
     assert.ok(ty >= T.ty0 && ty < T.coreTy0 && tx >= T.tx0 && tx < T.tx0 + T.w / 256, `tile ${k} in the Bavarian rows`);
-    const b = readFileSync(new URL(`data/bld/${k}.bin`, ROOT)), dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    const magic = b.toString('latin1', 0, 4), v2 = magic === 'TJB2';
-    assert.ok(v2 || magic === 'TJB1', `${k}: magic ${magic}`);
+    let b = readFileSync(new URL(`data/bld/${k}.bin`, ROOT));
+    if (b[0] === 0x1f && b[1] === 0x8b) b = gunzipSync(b);   // (tiles are stored gzip-compressed)
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const magic = b.toString('latin1', 0, 4), v2 = magic === 'TJB2', v3 = magic === 'TJB3';
+    assert.ok(v3 || v2 || magic === 'TJB1', `${k}: magic ${magic}`);
     const n = dv.getUint32(4, true); assert.equal(n, idx.tiles[k]);
     let o = 16, far = 0;
+    if (v3) {   // varints + coordinate differences (tools/encode_buildings.py)
+      const vu = () => { let v = 0, s = 0, c; do { c = b[o++]; v |= (c & 127) << s; s += 7; } while (c & 128); return v >>> 0; };
+      const vs = () => { const v = vu(); return (v >>> 1) ^ -(v & 1); };
+      for (let i = 0; i < n; i++) {
+        const np = vu(); o++; const hd = vu(), h = hd / 10, eave = (hd - vs()) / 10, roof = b[o++], fl = b[o++]; vu(); const nh = vu();
+        assert.ok(np >= 3 && h >= 2 && eave <= h + 0.05 && roof <= 6, `record ${i} of ${k}`);
+        if (fl & 2) o += 3; if (fl & 4) o += 3;
+        let px = 0, pz = 0;
+        const ring = m => { for (let p = 0; p < m; p++) { px += vs(); pz += vs(); if (Math.abs(px / 4) > 3600 || Math.abs(pz / 4) > 3600) far++; } };
+        ring(np);
+        for (let r = 0; r < nh; r++) { const m = vu(); assert.ok(m >= 3, `${k} record ${i}: hole ring`); ring(m); }
+        if (fl & 128) {
+          const g = (vs() + 50000) / 100, nv = vu();
+          assert.ok(g > 300 && g < 3000, `${k} record ${i}: LoD2 ground ${g} m a.s.l.`);
+          if (nv) {
+            let py = 0;
+            for (let v = 0; v < nv; v++) { vs(); vs(); py += vs(); assert.ok(py / 100 <= h + 0.15 && py >= 0, `${k} record ${i}: roof vertex above the top`); }
+            const np2 = vu(); assert.ok(np2 >= 1, `${k} record ${i}: roof polygons`); let pi = 0;
+            for (let p = 0; p < np2; p++) { const nr = vu(); for (let r = 0; r < nr; r++) { const kk = vu(); assert.ok(kk >= 3);
+              for (let j = 0; j < kk; j++) { pi += vs(); assert.ok(pi >= 0 && pi < nv, `${k} record ${i}: index`); }
+              o += (kk + 3) >> 2; } }
+          }
+        }
+      }
+    } else {
     const ring = np => { for (let p = 0; p < np; p++, o += 4) if (Math.abs(dv.getInt16(o, true) / 4) > 3600 || Math.abs(dv.getInt16(o + 2, true) / 4) > 3600) far++; };
     for (let i = 0; i < n; i++) {
       let np, h, eave, roof, fl, nh = 0;
@@ -135,6 +163,7 @@ test('Bavarian building tiles (data/bld): index matches the files, records decod
             o += (kk + 3) >> 2; } }
         }
       }
+    }
     }
     assert.equal(o, b.length, `${k}: no trailing bytes`);
     assert.ok(far / n < 0.01, `${k}: footprints near their tile`);

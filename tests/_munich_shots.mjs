@@ -11,6 +11,9 @@ const ALL = {
   overview: [48.1200, 11.5760, 900, 350, -22],       // higher overview over the centre
   schwabing: [48.1560, 11.5780, 180, 330, -30],
   courtyard: [48.1462, 11.5790, 110, 35, -38],      // Bayerische Staatsbibliothek (Ludwigstrasse): LoD2 courtyard, hipped roof
+  olympiapark: [48.1680, 11.5440, 260, 20, -24],    // Olympiastadion / Olympiaturm / BMW Vierzylinder
+  edge: [48.0640, 11.6620, 320, 10, -26],           // Ottobrunn (OSM) -> Neuperlach (LoD2): coverage seam at UTM N 5328 km
+  overview1500: [48.1050, 11.5760, 1500, 355, -24], // high overview over the city, ~1,500 m above the terrain
 };
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', protocolTimeout: 600000,
@@ -45,7 +48,10 @@ try {
     }
     await sleep(2500);
     await page.screenshot({ path: `${OUT}/${TAG}_${name}.png` });
-    const st = await page.evaluate(() => { const S = window.__tj.buildings?.region?.stats; return S && { tris: S.tris, furnTris: S.furnTris, resident: S.resident }; });
+    const st = await page.evaluate(() => { const T = window.__tj, S = T.buildings?.region?.stats; if (!S) return null;
+      const by = {}; T.scene.traverse(o => { if (!o.geometry?.attributes?.bAttr) return; const k = o.userData.variant + (o.userData.fine ? 'F' : '') + (o.visible ? '+' : '');
+        by[k] = (by[k] || 0) + Math.round(o.geometry.index.count / 3000); });   // k tris per variant (F = fine LoD2 cell, + = visible)
+      return { tris: S.tris, furnTris: S.furnTris, resident: S.resident, kTris: by }; });
     console.log(TAG, name, Math.round((Date.now() - t0) / 1000) + ' s', JSON.stringify(st));
     if (name === 'courtyard') console.log('  collisions', await page.evaluate(() => {   // courtyard centre free, wing roof solid
       const T = window.__tj, B = T.buildings, w = T.world, P = (a, b) => w.ll2world(a, b);

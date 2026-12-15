@@ -1,10 +1,16 @@
 // Pure progression rules (no DOM, no three.js): XP per bus event, Austrian Bundesheer ranks, race medals, landing grade,
 // livery unlock rules. Used by logbook.js (state in the save profile: xp, medals, unlocks) and eurofighter.js (lock texts).
 // Unit tests: tests/unit/progress.test.mjs.
+import { L, de } from './i18n.js';
 
 // Bundesheer ranks in order (Chargen, Unteroffiziere, Offiziere) up to Major; one rank per XP_PER_RANK
 export const RANKS = ['Rekrut', 'Gefreiter', 'Korporal', 'Zugsführer', 'Wachtmeister', 'Oberwachtmeister', 'Stabswachtmeister',
   'Oberstabswachtmeister', 'Offiziersstellvertreter', 'Vizeleutnant', 'Fähnrich', 'Leutnant', 'Oberleutnant', 'Hauptmann', 'Major'];
+// RANKS are the ids (saved / compared, UNLOCKS); rankName(id) is the display name (English equivalents, German = the id)
+const RANK_EN = { Rekrut: 'Recruit', Gefreiter: 'Private First Class', Korporal: 'Lance Corporal', Zugsführer: 'Corporal', Wachtmeister: 'Sergeant',
+  Oberwachtmeister: 'Staff Sergeant', Stabswachtmeister: 'Sergeant First Class', Oberstabswachtmeister: 'Master Sergeant', Offiziersstellvertreter: 'Sergeant Major',
+  Vizeleutnant: 'Warrant Officer', Fähnrich: 'Officer Cadet', Leutnant: 'Second Lieutenant', Oberleutnant: 'First Lieutenant', Hauptmann: 'Captain', Major: 'Major' };
+export const rankName = id => (de || !id ? id : RANK_EN[id] || id);
 export const XP_PER_RANK = 1000;
 export const rankIndex = name => RANKS.indexOf(name);
 // { i, name, next (name | null), xp, base (XP where this rank starts), need (XP of the next rank | null), frac 0..1 }
@@ -19,18 +25,18 @@ export function rankOf(xp) {
 export const RACE_MEDALS = [['gold', 210], ['silver', 270], ['bronze', 360]];
 export const raceMedal = t => (Number.isFinite(t) ? (RACE_MEDALS.find(([, lim]) => t <= lim)?.[0] || null) : null);
 export const MEDAL_RANK = { gold: 3, silver: 2, bronze: 1 };
-export const MEDAL_NAME = { gold: 'Gold', silver: 'Silber', bronze: 'Bronze' };
+export const MEDAL_NAME = { gold: 'Gold', silver: L('Silver', 'Silber'), bronze: 'Bronze' };
 export const betterMedal = (a, b) => ((MEDAL_RANK[b] || 0) > (MEDAL_RANK[a] || 0) ? b : a || null);
 
 // LOWI landing grade from the touchdown: sink rate (m/s) and centreline offset (m). points 0..300
 export function landingGrade(sink, offset, onRunway = true) {
-  if (!onRunway) return { pts: 0, grade: '–', text: 'neben der Piste' };
+  if (!onRunway) return { pts: 0, grade: '–', text: L('off the runway', 'neben der Piste') };
   const s = Math.abs(+sink || 0), o = Math.abs(+offset || 0);
   const fs = s <= 1.5 ? 1 : s <= 2.5 ? 0.75 : s <= 3.5 ? 0.5 : 0.25;
   const fo = o <= 3 ? 1 : o <= 7 ? 0.75 : o <= 14 ? 0.5 : 0.25;
   const pts = Math.round(300 * fs * fo);
   const grade = pts >= 270 ? 'A' : pts >= 160 ? 'B' : pts >= 90 ? 'C' : 'D';
-  const text = { A: 'Butterweich auf der Mittellinie', B: 'Saubere Landung', C: 'Gelandet – etwas hart oder seitlich', D: 'Gelandet – mit Luft nach oben' }[grade];
+  const text = { A: L('Butter-smooth on the centreline', 'Butterweich auf der Mittellinie'), B: L('Clean landing', 'Saubere Landung'), C: L('Landed – a bit hard or off-centre', 'Gelandet – etwas hart oder seitlich'), D: L('Landed – room for improvement', 'Gelandet – mit Luft nach oben') }[grade];
   return { pts, grade, text };
 }
 
@@ -65,24 +71,24 @@ export function tdzScore(past) {
 // → { score 0..1, grade A-D, pts (XP), lines: [{ k (key), name, value (text), s (0..1) }] }
 export function checkRideGrade(r = {}) {
   const C = CHECK, xw = 1 + Math.min(Math.abs(+r.cross || 0), 12) / 6;   // crosswind allowance on the centreline criteria
-  const nf = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d).replace('.', ',') : '–');
-  const L = [
-    { k: 'gs', name: 'Gleitpfad (PAPI)', value: `±${nf(r.gsRms, 2)}°`, s: ramp(r.gsRms, C.gs[0], C.gs[1]) },
-    { k: 'cl', name: 'Pistenachse im Endanflug', value: `±${nf(r.clRms, 0)} m`, s: ramp(r.clRms, C.cl[0] * xw, C.cl[1] * xw) },
-    { k: 'spd', name: `Anfluggeschwindigkeit (${C.vApp} km/h)`, value: `±${nf(r.spdDev, 0)} km/h`, s: ramp(r.spdDev, C.spd[0], C.spd[1]) },
-    { k: 'sink', name: 'Sinkrate beim Aufsetzen', value: `${nf(r.sink, 1)} m/s`, s: ramp(Math.abs(r.sink), C.sink[0], C.sink[1]) },
-    { k: 'tdz', name: 'Aufsetzpunkt', value: Number.isFinite(r.past) ? `${nf(r.past, 0)} m nach der Schwelle` : '–', s: tdzScore(r.past) },
-    { k: 'tdOff', name: 'Mittellinie beim Aufsetzen', value: `${nf(Math.abs(r.tdOff), 1)} m`, s: ramp(Math.abs(r.tdOff), C.tdOff[0] * xw, C.tdOff[1] * xw) },
-    { k: 'stop', name: 'Auf der Piste angehalten', value: r.stopped ? 'ja' : 'nein', s: r.stopped ? 1 : 0 },
+  const nf = (v, d = 1) => (Number.isFinite(v) ? (de ? v.toFixed(d).replace('.', ',') : v.toFixed(d)) : '–');
+  const Lines = [
+    { k: 'gs', name: L('Glide path (PAPI)', 'Gleitpfad (PAPI)'), value: `±${nf(r.gsRms, 2)}°`, s: ramp(r.gsRms, C.gs[0], C.gs[1]) },
+    { k: 'cl', name: L('Centreline on final', 'Pistenachse im Endanflug'), value: `±${nf(r.clRms, 0)} m`, s: ramp(r.clRms, C.cl[0] * xw, C.cl[1] * xw) },
+    { k: 'spd', name: L(`Approach speed (${C.vApp} km/h)`, `Anfluggeschwindigkeit (${C.vApp} km/h)`), value: `±${nf(r.spdDev, 0)} km/h`, s: ramp(r.spdDev, C.spd[0], C.spd[1]) },
+    { k: 'sink', name: L('Sink rate at touchdown', 'Sinkrate beim Aufsetzen'), value: `${nf(r.sink, 1)} m/s`, s: ramp(Math.abs(r.sink), C.sink[0], C.sink[1]) },
+    { k: 'tdz', name: L('Touchdown point', 'Aufsetzpunkt'), value: Number.isFinite(r.past) ? L(`${nf(r.past, 0)} m past the threshold`, `${nf(r.past, 0)} m nach der Schwelle`) : '–', s: tdzScore(r.past) },
+    { k: 'tdOff', name: L('Centreline at touchdown', 'Mittellinie beim Aufsetzen'), value: `${nf(Math.abs(r.tdOff), 1)} m`, s: ramp(Math.abs(r.tdOff), C.tdOff[0] * xw, C.tdOff[1] * xw) },
+    { k: 'stop', name: L('Stopped on the runway', 'Auf der Piste angehalten'), value: r.stopped ? L('yes', 'ja') : L('no', 'nein'), s: r.stopped ? 1 : 0 },
   ];
   let score = 0;
-  for (const l of L) score += l.s * C[l.k][2];
+  for (const l of Lines) score += l.s * C[l.k][2];
   if (r.crashed) score = 0;
   score = Math.max(0, Math.min(1, score));
   const grade = r.crashed ? 'D' : (C.grades.find(([, lim]) => score >= lim)?.[0] || 'D');
-  return { score: +score.toFixed(3), grade, pts: Math.round(score * C.xp), lines: L.map(l => ({ ...l, s: +l.s.toFixed(2) })) };
+  return { score: +score.toFixed(3), grade, pts: Math.round(score * C.xp), lines: Lines.map(l => ({ ...l, s: +l.s.toFixed(2) })) };
 }
-export const CHECK_TEXT = { A: 'Bestanden mit Auszeichnung', B: 'Bestanden', C: 'Knapp bestanden', D: 'Nicht bestanden' };
+export const CHECK_TEXT = { A: L('Passed with distinction', 'Bestanden mit Auszeichnung'), B: L('Passed', 'Bestanden'), C: L('Just passed', 'Knapp bestanden'), D: L('Failed', 'Nicht bestanden') };
 
 // XP per bus event (0 = none). Scoring follows IDEAS.md (balloon 25, drone 100 / gun 150, site 250 / +150 bomb within 10 m of
 // the centre, ring 50, LOWI landing up to 300, crash -0); combat kills 100-200 by unit type; wingman kills give nothing.
@@ -119,7 +125,7 @@ export const UNLOCKS = {
 export function unlockText(id) {
   const u = UNLOCKS[id]; if (!u) return '';
   const lim = u.medal && RACE_MEDALS.find(m => m[0] === u.medal)?.[1], mmss = s => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
-  return [u.rank && `Rang ${u.rank}`, u.medal && `${MEDAL_NAME[u.medal]} im Ring-Rennen (≤ ${mmss(lim)})`].filter(Boolean).join(' oder ');
+  return [u.rank && L(`Rank ${rankName(u.rank)}`, `Rang ${u.rank}`), u.medal && L(`${MEDAL_NAME[u.medal]} in the Ring race (≤ ${mmss(lim)})`, `${MEDAL_NAME[u.medal]} im Ring-Rennen (≤ ${mmss(lim)})`)].filter(Boolean).join(L(' or ', ' oder '));
 }
 // ids whose condition is met by { xp, raceMedal }
 export function earnedUnlocks({ xp = 0, raceMedal: medal = null } = {}) {

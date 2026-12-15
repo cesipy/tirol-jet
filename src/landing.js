@@ -12,6 +12,7 @@
 //  · ctx.landing = { state, spawn(), missionText(), result() }.
 import { ctx, THREE, DEG } from './ctx.js';
 import { save } from './save.js';
+import { L, de } from './i18n.js';
 import { resetPlane, runwayPos, FM } from './flight.js';
 import { checkRideGrade, CHECK, CHECK_TEXT, PAPI_26, PAPI_DIST } from './progress.js';
 
@@ -66,10 +67,10 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': 
 function sectionHtml(r, best, prevBest) {
   const bar = s => `<span style="display:inline-block;width:70px;height:6px;border-radius:3px;background:rgba(230,220,196,.15);vertical-align:middle;margin-right:8px"><i style="display:block;height:100%;width:${Math.round(s * 100)}%;border-radius:3px;background:${s >= 0.8 ? '#7dd87a' : s >= 0.5 ? '#FFC86B' : '#E2283F'}"></i></span>`;
   const rows = r.lines.map(l => `<tr><td style="padding:3px 14px 3px 0;font:600 14px var(--disp);letter-spacing:.06em">${esc(l.name)}</td><td style="padding:3px 14px 3px 0;font:800 16px var(--disp)">${esc(l.value)}</td><td>${bar(l.s)}<span style="font:600 12px var(--disp);color:var(--muted,#A8987A)">${Math.round(l.s * 100)} %</span></td></tr>`).join('');
-  const cross = S.td && Number.isFinite(S.td.cross) ? ` · Seitenwind ${Math.abs(S.td.cross).toFixed(1).replace('.', ',')} m/s` : '';
+  const cross = S.td && Number.isFinite(S.td.cross) ? (de ? ` · Seitenwind ${Math.abs(S.td.cross).toFixed(1).replace('.', ',')} m/s` : ` · crosswind ${Math.abs(S.td.cross).toFixed(1)} m/s`) : '';
   return `<div style="display:flex;align-items:center;gap:18px;margin:12px 22px 4px"><div style="font:900 64px/0.9 var(--disp);color:var(--amber,#FFC86B);border:2px solid currentColor;border-radius:3px;padding:4px 14px 0">${r.grade}</div>` +
     `<div><div style="font:800 20px var(--disp);letter-spacing:.12em;text-transform:uppercase">${esc(CHECK_TEXT[r.grade])}</div>` +
-    `<div style="font:italic 400 15px var(--serif,serif);color:var(--muted,#A8987A)">Wertung ${Math.round(r.score * 100)} / 100${cross}${best ? ` · Bestnote ${esc(best.grade)}${prevBest && best !== prevBest ? ' (neu)' : ''}` : ''}</div></div></div>` +
+    `<div style="font:italic 400 15px var(--serif,serif);color:var(--muted,#A8987A)">${L('Score', 'Wertung')} ${Math.round(r.score * 100)} / 100${cross}${best ? ` · ${L('Best grade', 'Bestnote')} ${esc(best.grade)}${prevBest && best !== prevBest ? L(' (new)', ' (neu)') : ''}` : ''}</div></div></div>` +
     `<table style="margin:4px 22px 0;border-collapse:collapse">${rows}</table>`;
 }
 function finishRide(stopped) {
@@ -81,7 +82,7 @@ function finishRide(stopped) {
   const best = better ? { grade: r.grade, score: r.score } : prev;
   if (better) save.set('records.landingBest', best);
   ctx.game.done = true;
-  ctx.showMsg(`Landeprüfung: Note ${r.grade}<br><span style="font-size:20px">${CHECK_TEXT[r.grade]}</span>`, 3);
+  ctx.showMsg(L(`Landing check: grade ${r.grade}<br><span style="font-size:20px">${CHECK_TEXT[r.grade]}</span>`, `Landeprüfung: Note ${r.grade}<br><span style="font-size:20px">${CHECK_TEXT[r.grade]}</span>`), 3);
   ctx.emit('modeEnd', { mode: 'landing', section: sectionHtml(r, best, better ? prev : best), result: { ...r, best, record: better, prevBest: prev } });
 }
 
@@ -99,13 +100,13 @@ function drawHud(hx, w, h) {
 }
 function missionText() {
   const P = ctx.plane;
-  if (S.done && S.result) return `Landeprüfung · Note ${S.result.grade}`;
+  if (S.done && S.result) return L(`Landing check · grade ${S.result.grade}`, `Landeprüfung · Note ${S.result.grade}`);
   const kmh = Math.round(P.speed * 3.6);
-  return `Landeprüfung · Piste 26 · ${Number.isFinite(S.d) && S.d > 0 ? (S.d / 1000).toFixed(1).replace('.', ',') + ' km · ' : ''}${kmh} km/h`;
+  return L(`Landing check · Runway 26 · ${Number.isFinite(S.d) && S.d > 0 ? (S.d / 1000).toFixed(1) + ' km · ' : ''}${kmh} km/h`, `Landeprüfung · Piste 26 · ${Number.isFinite(S.d) && S.d > 0 ? (S.d / 1000).toFixed(1).replace('.', ',') + ' km · ' : ''}${kmh} km/h`);
 }
 export function briefing() {
   const best = save.get('records.landingBest', null);
-  return `Landeprüfung: Anflug Piste 26<br><span style="font-size:20px">Fahrwerk raus (G) · PAPI 3,5° · ${CHECK.vApp} km/h · aufsetzen nach der Schwelle, auf der Piste anhalten (B)${best ? ` · Bestnote ${best.grade}` : ''}</span>`;
+  return L(`Landing check: approach runway 26<br><span style="font-size:20px">Gear down (G) · PAPI 3.5° · ${CHECK.vApp} km/h · touch down past the threshold, stop on the runway (B)${best ? ` · best grade ${best.grade}` : ''}</span>`, `Landeprüfung: Anflug Piste 26<br><span style="font-size:20px">Fahrwerk raus (G) · PAPI 3,5° · ${CHECK.vApp} km/h · aufsetzen nach der Schwelle, auf der Piste anhalten (B)${best ? ` · Bestnote ${best.grade}` : ''}</span>`);
 }
 
 export function init() {
@@ -115,7 +116,7 @@ export function init() {
   ctx.resetHooks.push(mode => {
     clear(); S.active = mode === 'landing';
     setWind(S.active && ctx.game.difficulty === 'hard');
-    if (S.active) setTimeout(() => { if (ctx.game.mode === 'landing') ctx.radioCaption = { text: 'Tower: Edelweiss 1, Piste 26, Wind ' + windText() + ', frei zur Landung.', kind: 'tower', at: performance.now() }; }, 3500);
+    if (S.active) setTimeout(() => { if (ctx.game.mode === 'landing') ctx.radioCaption = { text: L('Tower: Edelweiss 1, runway 26, wind ' + windText() + ', cleared to land.', 'Tower: Edelweiss 1, Piste 26, Wind ' + windText() + ', frei zur Landung.'), kind: 'tower', at: performance.now() }; }, 3500);
   });
   ctx.hudHooks.push(drawHud);
   ctx.on('touchdown', d => {
@@ -129,10 +130,10 @@ export function init() {
   ctx.on('crash', () => { if (ctx.game.mode === 'landing') { clear(); } });   // main.js respawns: a new approach
 }
 function windText() {
-  const w = ctx.wind; if (!w) return 'ruhig';
-  const sp = Math.hypot(w.x, w.z); if (sp < 1) return 'ruhig';
+  const w = ctx.wind; if (!w) return L('calm', 'ruhig');
+  const sp = Math.hypot(w.x, w.z); if (sp < 1) return L('calm', 'ruhig');
   const from = (Math.atan2(-w.x, w.z) / DEG + 360) % 360;
-  return `${String(Math.round(from / 10) * 10 || 360).padStart(3, '0')} Grad, ${Math.round(sp * 1.944)} Knoten`;
+  return `${String(Math.round(from / 10) * 10 || 360).padStart(3, '0')} ${L('degrees', 'Grad')}, ${Math.round(sp * 1.944)} ${L('knots', 'Knoten')}`;
 }
 export function update(dt) {
   const g = ctx.game;

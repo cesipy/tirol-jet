@@ -26,6 +26,7 @@
 import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { FAEB, nextMode, shockRadius, shockArrival, shockEffect, faebCatches } from './faeb.js';
+import { L } from './i18n.js';
 
 const V3 = THREE.Vector3;
 // ---- tuning
@@ -527,7 +528,7 @@ function drop() {
   const fae = mode === 'FAEB';
   if (fae ? faebStock <= 0 : stock <= 0) {
     ctx.audio.tone(300, 300, 0.06, 0.05, 'square');
-    if (fae) ctx.showMsg('FAEB: keine mehr an Bord – Nachladen nur in Innsbruck (LOWI)', 2);
+    if (fae) ctx.showMsg(L('FAEB: none left on board – reload only at Innsbruck (LOWI)', 'FAEB: keine mehr an Bord – Nachladen nur in Innsbruck (LOWI)'), 2);
     return;
   }
   if (dropCd > 0) return;
@@ -703,7 +704,7 @@ function setMode(m) {
   const f = { GP: [650, 650], CLU: [900, 1200], FAEB: [420, 260] }[mode];
   ctx.audio.tone(f[0], f[1], 0.06, 0.05, 'square');
   ctx.showMsg(mode === 'CLU' ? 'Bombs: <b>CLUSTER</b> – bursts above the CCIP circle, 12–16 bomblets'
-    : mode === 'FAEB' ? `Bombs: <b>FAEB</b> – fuel-air bomb, ${faebStock}/${FAEB.max} · Wirkradius ${FAEB.killR} m · Abstand halten (${FAEB.dangerR} m)`
+    : mode === 'FAEB' ? L(`Bombs: <b>FAEB</b> – fuel-air bomb, ${faebStock}/${FAEB.max} · kill radius ${FAEB.killR} m · keep clear (${FAEB.dangerR} m)`, `Bombs: <b>FAEB</b> – fuel-air bomb, ${faebStock}/${FAEB.max} · Wirkradius ${FAEB.killR} m · Abstand halten (${FAEB.dangerR} m)`)
       : 'Bombs: <b>GP</b> – single heavy blast', 1.8);
 }
 
@@ -855,9 +856,9 @@ function detonateFaeb(p, spd = 250) {
     if (faebCatches('heli', tg.pos.distanceTo(p), agl)) { tg.hit('faeb', 999); if (!tg.alive) kills++; }
   }
   faebState.hits = kills;
-  const txt = kills ? `FAEB — Volltreffer · ${kills} Ziel${kills > 1 ? 'e' : ''} vernichtet` : 'FAEB — Detonation, kein Ziel im Wirkradius';
+  const txt = kills ? L(`FAEB — Direct hit · ${kills} target${kills > 1 ? 's' : ''} destroyed`, `FAEB — Volltreffer · ${kills} Ziel${kills > 1 ? 'e' : ''} vernichtet`) : L('FAEB — Detonation, no target within the kill radius', 'FAEB — Detonation, kein Ziel im Wirkradius');
   ctx.radioCaption = { text: txt, kind: 'tower', at: performance.now() };
-  if (kills) ctx.combat?.addFeed?.(`FAEB — VOLLTREFFER · ${kills}`);
+  if (kills) ctx.combat?.addFeed?.(L(`FAEB — DIRECT HIT · ${kills}`, `FAEB — VOLLTREFFER · ${kills}`));
   // shock front on the jet: tracked per frame in updateFaeb()
   const e = faebEvents.length >= 4 ? faebEvents.shift() : { p: new V3() };
   e.p.copy(p); e.t = 0; e.hit = false; e.passed = false; e.d = ctx.plane.pos.distanceTo(p); e.kills = kills;

@@ -25,6 +25,7 @@
 // Keys: Digit1 smoke on/off, Digit2 drop a flare; both ignored in photo mode (1-4 = camera presets), in the menu / paused.
 // HUD: 'SMK' when the smoke is on and the flare stock 'ILL n' under the altitude tape (hidden with H).
 import { ctx, THREE } from './ctx.js';
+import { L } from './i18n.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
 
 const V3 = THREE.Vector3;
@@ -106,8 +107,8 @@ const smoke = {
     smoke.on = v;
     for (const e of emitters) e.has = false;
     if (quiet) return;
-    ctx.showMsg?.(v ? '<span style="font-size:22px">Rauch AN · <b style="color:#ED2939">Rot</b>-Weiß-<b style="color:#ED2939">Rot</b></span>'
-      : '<span style="font-size:22px">Rauch AUS · smoke off</span>', 1.6);
+    ctx.showMsg?.(v ? L('<span style="font-size:22px">Smoke ON · <b style="color:#ED2939">Red</b>-White-<b style="color:#ED2939">Red</b></span>', '<span style="font-size:22px">Rauch AN · <b style="color:#ED2939">Rot</b>-Weiß-<b style="color:#ED2939">Rot</b></span>')
+      : L('<span style="font-size:22px">Smoke OFF</span>', '<span style="font-size:22px">Rauch AUS · smoke off</span>'), 1.6);
     try { ctx.audio?.burst?.(v ? 0.7 : 0.25, v ? 3200 : 1800, 'highpass', v ? 0.07 : 0.04); } catch (err) { /* no audio */ }
   },
 };
@@ -128,7 +129,7 @@ export function onKey(code, e) {
 
 export function drop() {
   if (!gameRunning() || !planeReady()) return false;
-  if (launcher.stock <= 0) { ctx.showMsg?.('Keine Leuchtkörper mehr · no illum flares left', 1.4); return false; }
+  if (launcher.stock <= 0) { ctx.showMsg?.(L('No illumination flares left', 'Keine Leuchtkörper mehr · no illum flares left'), 1.4); return false; }
   if (!launcher.tryDrop(simT)) return false;
   spawnFlare(ctx.plane);
   try { ctx.audio?.burst?.(0.09, 700, 'bandpass', 0.16); } catch (err) { /* no audio */ }

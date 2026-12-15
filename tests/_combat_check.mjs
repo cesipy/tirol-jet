@@ -12,7 +12,7 @@ try {
   const errors = [];
   page.on('pageerror', e => errors.push('pageerror: ' + String(e.stack || e).split('\n').slice(0, 3).join(' | ')));
   page.on('console', m => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push('console: ' + m.text().slice(0, 300)); });
-  await page.goto('http://127.0.0.1:8766/?q=low', { waitUntil: 'load', timeout: 180000 });
+  await page.goto('http://127.0.0.1:8766/?q=low&lang=de', { waitUntil: 'load', timeout: 180000 });
   await page.waitForFunction(() => window.__tj && !document.getElementById('loading') && window.__tj.combat, { timeout: 120000, polling: 250 });
   const frames = n => page.evaluate(n => new Promise(r => { let k = 0; const f = () => (++k >= n ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
   const sleep = ms => new Promise(r => setTimeout(r, ms));

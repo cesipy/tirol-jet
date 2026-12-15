@@ -177,7 +177,7 @@ test('race medals + unlock rules', () => {
   assert.ok(P.earnedUnlocks({ xp: 13000 }).includes('gold'), 'Hauptmann');
   assert.ok(P.earnedUnlocks({ xp: 0, raceMedal: 'gold' }).includes('gold'), 'gold race time');
   assert.ok(!P.earnedUnlocks({ xp: 0, raceMedal: 'silver' }).includes('gold'));
-  assert.match(P.unlockText('gold'), /Hauptmann.*Gold/);
+  assert.match(P.unlockText('gold'), new RegExp(`${P.rankName('Hauptmann')}.*Gold`));   // (rank display name per language: Captain / Hauptmann)
   assert.equal(P.unlockText('adler'), '', 'most liveries are free');
 });
 

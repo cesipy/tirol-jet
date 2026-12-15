@@ -238,7 +238,7 @@ test('combat wingman: hit(\'wingman\') kills count for the wave, half score, ROT
   assert.equal(C.S.score - s0, 150, 'half of the 300 points');
   assert.equal(C.S.kills.fighter, 0); assert.equal(C.S.wingKills, 1);
   assert.equal(C.cam.on, false, 'no kill cam for the wingman');
-  assert.match(cmbFeed(), /ROTTE/);
+  assert.match(cmbFeed(), /ROTTE|FALKE 2/);
   assert.ok(!C.enemyAir().includes(f.target));
   // the player's own missile kill: full points + kill cam
   const g = C.spawnFighter(1, null);

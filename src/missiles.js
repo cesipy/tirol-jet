@@ -1283,7 +1283,7 @@ function drawHud(hx, w, h) {
       } else {
         brackets(hx, s.x, s.y, r, Math.max(5, r * 0.45)); stroke2(hx, col, 2.2);
         hx.font = `700 13px ${HS.font}`;
-        text2(hx, `${KIND_NAME[tg.kind] || String(tg.name || tg.kind).toUpperCase()} ${(d / 1000).toFixed(1)} KM`, s.x, s.y - r - 8, col);
+        text2(hx, `${KIND_NAME[tg.kind] || String(tg.label || tg.name || tg.kind).toUpperCase()} ${(d / 1000).toFixed(1)} KM`, s.x, s.y - r - 8, col);
         if (lock.vis) {   // locking: diamond rotates and shrinks onto the target
           const p = Math.min(1, lock.t / LOCK_TIME), rr = 70 + (r * 1.25 - 70) * p;
           hx.save(); hx.translate(s.x, s.y); hx.rotate(p * Math.PI * 1.5);
@@ -1351,7 +1351,7 @@ function drawHud(hx, w, h) {
       const d = t.pos.distanceTo(plane.pos);
       hx.textAlign = 'left';
       if (sel) text2(hx, '▶', x0, y, col);
-      text2(hx, `${k + 1} ${KIND_NAME[t.kind] || String(t.name || t.kind).toUpperCase()}`, x0 + 12, y, col);
+      text2(hx, `${k + 1} ${KIND_NAME[t.kind] || String(t.label || t.name || t.kind).toUpperCase()}`, x0 + 12, y, col);
       hx.textAlign = 'right';
       text2(hx, `${(d / 1000).toFixed(1)} KM`, x0 + bw - 28, y, col);
       if (sel && lock.locked) text2(hx, '◆', x0 + bw - 12, y, col);

@@ -8,9 +8,10 @@
 // Level choice persists in localStorage 'tiroljet_quality' (only once the player picked one; otherwise auto-detect).
 import { ctx } from './ctx.js';
 import { save } from './save.js';
+import { L } from './i18n.js';
 
 export const LEVELS = ['low', 'medium', 'high', 'ultra'];
-const LABEL = { low: 'Niedrig', medium: 'Mittel', high: 'Hoch', ultra: 'Ultra' };
+const LABEL = { low: L('Low', 'Niedrig'), medium: L('Medium', 'Mittel'), high: L('High', 'Hoch'), ultra: 'Ultra' };
 // pixelRatio is a cap (min with devicePixelRatio). particles = budget fraction (missiles.js / bombs.js read it).
 // 'ultra' (never auto-detected, for strong desktop cards): quality.name = 'ultra' but quality.level stays 'high', so every
 // module's low / medium / high table keeps working; modules with an extra ultra step read quality.name (photostream.js rings,
@@ -346,8 +347,8 @@ function setQuality(level, { save: store = true, msg = true } = {}) {
   syncMenu();
   if (msg) {
     const reload = RELOAD_KEYS.some(k => prev[k] !== quality[k]);
-    ctx.showMsg?.(`Grafik: <b>${quality.label}</b> · ${quality.pixelRatio.toFixed(2)}× · Bloom ${quality.bloom ? 'an' : 'aus'}` +
-      (reload ? '<br><small>Bäume, Gebäude, Fotos &amp; Kantenglättung: nach Neuladen (⌘R)</small>' : ''), 2.6);
+    ctx.showMsg?.(L(`Graphics: <b>${quality.label}</b> · ${quality.pixelRatio.toFixed(2)}× · Bloom ${quality.bloom ? 'on' : 'off'}`, `Grafik: <b>${quality.label}</b> · ${quality.pixelRatio.toFixed(2)}× · Bloom ${quality.bloom ? 'an' : 'aus'}`) +
+      (reload ? L('<br><small>Trees, buildings, photos &amp; anti-aliasing: after a reload (⌘R)</small>', '<br><small>Bäume, Gebäude, Fotos &amp; Kantenglättung: nach Neuladen (⌘R)</small>') : ''), 2.6);
   }
   if (overlay) drawOverlay();
 }
@@ -368,7 +369,7 @@ function hookMenu() {
     // keep arrow keys / letters inside the select from reaching the game
     menuEl.addEventListener('keydown', e => e.stopPropagation());
   } else menuEl.addEventListener('click', e => { const b = e.target.closest('[data-level]'); if (b) setQuality(b.dataset.level); });
-  menuEl.title = `GPU: ${gpu || 'unbekannt'} · auto: ${detectLevel(gpu)}`;
+  menuEl.title = `GPU: ${gpu || L('unknown', 'unbekannt')} · auto: ${detectLevel(gpu)}`;
   // settings sheet: the graphics card the browser gave the game. Linux laptops / desktops with an Intel or AMD iGPU next to an
   // NVIDIA card: Chrome and Firefox ignore powerPreference there and render on the iGPU unless started with PRIME offload (README).
   const info = document.getElementById('gpuInfo');
@@ -376,8 +377,8 @@ function hookMenu() {
     const m = gpu.match(/^ANGLE \(([^,]*),\s*([^,]*)/), name = (m ? m[2] : gpu).replace(/\s*(Direct3D|OpenGL|\(0x|\/PCIe).*$/i, '').trim();
     const soft = /swiftshader|llvmpipe|lavapipe|softpipe|software|basic render/i.test(gpu);
     const linuxIgpu = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent) && !soft && !/nvidia|geforce|quadro|rtx|gtx/i.test(gpu);
-    info.textContent = !gpu ? 'Grafikkarte: unbekannt' : soft ? `Software-Renderer (${name}) – Hardwarebeschleunigung im Browser einschalten`
-      : `Grafikkarte: ${name}` + (linuxIgpu ? ' · NVIDIA-Karte eingebaut? Siehe README' : '');
+    info.textContent = !gpu ? L('Graphics card: unknown', 'Grafikkarte: unbekannt') : soft ? L(`Software renderer (${name}) – turn on hardware acceleration in the browser`, `Software-Renderer (${name}) – Hardwarebeschleunigung im Browser einschalten`)
+      : L(`Graphics card: ${name}`, `Grafikkarte: ${name}`) + (linuxIgpu ? L(' · NVIDIA card installed? See README', ' · NVIDIA-Karte eingebaut? Siehe README') : '');
     info.title = gpu;
   }
   syncMenu();

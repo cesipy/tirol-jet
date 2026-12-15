@@ -162,8 +162,8 @@ test('bombs.js: FAEB detonation - kills inside 1.3 km only, by: faeb, crater ~50
   const bi = ev.find(e => e[0] === 'bombImpact'); assert.ok(bi && bi[1].faeb === true);
   const opt = calls.find(c => c.kind); assert.equal(opt.kind, 'faeb'); assert.equal(opt.sound, false); assert.equal(opt.energy, FA.FAEB.energy);
   assert.ok(calls.some(c => c.dmg === FA.FAEB.scorchR), 'damage.js burn area');
-  assert.ok(calls.some(c => /FAEB — VOLLTREFFER/.test(c.feed || '')), 'kill feed line');
-  assert.match(ctx.radioCaption.text, /FAEB — Volltreffer/);
+  assert.ok(calls.some(c => /FAEB — (VOLLTREFFER|DIRECT HIT)/.test(c.feed || '')), 'kill feed line');
+  assert.match(ctx.radioCaption.text, /FAEB — (Volltreffer|Direct hit)/);
   const snd = sounds.find(s => s.kind === 'faeb');
   const dCam = ctx.camera.position.distanceTo(P);
   assert.ok(snd && Math.abs(snd.opt.delay - FA.shockArrival(dCam)) < 1e-9, 'thunderclap timed with the shock front');

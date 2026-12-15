@@ -13,6 +13,7 @@ import { LIVERIES, CUSTOM_PATTERNS, setLivery, getLivery, resolveLivery, liveryP
 import { makeSkyMaterial, setTimeOfDay, timeOfDay } from './sky.js';
 import { UNLOCKS, rankIndex, XP_PER_RANK } from './progress.js';
 import { save } from './save.js';
+import { L } from './i18n.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
@@ -230,8 +231,9 @@ const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;'
 function missingXp(id) {
   const u = UNLOCKS[id]; if (!u?.rank) return '';
   const left = rankIndex(u.rank) * XP_PER_RANK - (+save.get('xp', 0) || 0);
-  return left > 0 ? `<small class="xp">noch ${left.toLocaleString('de-AT')} XP</small>` : '';
+  return left > 0 ? L(`<small class="xp">${left.toLocaleString('en-US')} XP to go</small>`, `<small class="xp">noch ${left.toLocaleString('de-AT')} XP</small>`) : '';
 }
+const LOCKED = L('Locked', 'Gesperrt'), NOT_YET = L('not unlocked yet', 'noch nicht freigeschaltet');   // (L is a livery inside fillGrid)
 const swatchOf = L => (L.custom ? [L.a, L.b] : [L.top, L.bot, ...(L.colors || [])]).slice(0, 4);
 
 function buildUI() {
@@ -239,18 +241,18 @@ function buildUI() {
   if (!style) { style = document.createElement('style'); style.id = 'hangar-style'; style.textContent = CSS; document.head.appendChild(style); }
   const el = document.createElement('div'); el.id = 'hangar';
   el.innerHTML = `<div class="hg-stage"></div><div class="hg-frame"></div>
-    <div class="hg-head"><div class="hg-kicker">Fliegerhorst Innsbruck · LOWI</div><h2>Hangar<span>.</span></h2><div class="hg-cur"></div></div>
-    <aside class="hg-panel" aria-label="Lackierung">
-      <h3>Lackierung <small>${LIVERIES.length} Schemata</small></h3>
+    <div class="hg-head"><div class="hg-kicker">${L('Innsbruck air base · LOWI', 'Fliegerhorst Innsbruck · LOWI')}</div><h2>Hangar<span>.</span></h2><div class="hg-cur"></div></div>
+    <aside class="hg-panel" aria-label="${L('Livery', 'Lackierung')}">
+      <h3>${L('Livery', 'Lackierung')} <small>${LIVERIES.length} ${L('schemes', 'Schemata')}</small></h3>
       <div class="hg-grid"></div>
       <div class="hg-custom" hidden>
-        <label for="hgA">Grund</label><div class="row"><input type="color" id="hgA"><span class="v"></span></div>
-        <label for="hgB">Akzent</label><div class="row"><input type="color" id="hgB"><span class="v"></span></div>
-        <label for="hgP">Muster</label><select id="hgP">${CUSTOM_PATTERNS.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select>
+        <label for="hgA">${L('Base', 'Grund')}</label><div class="row"><input type="color" id="hgA"><span class="v"></span></div>
+        <label for="hgB">${L('Accent', 'Akzent')}</label><div class="row"><input type="color" id="hgB"><span class="v"></span></div>
+        <label for="hgP">${L('Pattern', 'Muster')}</label><select id="hgP">${CUSTOM_PATTERNS.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select>
       </div>
-      <button class="hg-done" type="button">Fertig<kbd>Esc</kbd></button>
+      <button class="hg-done" type="button">${L('Done', 'Fertig')}<kbd>Esc</kbd></button>
     </aside>
-    <div class="hg-hint">Ziehen: drehen · Mausrad: zoomen</div><div class="hg-toast"></div>`;
+    <div class="hg-hint">${L('Drag: rotate · Mouse wheel: zoom', 'Ziehen: drehen · Mausrad: zoomen')}</div><div class="hg-toast"></div>`;
   document.body.appendChild(el);
   const grid = el.querySelector('.hg-grid'), cur = el.querySelector('.hg-cur'), custom = el.querySelector('.hg-custom'), toast = el.querySelector('.hg-toast');
   const inA = el.querySelector('#hgA'), inB = el.querySelector('#hgB'), inP = el.querySelector('#hgP');
@@ -274,9 +276,9 @@ function buildUI() {
       const nm = document.createElement('div'); nm.className = 'nm';
       nm.innerHTML = `<span>${esc(L0.name)}</span><span class="sw">${swatchOf(L).map(c => `<i style="background:${c}"></i>`).join('')}</span>`;
       b.appendChild(nm);
-      if (locked) { const lk = document.createElement('div'); lk.className = 'lk'; lk.innerHTML = `${LOCK_SVG}<span>${esc(L0.lock || 'Gesperrt')}</span>${missingXp(L0.id)}`; b.appendChild(lk); b.title = `Gesperrt: ${L0.lock || ''}`; }
+      if (locked) { const lk = document.createElement('div'); lk.className = 'lk'; lk.innerHTML = `${LOCK_SVG}<span>${esc(L0.lock || LOCKED)}</span>${missingXp(L0.id)}`; b.appendChild(lk); b.title = `${LOCKED}: ${L0.lock || ''}`; }
       b.onclick = () => {
-        if (!liveryUnlocked(L0.id)) { say(`Gesperrt · ${L0.lock || 'noch nicht freigeschaltet'}`); return; }
+        if (!liveryUnlocked(L0.id)) { say(`${LOCKED} · ${L0.lock || NOT_YET}`); return; }
         pick(L0.id);
       };
       grid.appendChild(b); cards.set(L0.id, b);

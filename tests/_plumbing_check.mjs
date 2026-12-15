@@ -23,7 +23,7 @@ try {
       tiroljet_invert: '0', tiroljet_sound: '1', tiroljet_difficulty: 'easy', tiroljet_killcam: '0', tiroljet_quality: 'low', tiroljet_weather: 'clear', tiroljet_gputip: '0' };
     for (const [k, v] of Object.entries(L)) localStorage.setItem(k, v);
   });
-  await page.goto('http://127.0.0.1:8766/?noautopause', { waitUntil: 'load', timeout: 180000 });
+  await page.goto('http://127.0.0.1:8766/?noautopause&lang=de', { waitUntil: 'load', timeout: 180000 });
   await page.waitForFunction(() => window.__tj && !document.getElementById('loading') && window.__tj.ui && window.__tj.logbook, { timeout: 120000, polling: 250 });
   const frames = n => page.evaluate(n => new Promise(r => { let k = 0; const f = () => (++k >= n ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
   const S = (p, d) => page.evaluate((p, d) => window.__tj.save.get(p, d), p, d);

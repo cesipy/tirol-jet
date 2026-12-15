@@ -74,6 +74,7 @@
 // Unit tests: export _test (internals) and searchlightSees(origin, dir, target, los) (pure lock rule).
 import { ctx, THREE, DEG } from './ctx.js';
 import { save } from './save.js';
+import { L, de } from './i18n.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { faebCatches } from './faeb.js';
 
@@ -96,13 +97,15 @@ const PTS = { fighter: 300, ace: 600, bomber: 800, heli: 200, vehicle: 100, aa: 
 const NAME = { fighter: 'BANDIT', ace: 'ASS', bomber: 'BOMBER', heli: 'HELI', vehicle: 'PANZER', aa: 'FLAK', sam: 'SAM', radar: 'RADAR', train: 'WAGEN' };
 const RADIUS = { fighter: 9, ace: 9, bomber: 17, heli: 8, vehicle: 5, aa: 5, sam: 6, radar: 8, train: 9 };
 const RWR_KIND = { fighter: 'fighter', ace: 'fighter', bomber: 'bomber', heli: 'heli', vehicle: 'vehicle', aa: 'aa', sam: 'sam', radar: 'sam', train: 'vehicle' };
-const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB', faeb: 'FAEB', wingman: 'ROTTE' };
+const SRC = { gun: 'GUN', missile: 'MSL', bomb: 'BMB', faeb: 'FAEB', wingman: L('FALKE 2', 'ROTTE') };
+const NAME_EN = { ASS: 'ACE', PANZER: 'TANK', WAGEN: 'CAR', LOK: 'LOCO', PANZERWAGEN: 'ARMOURED CAR', 'GÜTERWAGEN': 'FREIGHT CAR', RADARWAGEN: 'RADAR CAR', FLAKWAGEN: 'FLAK CAR', 'SAM-WAGEN': 'SAM CAR' };
+const showName = n => de ? n : NAME_EN[n] || n;   // display name of a unit (u.name stays German: identifier)
 const WING_SHARE = 0.5;                                      // score share of a wingman kill
 const JET = k => k === 'fighter' || k === 'ace';
 const AIR_KIND = { fighter: true, ace: true, bomber: true, heli: true };
 const GROUND_KIND = { vehicle: true, aa: true, sam: true, radar: true, train: true };
 const NIGHT_ON = 0.5, NIGHT_VIS_R = 1200, REVEAL_T = 3, HELI_LOW = 250;   // night rule (see header)
-const HIDDEN_HINT = 'versteckt – Leuchtfallschirm (2) werfen';
+const HIDDEN_HINT = L('hidden – drop an illumination flare (2)', 'versteckt – Leuchtfallschirm (2) werfen');
 const TURRET_R = 1500, BOMBER_V = 140;
 const LIVES = 3, COMBO_T = 8, BREATHER = 10, SAFE_R = 2000, GRACE = 12;
 const KILLCAM_T = 1.2, KILLCAM_SCALE = 0.3, KILLCAM_AGL = 150;
@@ -113,7 +116,7 @@ const ROUTES = {
   gleirsch: { name: 'Gleirschtal', convoy: true, pts: [-11318,-10670,-11186,-10837,-10981,-10899,-10773,-10963,-10592,-11054,-10384,-11067,-10203,-11178,-9995,-11188,-9788,-11205,-9581,-11203,-9373,-11140,-9166,-11110,-8958,-11107,-8777,-11015,-8569,-10964,-8362,-10938,-8155,-10879,-7947,-10877,-7740,-10850,-7532,-10800,-7325,-10714,-7117,-10682,-6910,-10644,-6703,-10644,-6495,-10644,-6288,-10644,-6080,-10672,-5873,-10721,-5665,-10792,-5458,-10791,-5251,-10811,-5043,-10748,-4836,-10747,-4628,-10741,-4421,-10659,-4239,-10558,-4032,-10503,-3824,-10464,-3617,-10456,-3410,-10406,-3228,-10278,-3050,-10184,-2915,-9995,-2763,-9841,-2634,-9660] },
   halltal: { name: 'Halltal', convoy: false, pts: [-1102,-6547,-947,-6702,-784,-6706,-583,-6681,-383,-6735,-168,-6745,-237,-6596,-353,-6500,-506,-6382,-686,-6337,-688,-6144,-551,-5999,-350,-5982,-143,-6013,65,-6005,272,-5981,465,-5912,655,-5865,833,-5762] },
   lizum: { name: 'Wattener Lizum', convoy: true, pts: [13433,10436,13366,10229,13335,10021,13419,9835,13570,9684,13470,9524,13357,9347,13308,9140,13195,8958,13168,8751,13133,8543,13080,8336,12951,8175,12826,7999,12726,7817,12692,7610,12663,7403,12615,7195,12622,6988,12513,6806,12459,6599,12459,6391,12459,6184,12405,5977,12295,5795,12278,5588,12306,5380,12414,5199,12483,4991,12485,4913] },
-  wipptal: { name: 'Wipptal-Zufahrt', convoy: true, pts: [-1543,9850,-1724,9985,-1921,10085,-2114,10196,-2310,10293,-2502,10333,-2710,10272,-2843,10099,-2946,9918,-3032,9710,-3139,9529,-3280,9347,-3407,9189,-3438,9013,-3615,8880,-3733,8699,-3826,8518,-3912,8336,-3980,8129,-4030,7921,-4032,7714] },
+  wipptal: { name: L('Wipptal access road', 'Wipptal-Zufahrt'), convoy: true, pts: [-1543,9850,-1724,9985,-1921,10085,-2114,10196,-2310,10293,-2502,10333,-2710,10272,-2843,10099,-2946,9918,-3032,9710,-3139,9529,-3280,9347,-3407,9189,-3438,9013,-3615,8880,-3733,8699,-3826,8518,-3912,8336,-3980,8129,-4030,7921,-4032,7714] },
 };
 // boss sites: open, low-relief spots in remote valleys (same spots bombs.js validated for its free-mode sites)
 const BOSS_SITES = [
@@ -124,8 +127,8 @@ const BOSS_SITES = [
 // bomber legs: entry (map edge) -> remote drop point (valley sites above, never a town) -> exit (map edge); world x/z metres
 const BOMBER_LEGS = [
   { name: 'Karwendel', site: 'Wattener Lizum', pts: [[-12500, -11300], [10159, 9693], [14600, 11600]] },
-  { name: 'Unterinntal', site: 'Halltal', pts: [[14600, -11000], [-104, -6012], [-15600, -3500]] },
-  { name: 'Stubaier Alpen', site: 'Gleirschtal', pts: [[-15000, 9500], [-8702, -11018], [-13500, -12300]] },
+  { name: L('Lower Inn valley', 'Unterinntal'), site: 'Halltal', pts: [[14600, -11000], [-104, -6012], [-15600, -3500]] },
+  { name: L('Stubai Alps', 'Stubaier Alpen'), site: 'Gleirschtal', pts: [[-15000, 9500], [-8702, -11018], [-13500, -12300]] },
 ];
 // Armoured train: the real Unterinntalbahn (OSM railway=rail usage=main, tools/build_rail.py), the remote stretch east of
 // Fritzens: from x 16.9 km (the east edge of the original 5 x 4 tile map; since the 2026-12 extension the map reaches x 23 km,
@@ -412,7 +415,7 @@ function makeUnit(kind, variant = '') {
     u.dish = new THREE.Group(); u.dish.position.y = 12.8; P.add(u.dish); u.meshes.push(mesh(G.rDish, M.white, u.dish));
   }
   if (variant) u.name = VNAME[variant] || (variant === 'car' ? (kind === 'aa' ? 'FLAKWAGEN' : 'SAM-WAGEN') : NAME[kind]);
-  u.target = { pos: u.pos, vel: u.vel, radius: variant === 'loco' ? 10 : RADIUS[kind], alive: false, kind, combat: true, name: u.name, hit: (src, dmg) => damage(u, src, dmg) };
+  u.target = { pos: u.pos, vel: u.vel, radius: variant === 'loco' ? 10 : RADIUS[kind], alive: false, kind, combat: true, name: u.name, label: showName(u.name), hit: (src, dmg) => damage(u, src, dmg) };
   u.rwrId = 'combat_' + kind + units.length;
   u.rwr = { pos: u.pos, vel: u.vel, kind: RWR_KIND[kind] || kind, state: 'search', guns: false };
   units.push(u); (pool[poolKey(kind, variant)] ||= []).push(u);
@@ -672,7 +675,7 @@ function escortsEngage(b, free) {
     if (e.alive && e.ai === AI_CAP) setAi(e, AI_ENG);
   }
 }
-const unitName = u => u.name || NAME[u.kind];
+const unitName = u => showName(u.name || NAME[u.kind]);
 function kill(u, src) {
   u.alive = false; u.target.alive = false; rwr(u, false);
   const wing = src === 'wingman', base = u.variant === 'loco' ? PTS_LOCO : PTS[u.kind];
@@ -699,10 +702,10 @@ function kill(u, src) {
     u.spin = (big ? rnd(0.25, 0.55) : rnd(2, 4.5)) * (Math.random() < 0.5 ? -1 : 1); u.secT = rnd(0.6, 1.5);
     boom(u.pos, big ? 1.6 : JET(u.kind) ? 1.3 : 1.0);
     if (u.glow) u.glow.visible = false;
-    if (wing) sayRadio('EDELWEISS 2: Splash — Abschuss für die Rotte!');
-    else if (u.kind === 'fighter') sayRadio(Math.random() < 0.5 ? 'EDELWEISS 1: Splash one!' : 'ALPENSCHILD: Treffer bestätigt — Bandit brennt.');
-    else if (u.kind === 'ace') sayRadio('ALPENSCHILD: Das Ass ist unten — starker Flug, Edelweiss 1!');
-    else if (big) sayRadio('ALPENSCHILD: Bomber brennt und stürzt ab — Abschuss bestätigt!');
+    if (wing) sayRadio(L('EDELWEISS 2: Splash — one for the flight!', 'EDELWEISS 2: Splash — Abschuss für die Rotte!'));
+    else if (u.kind === 'fighter') sayRadio(Math.random() < 0.5 ? 'EDELWEISS 1: Splash one!' : L('ALPENSCHILD: Hit confirmed — bandit is burning.', 'ALPENSCHILD: Treffer bestätigt — Bandit brennt.'));
+    else if (u.kind === 'ace') sayRadio(L('ALPENSCHILD: The ace is down — great flying, Edelweiss 1!', 'ALPENSCHILD: Das Ass ist unten — starker Flug, Edelweiss 1!'));
+    else if (big) sayRadio(L('ALPENSCHILD: Bomber burning and going down — kill confirmed!', 'ALPENSCHILD: Bomber brennt und stürzt ab — Abschuss bestätigt!'));
     if (big) escortsEngage(u, true);
     if (src === 'missile') startKillCam(u);
   } else {
@@ -711,17 +714,17 @@ function kill(u, src) {
     u.g.rotation.z += rnd(-0.08, 0.08); u.wreckT = 40;
     if (u.train) { u.derail = rnd(0.5, 1) * (Math.random() < 0.5 ? -1 : 1); u.train.alert = true; }
     if (u.convoy) { u.convoy.haltT = 6; u.convoy.alert = true; }
-    if (u.kind === 'radar') sayRadio('ALPENSCHILD: Radar zerstört — die SAMs sind blind.');
-    if (u.variant === 'radar') sayRadio('ALPENSCHILD: Radarwagen zerstört — die SAM-Wagen sind blind.');
-    if (u.variant === 'loco') { sayRadio('ALPENSCHILD: Lok getroffen — der Zug bleibt liegen! Rest ausschalten.'); addFeed('PANZERZUG GESTOPPT'); }
+    if (u.kind === 'radar') sayRadio(L('ALPENSCHILD: Radar destroyed — the SAMs are blind.', 'ALPENSCHILD: Radar zerstört — die SAMs sind blind.'));
+    if (u.variant === 'radar') sayRadio(L('ALPENSCHILD: Radar car destroyed — the SAM cars are blind.', 'ALPENSCHILD: Radarwagen zerstört — die SAM-Wagen sind blind.'));
+    if (u.variant === 'loco') { sayRadio(L('ALPENSCHILD: Loco hit — the train is stranded! Take out the rest.', 'ALPENSCHILD: Lok getroffen — der Zug bleibt liegen! Rest ausschalten.')); addFeed(L('ARMOURED TRAIN STOPPED', 'PANZERZUG GESTOPPT')); }
   }
   // boss complex destroyed?
   if (S.bossAlive && u.boss && !u.train) {
     let left = 0; for (const x of units) if (x.active && x.alive && x.boss && !x.train) left++;
     if (!left) {
       S.bossAlive = false; S.score += 1000;
-      addFeed(`STELLUNG ${S.bossName.toUpperCase()} · +1000`);
-      ctx.showMsg(poster('Stellung zerstört', `${S.bossName} · +1000`), 3);
+      addFeed(L(`SITE ${S.bossName.toUpperCase()} · +1000`, `STELLUNG ${S.bossName.toUpperCase()} · +1000`));
+      ctx.showMsg(poster(L('Site destroyed', 'Stellung zerstört'), `${S.bossName} · +1000`), 3);
     }
   }
 }
@@ -852,7 +855,7 @@ function fighterStep(u, dt) {
   const safe = runwayDist(P.pos) < SAFE_R * 1.5;
   if (!pOk || safe) { if (u.ai !== AI_CAP) setAi(u, AI_CAP); }
   else switch (u.ai) {
-    case AI_CAP: if (!escortHold(u, distP)) { setAi(u, AI_ENG); if (u.escort && !S.saidEscort) { S.saidEscort = true; sayRadio('ALPENSCHILD: Begleitschutz löst sich vom Verband — Ass mit roter Nase, Vorsicht!'); } } break;
+    case AI_CAP: if (!escortHold(u, distP)) { setAi(u, AI_ENG); if (u.escort && !S.saidEscort) { S.saidEscort = true; sayRadio(L('ALPENSCHILD: Escort breaking away from the formation — red-nosed ace, watch out!', 'ALPENSCHILD: Begleitschutz löst sich vom Verband — Ass mit roter Nase, Vorsicht!')); } } break;
     case AI_ENG:
       if (threat) setAi(u, AI_DEF);
       else if (u.V < (ace ? 165 : 180) && dist > 700) setAi(u, AI_EXT);
@@ -953,7 +956,7 @@ function fighterStep(u, dt) {
     _e.copy(u.pos).addScaledVector(u.fdir, 12).addScaledVector(u.upv, -2);
     if (launchMissile(_e, u.vel)) {
       u.mslCd = (ace ? rnd(14, 22) : rnd(25, 40)) * D0.cd; addFeed(`${unitName(u)} ${u.idx} · FOX 2`);
-      sayRadio(ace ? 'ALPENSCHILD: Das Ass feuert — Rakete in der Luft, abwehren!' : 'ALPENSCHILD: Raketenstart! Bandit feuert — abwehren!');
+      sayRadio(ace ? L('ALPENSCHILD: The ace is firing — missile in the air, defend!', 'ALPENSCHILD: Das Ass feuert — Rakete in der Luft, abwehren!') : L('ALPENSCHILD: Missile launch! Bandit firing — defend!', 'ALPENSCHILD: Raketenstart! Bandit feuert — abwehren!'));
     } else u.mslCd = 6;
   }
   rwr(u, pOk && distP < 12000, u.ai === AI_ENG && !onW && dist < 6000 ? 'lock' : 'search');
@@ -1046,8 +1049,8 @@ function spawnBomber(wave, leg, slot) {
 }
 function bomberEscape(u) {
   deactivate(u); S.escaped++;
-  addFeed(`BOMBER ${u.idx} ENTKOMMEN`);
-  sayRadio('ALPENSCHILD: Ein Bomber hat den Luftraum verlassen — der war zu viel.');
+  addFeed(L(`BOMBER ${u.idx} ESCAPED`, `BOMBER ${u.idx} ENTKOMMEN`));
+  sayRadio(L('ALPENSCHILD: A bomber has left the airspace — that one got through.', 'ALPENSCHILD: Ein Bomber hat den Luftraum verlassen — der war zu viel.'));
   escortsEngage(u, true);
 }
 const dmgLevel = u => u.hp > HP.bomber * 0.65 ? 0 : u.hp > HP.bomber * 0.35 ? 1 : 2;
@@ -1059,8 +1062,8 @@ function bomberStep(u, dt) {
   const last = u.legI === u.leg.pts.length - 1;
   if (dh < 900) {
     if (u.legI === 1 && !u.dropped) {
-      u.dropped = true; addFeed(`BOMBER ${u.idx} · ABWURF ${u.leg.site.toUpperCase()}`);
-      sayRadio(`ALPENSCHILD: Bomber über ${u.leg.site} — Abwurf! Abfangen, bevor er wieder draußen ist.`);
+      u.dropped = true; addFeed(L(`BOMBER ${u.idx} · BOMBS AWAY ${u.leg.site.toUpperCase()}`, `BOMBER ${u.idx} · ABWURF ${u.leg.site.toUpperCase()}`));
+      sayRadio(L(`ALPENSCHILD: Bomber over ${u.leg.site} — bombs away! Intercept before it gets out again.`, `ALPENSCHILD: Bomber über ${u.leg.site} — Abwurf! Abfangen, bevor er wieder draußen ist.`));
     }
     if (!last) u.legI++; else { bomberEscape(u); return; }
   }
@@ -1146,7 +1149,7 @@ function bomberGuns(u, dt) {
       if (Math.random() < dt * 5) ctx.audio.at?.(u.pos, 'impact', 0.5);
     } else if (tp && t.burstCd <= 0) {
       t.burst = rnd(1.2, 2.2); t.tracerT = 0; t.burstCd = t.burst + rnd(1.4, 3) * D.cd;
-      if (!S.saidTurret && !tw) { S.saidTurret = true; sayRadio('EDELWEISS 1: Abwehrfeuer vom Bomber — Rücken- und Heckstand!'); }
+      if (!S.saidTurret && !tw) { S.saidTurret = true; sayRadio(L('EDELWEISS 1: Defensive fire from the bomber — dorsal and tail turrets!', 'EDELWEISS 1: Abwehrfeuer vom Bomber — Rücken- und Heckstand!')); }
     }
   }
 }
@@ -1333,7 +1336,7 @@ function groundStep(u, dt) {
       }
     } else if (can && u.burstCd <= 0) {
       u.burst = rnd(1.4, 2.4); u.tracerT = 0; u.burstCd = u.burst + rnd(1.5, 3.5) * D.cd;
-      if (!u.saidFlak) { u.saidFlak = true; sayRadio('EDELWEISS 1: Flak am Boden — sie schießen!'); }
+      if (!u.saidFlak) { u.saidFlak = true; sayRadio(L('EDELWEISS 1: Flak on the ground — they\'re shooting!', 'EDELWEISS 1: Flak am Boden — sie schießen!')); }
     }
   } else if (u.kind === 'sam') {
     // launches only with the radar alive; turret slews towards the player
@@ -1348,8 +1351,8 @@ function groundStep(u, dt) {
       _b.copy(u.pos); _b.y += 6;
       _c.copy(rel).normalize().multiplyScalar(60); _c.y += 50;
       if (launchMissile(_b, _c)) {
-        u.mslCd = rnd(25, 40) * D.cd; S.lastSam = S.simT; addFeed(u.train ? 'SAM-WAGEN · START' : 'SAM · START'); reveal(u, 8);
-        sayRadio(u.train ? 'ALPENSCHILD: SAM-Start vom Zug!' : 'ALPENSCHILD: SAM-Start aus der Stellung!');
+        u.mslCd = rnd(25, 40) * D.cd; S.lastSam = S.simT; addFeed(u.train ? L('SAM CAR · LAUNCH', 'SAM-WAGEN · START') : L('SAM · LAUNCH', 'SAM · START')); reveal(u, 8);
+        sayRadio(u.train ? L('ALPENSCHILD: SAM launch from the train!', 'ALPENSCHILD: SAM-Start vom Zug!') : L('ALPENSCHILD: SAM launch from the site!', 'ALPENSCHILD: SAM-Start aus der Stellung!'));
       }
       else u.mslCd = 5;
     }
@@ -1462,7 +1465,7 @@ function searchlightStep(u, dt) {
   if (sl.lock) {
     _c.copy(P.pos).addScaledVector(P.vel, 0.25).sub(o);
     yT = Math.atan2(_c.x, -_c.z); pT = Math.atan2(_c.y, Math.hypot(_c.x, _c.z)); rate = SL_TRACK;
-    if (!sl.said && !S.saidLight) { sl.said = S.saidLight = true; sayRadio('EDELWEISS 1: Scheinwerfer hat mich — die Flak schießt jetzt gezielt!'); }
+    if (!sl.said && !S.saidLight) { sl.said = S.saidLight = true; sayRadio(L('EDELWEISS 1: Searchlight has me — the flak is aiming now!', 'EDELWEISS 1: Scheinwerfer hat mich — die Flak schießt jetzt gezielt!')); }
   } else {   // search: slow sweeping figure across the sky
     yT = sl.yaw + 0.5; pT = 0.75 + 0.4 * Math.sin(sl.t * 0.31 + sl.ph); rate = 0.3;
   }
@@ -1517,9 +1520,9 @@ const trainLeft = T => Math.max(0, T.route.L - T.s);   // m to the tunnel portal
 function trainEscape(T) {
   T.escaped = true; S.waveFailed = true;
   for (const u of T.cars) if (u.active) deactivate(u);
-  addFeed('PANZERZUG ENTKOMMEN');
-  ctx.showMsg(poster('Zug entkommen', 'Welle verfehlt · kein Bonus'), 3.5);
-  sayRadio('ALPENSCHILD: Der Zug ist im Tunnel — Auftrag verfehlt. Wir machen weiter.');
+  addFeed(L('ARMOURED TRAIN ESCAPED', 'PANZERZUG ENTKOMMEN'));
+  ctx.showMsg(poster(L('Train escaped', 'Zug entkommen'), L('Wave failed · no bonus', 'Welle verfehlt · kein Bonus')), 3.5);
+  sayRadio(L('ALPENSCHILD: The train is in the tunnel — mission failed. We carry on.', 'ALPENSCHILD: Der Zug ist im Tunnel — Auftrag verfehlt. Wir machen weiter.'));
 }
 function trainStep(T, dt) {
   if (T.escaped) return;
@@ -1548,7 +1551,7 @@ function trainStep(T, dt) {
   if (locoOk && T.v > 1) {
     const tl = trainLeft(T) / T.v, marks = [120, 60, 30];
     if (T.warn < marks.length && tl < marks[T.warn]) {
-      sayRadio(`ALPENSCHILD: Zug noch ${marks[T.warn] >= 60 ? marks[T.warn] / 60 + ' Minute' + (marks[T.warn] > 60 ? 'n' : '') : marks[T.warn] + ' Sekunden'} vor dem Tunnel — Lok stoppen!`);
+      sayRadio(L(`ALPENSCHILD: Train ${marks[T.warn] >= 60 ? marks[T.warn] / 60 + ' minute' + (marks[T.warn] > 60 ? 's' : '') : marks[T.warn] + ' seconds'} from the tunnel — stop the loco!`, `ALPENSCHILD: Zug noch ${marks[T.warn] >= 60 ? marks[T.warn] / 60 + ' Minute' + (marks[T.warn] > 60 ? 'n' : '') : marks[T.warn] + ' Sekunden'} vor dem Tunnel — Lok stoppen!`));
       T.warn++;
     }
   }
@@ -1566,7 +1569,7 @@ function waveSpec(n) {
   const scale = k => Math.max(1, Math.round(k * D.n));
   const pick = (list, k) => list[(k + list.length * 10) % list.length];
   const base = { boss: null, train: false, fighters: 0, aces: 0, helis: [], convoy: null, bombers: 0, leg: null, escorts: 0, night: nightOp, region: '' };
-  if (boss && n % 8 === 4) return { ...base, train: true, fighters: n >= 12 ? 2 : 1, aces: n >= 12 ? 1 : 0, region: 'Unterinntal' };
+  if (boss && n % 8 === 4) return { ...base, train: true, fighters: n >= 12 ? 2 : 1, aces: n >= 12 ? 1 : 0, region: L('Lower Inn valley', 'Unterinntal') };
   if (boss) {
     const site = BOSS_SITES[(n / 8 - 1) % BOSS_SITES.length];
     return { ...base, boss: site, fighters: 2, aces: n >= 16 ? 1 : 0, helis: n >= 8 ? [pick(HELI_ROUTES, n)] : [], region: site.name };
@@ -1604,7 +1607,7 @@ function startWave(n) {
   S.region = sp.region; S.spec = sp;
   if (sp.night) {
     const forced = startNight();
-    sayRadio(`ALPENSCHILD: Nachteinsatz${forced ? ' — es wird dunkel' : ''}. Bodenziele nur unter Leuchtfallschirm (2) oder aus der Nähe sichtbar.`);
+    sayRadio(L(`ALPENSCHILD: Night mission${forced ? ' — it\'s getting dark' : ''}. Ground targets only visible under an illumination flare (2) or up close.`, `ALPENSCHILD: Nachteinsatz${forced ? ' — es wird dunkel' : ''}. Bodenziele nur unter Leuchtfallschirm (2) oder aus der Nähe sichtbar.`));
   }
   if (sp.boss) spawnBoss(n, sp.boss);
   if (sp.train) spawnTrain(n);
@@ -1614,16 +1617,16 @@ function startWave(n) {
   for (let i = 0; i < sp.bombers; i++) { const b = spawnBomber(n, sp.leg, i); if (b) bombers.push(b); }
   for (let i = 0; i < sp.escorts && bombers.length; i++) spawnFighter(n, null, 'ace', bombers[i % bombers.length]);
   S.fighterQueue = sp.fighters; S.aceQueue = sp.aces; S.fighterSpawnT = sp.boss || sp.train ? 2 : 6;
-  const sub = sp.boss ? 'Feindstellung mit Begleitschutz' : sp.train ? 'Panzerzug · vor dem Tunnel stoppen' : sp.bombers ? 'Bomberverband mit Begleitschutz' : sp.night ? 'Nachteinsatz' : 'Übung Alpenschild';
-  ctx.showMsg(poster(`Welle ${n} · Feindkontakt ${sp.region}`, sub), 3.5);
+  const sub = sp.boss ? L('Enemy site with escort', 'Feindstellung mit Begleitschutz') : sp.train ? L('Armoured train · stop it before the tunnel', 'Panzerzug · vor dem Tunnel stoppen') : sp.bombers ? L('Bomber formation with escort', 'Bomberverband mit Begleitschutz') : sp.night ? L('Night mission', 'Nachteinsatz') : L('Exercise Alpenschild', 'Übung Alpenschild');
+  ctx.showMsg(poster(L(`Wave ${n} · Enemy contact ${sp.region}`, `Welle ${n} · Feindkontakt ${sp.region}`), sub), 3.5);
   ctx.audio.tone(330, 660, 0.35, 0.08, 'square');
   // radio lines
-  if (sp.boss) sayRadio(`ALPENSCHILD: Radar- und SAM-Stellung ${sp.boss.name} aktiv, Begleitjäger in der Luft — Stellung ausschalten!`);
-  if (sp.train) sayRadio(`ALPENSCHILD: Panzerzug auf der Unterinntalbahn Richtung Westen, Flak- und SAM-Wagen — vor dem Tunnel stoppen, Lok zuerst!`);
-  if (sp.bombers) sayRadio(`ALPENSCHILD: ${sp.bombers === 1 ? 'Ein Bomber' : sp.bombers + ' Bomber'} über dem ${sp.leg.name} Richtung ${sp.leg.site}, Begleitschutz ${sp.escorts === 1 ? 'ein Ass' : sp.escorts + ' Asse'} — abfangen!`);
-  if (sp.fighters) sayRadio(`ALPENSCHILD: ${sp.fighters === 1 ? 'Ein Bandit' : sp.fighters + ' Banditen'} aus Nord über dem Karwendel, Höhe ${Math.round(3 + Math.random() * 2)}000${sp.aces ? ', darunter ein Ass mit roter Nase' : ''} — Edelweiss 1, abfangen.`);
-  if (sp.convoy) sayRadio(`ALPENSCHILD: Konvoi im ${routes[sp.convoy.route].name}, ${sp.convoy.n} Fahrzeuge mit Flugabwehr — Tiefangriff frei.`);
-  if (sp.helis.length) sayRadio(`ALPENSCHILD: ${sp.helis.length} Kampfhubschrauber tief im ${routes[sp.helis[0]].name} — Augen auf die Hänge.`);
+  if (sp.boss) sayRadio(L(`ALPENSCHILD: Radar and SAM site ${sp.boss.name} active, escort fighters airborne — take out the site!`, `ALPENSCHILD: Radar- und SAM-Stellung ${sp.boss.name} aktiv, Begleitjäger in der Luft — Stellung ausschalten!`));
+  if (sp.train) sayRadio(L(`ALPENSCHILD: Armoured train on the Lower Inn valley line heading west, flak and SAM cars — stop it before the tunnel, loco first!`, `ALPENSCHILD: Panzerzug auf der Unterinntalbahn Richtung Westen, Flak- und SAM-Wagen — vor dem Tunnel stoppen, Lok zuerst!`));
+  if (sp.bombers) sayRadio(L(`ALPENSCHILD: ${sp.bombers === 1 ? 'One bomber' : sp.bombers + ' bombers'} over the ${sp.leg.name} heading for ${sp.leg.site}, escort ${sp.escorts === 1 ? 'one ace' : sp.escorts + ' aces'} — intercept!`, `ALPENSCHILD: ${sp.bombers === 1 ? 'Ein Bomber' : sp.bombers + ' Bomber'} über dem ${sp.leg.name} Richtung ${sp.leg.site}, Begleitschutz ${sp.escorts === 1 ? 'ein Ass' : sp.escorts + ' Asse'} — abfangen!`));
+  if (sp.fighters) { const alt = Math.round(3 + Math.random() * 2); sayRadio(L(`ALPENSCHILD: ${sp.fighters === 1 ? 'One bandit' : sp.fighters + ' bandits'} from the north over the Karwendel, altitude ${alt}000${sp.aces ? ', including a red-nosed ace' : ''} — Edelweiss 1, intercept.`, `ALPENSCHILD: ${sp.fighters === 1 ? 'Ein Bandit' : sp.fighters + ' Banditen'} aus Nord über dem Karwendel, Höhe ${alt}000${sp.aces ? ', darunter ein Ass mit roter Nase' : ''} — Edelweiss 1, abfangen.`)); }
+  if (sp.convoy) sayRadio(L(`ALPENSCHILD: Convoy in the ${routes[sp.convoy.route].name}, ${sp.convoy.n} vehicles with air defence — cleared for low-level attack.`, `ALPENSCHILD: Konvoi im ${routes[sp.convoy.route].name}, ${sp.convoy.n} Fahrzeuge mit Flugabwehr — Tiefangriff frei.`));
+  if (sp.helis.length) sayRadio(L(`ALPENSCHILD: ${sp.helis.length} attack helicopter${sp.helis.length > 1 ? 's' : ''} low in the ${routes[sp.helis[0]].name} — eyes on the slopes.`, `ALPENSCHILD: ${sp.helis.length} Kampfhubschrauber tief im ${routes[sp.helis[0]].name} — Augen auf die Hänge.`));
 }
 function waveLeft() {
   let n = S.fighterQueue;
@@ -1656,16 +1659,16 @@ function director(dt) {
     if (S.t > 3 && waveLeft() === 0) {
       S.phase = 'clear'; S.t = 0;
       if (S.waveFailed) {   // train escaped: no bonus, no life lost, the director moves on
-        sayRadio('ALPENSCHILD: Welle verfehlt — kein Bonus. Neue Lage folgt.');
+        sayRadio(L('ALPENSCHILD: Wave failed — no bonus. New tasking follows.', 'ALPENSCHILD: Welle verfehlt — kein Bonus. Neue Lage folgt.'));
       } else {
         S.wavesCleared = S.wave;
         const bonus = 250 * S.wave; S.score += bonus;
-        ctx.showMsg(poster(`Welle ${S.wave} geschafft`, `Bonus +${bonus} · nächste Welle in ${BREATHER} s`), 4);
-        sayRadio(`ALPENSCHILD: Luftraum ${S.region} frei. Gut gemacht, Edelweiss 1 — kurze Atempause.`);
+        ctx.showMsg(poster(L(`Wave ${S.wave} cleared`, `Welle ${S.wave} geschafft`), L(`Bonus +${bonus} · next wave in ${BREATHER} s`, `Bonus +${bonus} · nächste Welle in ${BREATHER} s`)), 4);
+        sayRadio(L(`ALPENSCHILD: Airspace ${S.region} clear. Well done, Edelweiss 1 — short breather.`, `ALPENSCHILD: Luftraum ${S.region} frei. Gut gemacht, Edelweiss 1 — kurze Atempause.`));
       }
       saveBest();
-      if (S.nightForced) { endNight(8); sayRadio('ALPENSCHILD: Nachteinsatz beendet — es wird wieder hell.'); }
-      if (P.alive) sayRadio('ALPENSCHILD: Aufmunitionieren in Innsbruck möglich — landen und anhalten.');
+      if (S.nightForced) { endNight(8); sayRadio(L('ALPENSCHILD: Night mission over — it\'s getting light again.', 'ALPENSCHILD: Nachteinsatz beendet — es wird wieder hell.')); }
+      if (P.alive) sayRadio(L('ALPENSCHILD: Rearming available at Innsbruck — land and come to a stop.', 'ALPENSCHILD: Aufmunitionieren in Innsbruck möglich — landen und anhalten.'));
     }
   } else if (S.phase === 'clear') {
     if (S.t > BREATHER) startWave(S.wave + 1);
@@ -1770,18 +1773,18 @@ function drawHud(hx, w, h) {
 }
 // ---- persistent mission panel (right side): what is left in this wave, where it is and how to kill it, so a missed
 // banner / radio line never leaves the player guessing
-const COMPASS = ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'];
+const COMPASS = de ? ['N', 'NO', 'O', 'SO', 'S', 'SW', 'W', 'NW'] : ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
 function whereIs(list) {   // distance + compass direction from the jet to the nearest unit of the list
   const P = ctx.plane; let best = null, bd = Infinity;
   for (const u of list) { const d = Math.hypot(u.pos.x - P.pos.x, u.pos.z - P.pos.z); if (d < bd) { bd = d; best = u; } }
   if (!best) return '';
   const a = (Math.atan2(best.pos.x - P.pos.x, -(best.pos.z - P.pos.z)) / DEG + 360) % 360;
-  return bd < 1500 ? 'in der Nähe' : `${(bd / 1000).toFixed(bd < 10000 ? 1 : 0).replace('.', ',')} km ${COMPASS[Math.round(a / 45) % 8]}`;
+  return bd < 1500 ? L('close by', 'in der Nähe') : `${(bd / 1000).toFixed(bd < 10000 ? 1 : 0).replace('.', de ? ',' : '.')} km ${COMPASS[Math.round(a / 45) % 8]}`;
 }
 function whereVis(list) {   // like whereIs, but night-hidden units do not give their position away
   const vis = list.filter(u => !u.hidden);
   if (!vis.length) return HIDDEN_HINT;
-  return whereIs(vis) + (vis.length < list.length ? ` · ${list.length - vis.length} versteckt (2: Leuchtfallschirm)` : '');
+  return whereIs(vis) + (vis.length < list.length ? L(` · ${list.length - vis.length} hidden (2: illumination flare)`, ` · ${list.length - vis.length} versteckt (2: Leuchtfallschirm)`) : '');
 }
 const mmss = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
 function objectives() {
@@ -1791,34 +1794,34 @@ function objectives() {
   if (boss.length) {
     const radar = boss.filter(u => u.kind === 'radar').length, sam = boss.filter(u => u.kind === 'sam').length, aa = boss.filter(u => u.kind === 'aa').length;
     const parts = [radar && 'Radar', sam && `${sam} SAM`, aa && `${aa} Flak`].filter(Boolean).join(' · ');
-    rows.push([`Stellung ${S.region} zerstören`, `${parts} · ${whereVis(boss)}`, radar ? 'Radar zuerst (führt die SAMs) · Bombe V, Rakete X' : 'Bombe V, Rakete X, Kanone']);
+    rows.push([L(`Destroy site ${S.region}`, `Stellung ${S.region} zerstören`), `${parts} · ${whereVis(boss)}`, radar ? L('Radar first (it guides the SAMs) · Bomb V, Missile X', 'Radar zuerst (führt die SAMs) · Bombe V, Rakete X') : L('Bomb V, Missile X, Cannon', 'Bombe V, Rakete X, Kanone')]);
   }
   const tr = of(u => u.train);
   if (tr.length && train) {
     const lo = train.loco?.alive, left = trainLeft(train);
-    const eta = lo ? (train.v > 1 ? ` · Tunnel ${(left / 1000).toFixed(1).replace('.', ',')} km · ${mmss(left / train.v)}` : ' · fährt an') : ' · gestoppt';
-    rows.push([lo ? `Panzerzug stoppen: ${tr.length} Wagen` : `Liegengebliebenen Zug zerstören: ${tr.length} Wagen`, whereVis(tr) + eta,
-      lo ? 'Lok zuerst (stoppt den Zug) · Flakwagen, SAM-Wagen (Radarwagen führt)' : 'Bombe V, Rakete X, Kanone · Achtung Flakwagen']);
+    const eta = lo ? (train.v > 1 ? ` · Tunnel ${(left / 1000).toFixed(1).replace('.', de ? ',' : '.')} km · ${mmss(left / train.v)}` : L(' · pulling away', ' · fährt an')) : L(' · stopped', ' · gestoppt');
+    rows.push([lo ? L(`Stop the armoured train: ${tr.length} cars`, `Panzerzug stoppen: ${tr.length} Wagen`) : L(`Destroy the stranded train: ${tr.length} cars`, `Liegengebliebenen Zug zerstören: ${tr.length} Wagen`), whereVis(tr) + eta,
+      lo ? L('Loco first (stops the train) · flak cars, SAM cars (radar car guides them)', 'Lok zuerst (stoppt den Zug) · Flakwagen, SAM-Wagen (Radarwagen führt)') : L('Bomb V, Missile X, Cannon · watch the flak cars', 'Bombe V, Rakete X, Kanone · Achtung Flakwagen')]);
   }
   const bo = of(u => u.kind === 'bomber');
-  if (bo.length) rows.push([`${bo.length === 1 ? 'Bomber' : bo.length + ' Bomber'} abfangen → ${bo[0].leg?.site || ''}`, whereIs(bo), 'Abwehrstände oben + Heck (~1,5 km) · von vorn / unten angreifen · ~3 Raketen']);
+  if (bo.length) rows.push([L(`Intercept ${bo.length === 1 ? 'bomber' : bo.length + ' bombers'} → ${bo[0].leg?.site || ''}`, `${bo.length === 1 ? 'Bomber' : bo.length + ' Bomber'} abfangen → ${bo[0].leg?.site || ''}`), whereIs(bo), L('Turrets on top + tail (~1.5 km) · attack from the front / below · ~3 missiles', 'Abwehrstände oben + Heck (~1,5 km) · von vorn / unten angreifen · ~3 Raketen')]);
   const ac = of(u => u.kind === 'ace'), na = ac.length + (S.aceQueue || 0);
-  if (na) rows.push([`${na === 1 ? 'Ass' : na + ' Asse'} (rote Nase) abschießen`, ac.length ? whereIs(ac) + (ac.some(u => u.escort && u.ai === AI_CAP) ? ' · Begleitschutz' : '') : 'kommen aus Nord', 'klebt am Heck · Cobra (K) / hart bremsen → er schießt vorbei']);
+  if (na) rows.push([L(`Shoot down ${na === 1 ? 'ace' : na + ' aces'} (red nose)`, `${na === 1 ? 'Ass' : na + ' Asse'} (rote Nase) abschießen`), ac.length ? whereIs(ac) + (ac.some(u => u.escort && u.ai === AI_CAP) ? L(' · escort', ' · Begleitschutz') : '') : L('coming from the north', 'kommen aus Nord'), L('sticks to your tail · Cobra (K) / brake hard → he overshoots', 'klebt am Heck · Cobra (K) / hart bremsen → er schießt vorbei')]);
   const ft = of(u => u.kind === 'fighter'), nf = ft.length + Math.max(0, (S.fighterQueue || 0) - (S.aceQueue || 0));
-  if (nf) rows.push([`${nf === 1 ? 'Bandit' : nf + ' Banditen'} abschießen`, ft.length ? whereIs(ft) : 'kommen aus Nord', 'Tab: Ziel wählen · X: Rakete · Leer: Kanone']);
+  if (nf) rows.push([L(`Shoot down ${nf === 1 ? 'bandit' : nf + ' bandits'}`, `${nf === 1 ? 'Bandit' : nf + ' Banditen'} abschießen`), ft.length ? whereIs(ft) : L('coming from the north', 'kommen aus Nord'), L('Tab: select target · X: missile · Space: cannon', 'Tab: Ziel wählen · X: Rakete · Leer: Kanone')]);
   const he = of(u => u.kind === 'heli');
-  if (he.length) rows.push([`${he.length === 1 ? 'Hubschrauber' : he.length + ' Hubschrauber'} im ${he[0].route?.name || 'Tal'}`, whereVis(he), 'fliegen tief an den Hängen · Kanone oder Rakete']);
+  if (he.length) rows.push([L(`${he.length === 1 ? 'Helicopter' : he.length + ' helicopters'} in the ${he[0].route?.name || 'valley'}`, `${he.length === 1 ? 'Hubschrauber' : he.length + ' Hubschrauber'} im ${he[0].route?.name || 'Tal'}`), whereVis(he), L('fly low along the slopes · cannon or missile', 'fliegen tief an den Hängen · Kanone oder Rakete')]);
   const cv = of(u => !u.boss && !u.train && (u.kind === 'vehicle' || u.kind === 'aa'));
-  if (cv.length) rows.push([`Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`, whereVis(cv), 'Tiefangriff: Bombe V oder Kanone · Achtung Flak']);
+  if (cv.length) rows.push([L(`Convoy in the ${cv[0].route?.name || 'valley'}: ${cv.length} vehicles`, `Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`), whereVis(cv), L('Low-level attack: Bomb V or cannon · watch the flak', 'Tiefangriff: Bombe V oder Kanone · Achtung Flak')]);
   return rows;
 }
 function drawObjectives(hx, w, y0) {
   const x1 = w - 20;
   let head, rows = [];
-  if (S.phase === 'wait') { head = 'AUFTRAG · STARTEN'; rows = [['Abheben von Piste 08', '', 'Vollgas (Shift) · ab ~280 km/h mit S ziehen · Feind kommt im Flug']]; }
-  else if (S.phase === 'brief') head = `WELLE ${S.wave + 1} · GLEICH`;
-  else if (S.phase === 'clear') { head = `WELLE ${S.wave} GESCHAFFT`; rows = [[`Nächste Welle in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`, '', 'Reparieren / aufmunitionieren: auf der Piste anhalten']]; }
-  else if (S.phase === 'fight') { head = `AUFTRAG · WELLE ${S.wave} · ${waveLeft()} FEINDE`; rows = objectives(); }
+  if (S.phase === 'wait') { head = L('MISSION · TAKE OFF', 'AUFTRAG · STARTEN'); rows = [[L('Take off from runway 08', 'Abheben von Piste 08'), '', L('Full throttle (Shift) · rotate with S from ~280 km/h · the enemy arrives once airborne', 'Vollgas (Shift) · ab ~280 km/h mit S ziehen · Feind kommt im Flug')]]; }
+  else if (S.phase === 'brief') head = L(`WAVE ${S.wave + 1} · STAND BY`, `WELLE ${S.wave + 1} · GLEICH`);
+  else if (S.phase === 'clear') { head = L(`WAVE ${S.wave} CLEARED`, `WELLE ${S.wave} GESCHAFFT`); rows = [[L(`Next wave in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`, `Nächste Welle in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`), '', L('Repair / rearm: stop on the runway', 'Reparieren / aufmunitionieren: auf der Piste anhalten')]]; }
+  else if (S.phase === 'fight') { head = L(`MISSION · WAVE ${S.wave} · ${waveLeft()} HOSTILES`, `AUFTRAG · WELLE ${S.wave} · ${waveLeft()} FEINDE`); rows = objectives(); }
   else return;
   let hgt = 28, wd = 0;
   hx.font = `900 13px ${HS.font}`; wd = hx.measureText(head).width;
@@ -1878,24 +1881,25 @@ function buildOverlay() {
   overlay.addEventListener('click', e => { if (e.target.closest('[data-restart]')) ctx.restartGame?.(); });   // (main.js quick restart)
 }
 function showDebrief() {
-  const k = S.kills, rows = [['Bandits', k.fighter], ['Asse', k.ace], ['Bomber', k.bomber], ['Hubschrauber', k.heli], ['Fahrzeuge', k.vehicle + k.train], ['Flak', k.aa], ['SAM', k.sam], ['Radar', k.radar], ['Rotte', S.wingKills]];
+  const k = S.kills, rows = [['Bandits', k.fighter], [L('Aces', 'Asse'), k.ace], [L('Bombers', 'Bomber'), k.bomber], [L('Helicopters', 'Hubschrauber'), k.heli], [L('Vehicles', 'Fahrzeuge'), k.vehicle + k.train], ['Flak', k.aa], ['SAM', k.sam], ['Radar', k.radar], [L('Falke 2', 'Rotte'), S.wingKills]];
+  const loc = de ? 'de-AT' : 'en-GB';
   const gunAcc = S.gunRounds > 0 ? Math.round(100 * S.gunHits / S.gunRounds) : 0, mslAcc = S.mslFired > 0 ? Math.round(100 * Math.min(S.mslHits, S.mslFired) / S.mslFired) : 0;
   const best = S.score >= S.best && S.score > 0;
   const cell = (l, v) => `<div style="padding:4px 14px;border-left:1px solid rgba(201,164,92,.25)"><div style="font:700 10px/1.4 var(--disp);letter-spacing:.24em;color:var(--brass,#C9A45C);text-transform:uppercase">${l}</div><div style="font:800 26px/1 var(--disp)">${v}</div></div>`;
   // the combat rows of the card: logbook.js shows them as a section of its Nachbesprechung card (modeEnd payload `section`);
   // this module's own overlay is only the fallback without logbook.js
-  S.debriefHtml = `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell('Punkte', S.score.toLocaleString('de-AT'))}${cell('Bestwert', (best ? '★ ' : '') + S.best.toLocaleString('de-AT'))}${cell('Wellen', S.wavesCleared)}</div>` +
+  S.debriefHtml = `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell(L('Score', 'Punkte'), S.score.toLocaleString(loc))}${cell(L('Best', 'Bestwert'), (best ? '★ ' : '') + S.best.toLocaleString(loc))}${cell(L('Waves', 'Wellen'), S.wavesCleared)}</div>` +
     `<div style="display:grid;grid-template-columns:repeat(5,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
-    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell('Kanone', gunAcc + ' %')}${cell('Raketen', mslAcc + ' %')}${cell('Zeit', ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>`;
+    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell(L('Cannon', 'Kanone'), gunAcc + ' %')}${cell(L('Missiles', 'Raketen'), mslAcc + ' %')}${cell(L('Time', 'Zeit'), ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>`;
   overlay.innerHTML =
-    `<div style="display:flex;justify-content:space-between;background:#C8102E;color:var(--cream,#E6DCC4);padding:6px 18px 5px;font:700 12px/1.2 var(--disp);letter-spacing:.3em;text-transform:uppercase"><span>Nachbesprechung</span><span>Übung Alpenschild</span></div>` +
-    `<div style="padding:14px 22px 4px"><div style="font:900 52px/.92 var(--disp);text-transform:uppercase;letter-spacing:.02em">Einsatz beendet</div>` +
-    `<div style="font:italic 400 19px var(--serif,serif);color:var(--amber,#FFC86B);margin-top:6px">Drei Maschinen verloren — Alarmrotte zurück nach Innsbruck.</div></div>` +
-    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell('Punkte', S.score.toLocaleString('de-AT'))}${cell('Bestwert', (best ? '★ ' : '') + S.best.toLocaleString('de-AT'))}${cell('Wellen', S.wavesCleared)}</div>` +
+    `<div style="display:flex;justify-content:space-between;background:#C8102E;color:var(--cream,#E6DCC4);padding:6px 18px 5px;font:700 12px/1.2 var(--disp);letter-spacing:.3em;text-transform:uppercase"><span>${L('Debrief', 'Nachbesprechung')}</span><span>${L('Exercise Alpenschild', 'Übung Alpenschild')}</span></div>` +
+    `<div style="padding:14px 22px 4px"><div style="font:900 52px/.92 var(--disp);text-transform:uppercase;letter-spacing:.02em">${L('Mission over', 'Einsatz beendet')}</div>` +
+    `<div style="font:italic 400 19px var(--serif,serif);color:var(--amber,#FFC86B);margin-top:6px">${L('Three jets lost — QRA returning to Innsbruck.', 'Drei Maschinen verloren — Alarmrotte zurück nach Innsbruck.')}</div></div>` +
+    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:12px 8px 6px">${cell(L('Score', 'Punkte'), S.score.toLocaleString(loc))}${cell(L('Best', 'Bestwert'), (best ? '★ ' : '') + S.best.toLocaleString(loc))}${cell(L('Waves', 'Wellen'), S.wavesCleared)}</div>` +
     `<div style="display:grid;grid-template-columns:repeat(5,auto);margin:6px 8px">${rows.map(([l, v]) => cell(l, v)).join('')}</div>` +
-    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell('Kanone', gunAcc + ' %')}${cell('Raketen', mslAcc + ' %')}${cell('Zeit', ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>` +
-    `<div style="margin:12px 22px 0;font:700 13px var(--disp);letter-spacing:.24em;text-transform:uppercase;color:var(--muted,#A8987A)"><span style="border:1.5px solid currentColor;padding:2px 7px;border-radius:2px;color:var(--cream,#E6DCC4)">Esc</span> &nbsp;Menü` +
-    ` &nbsp; <button data-restart style="all:unset;cursor:pointer;pointer-events:auto;margin-left:14px;padding:4px 12px 3px;border-radius:2px;background:var(--brass,#C9A45C);color:var(--char,#1A2236)">↻ Neu starten <span style="border:1.5px solid currentColor;padding:0 5px;border-radius:2px">9</span></button></div>`;
+    `<div style="display:grid;grid-template-columns:repeat(3,auto);margin:6px 8px">${cell(L('Cannon', 'Kanone'), gunAcc + ' %')}${cell(L('Missiles', 'Raketen'), mslAcc + ' %')}${cell(L('Time', 'Zeit'), ctx.fmt ? ctx.fmt(ctx.game.t) : Math.round(ctx.game.t) + ' s')}</div>` +
+    `<div style="margin:12px 22px 0;font:700 13px var(--disp);letter-spacing:.24em;text-transform:uppercase;color:var(--muted,#A8987A)"><span style="border:1.5px solid currentColor;padding:2px 7px;border-radius:2px;color:var(--cream,#E6DCC4)">Esc</span> &nbsp;${L('Menu', 'Menü')}` +
+    ` &nbsp; <button data-restart style="all:unset;cursor:pointer;pointer-events:auto;margin-left:14px;padding:4px 12px 3px;border-radius:2px;background:var(--brass,#C9A45C);color:var(--char,#1A2236)">↻ ${L('Restart', 'Neu starten')} <span style="border:1.5px solid currentColor;padding:0 5px;border-radius:2px">9</span></button></div>`;
 }
 
 // =====================================================================================================================
@@ -1921,7 +1925,7 @@ function resetAll(mode) {
   mslPrev.fill(0); bmbPrev.fill(0);
   if (overlay) overlay.style.display = 'none';
   ctx.combatIntensity = 0;
-  if (mode === 'combat') sayRadio('ALPENSCHILD: Alarmrotte, Feindkräfte im Anflug — Edelweiss 1, frei zum Start Piste 08.');
+  if (mode === 'combat') sayRadio(L('ALPENSCHILD: QRA, hostiles inbound — Edelweiss 1, cleared for take-off runway 08.', 'ALPENSCHILD: Alarmrotte, Feindkräfte im Anflug — Edelweiss 1, frei zum Start Piste 08.'));
 }
 const mslPrev = new Uint8Array(32), bmbPrev = new Uint8Array(32);
 function trackShots(dt) {   // accuracy statistics: rounds fired (Space held, 0.06 s per round), missiles / bombs released
@@ -1943,7 +1947,7 @@ function rearm() {
   S.rearmed = true;
   ctx.player?.reset?.(); S.health = 100;
   ctx.missiles?.refill?.(); ctx.bombs?.refill?.(); ctx.threats?.refill?.();
-  ctx.showMsg(poster('Aufmunitioniert · Repariert', 'Raketen, Bomben, Täuschkörper und Zelle in Ordnung'), 3);
+  ctx.showMsg(poster(L('Rearmed · Repaired', 'Aufmunitioniert · Repariert'), L('Missiles, bombs, flares and airframe OK', 'Raketen, Bomben, Täuschkörper und Zelle in Ordnung')), 3);
   ctx.audio.tone(600, 900, 0.2, 0.06, 'square');
 }
 function intensity(dt) {
@@ -2031,7 +2035,7 @@ export async function init() {
     const g = ctx.game; if (g.mode !== 'combat' || g.paused) return;
     S.killcam = !S.killcam; save.set('settings.killcam', S.killcam);
     if (!S.killcam) stopKillCam();
-    ctx.showMsg(`<span style="font-size:22px">Kill-Cam ${S.killcam ? 'an' : 'aus'}</span>`, 1.2);
+    ctx.showMsg(L(`<span style="font-size:22px">Kill cam ${S.killcam ? 'on' : 'off'}</span>`, `<span style="font-size:22px">Kill-Cam ${S.killcam ? 'an' : 'aus'}</span>`), 1.2);
   });
   ctx.resetHooks.push(resetAll);
   ctx.on('refuel', () => { if (ctx.game.mode === 'combat') { S.health = 100; S.rearmed = true; } });   // fuel.js ground service at LOWI
@@ -2067,8 +2071,8 @@ export const _test = { S, units, pool, cam, waveSpec, startWave, damage, kill, n
 function missionText() {
   if (S.phase === 'idle') return '';
   const lives = Math.max(0, LIVES - S.losses);
-  const w = S.phase === 'wait' ? 'Start frei · RWY 08' : `Welle ${S.wave || 1}`;
-  return `${w} · ${S.score.toLocaleString('de-AT')} Pkt${S.combo > 1 && S.comboT > 0 ? ` · ×${S.combo}` : ''}${lives ? ' · ' + '✈'.repeat(lives) : ''}${S.best ? ` · Best ${S.best.toLocaleString('de-AT')}` : ''}`;
+  const w = S.phase === 'wait' ? L('Cleared for take-off · RWY 08', 'Start frei · RWY 08') : L(`Wave ${S.wave || 1}`, `Welle ${S.wave || 1}`), loc = de ? 'de-AT' : 'en-GB';
+  return `${w} · ${S.score.toLocaleString(loc)} ${L('pts', 'Pkt')}${S.combo > 1 && S.comboT > 0 ? ` · ×${S.combo}` : ''}${lives ? ' · ' + '✈'.repeat(lives) : ''}${S.best ? ` · Best ${S.best.toLocaleString(loc)}` : ''}`;
 }
 export function update(dt, now) {
   void now;
@@ -2081,10 +2085,10 @@ export function update(dt, now) {
   if (!P.alive && S.prevAlive && !S.over) {
     S.losses++; stopKillCam();
     if (S.losses >= LIVES) {
-      S.over = true; S.overT = 0; g.done = true; saveBest(); showDebrief(); addFeed('EINSATZ BEENDET');
+      S.over = true; S.overT = 0; g.done = true; saveBest(); showDebrief(); addFeed(L('MISSION OVER', 'EINSATZ BEENDET'));
       ctx.emit('modeEnd', { mode: 'combat', section: S.debriefHtml, result: { score: S.score, best: S.best, record: S.score >= S.best && S.score > 0, waves: S.wavesCleared, kills: { ...S.kills }, wingKills: S.wingKills } });
     }
-    else sayRadio(`ALPENSCHILD: Edelweiss 1 verloren — Ersatzmaschine, noch ${LIVES - S.losses}.`);
+    else sayRadio(L(`ALPENSCHILD: Edelweiss 1 lost — replacement jet, ${LIVES - S.losses} left.`, `ALPENSCHILD: Edelweiss 1 verloren — Ersatzmaschine, noch ${LIVES - S.losses}.`));
   }
   if (P.alive && !S.prevAlive) { S.sinceSpawn = 0; S.health = 100; }
   S.prevAlive = P.alive;

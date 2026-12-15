@@ -13,6 +13,7 @@ import { ctx, THREE } from './ctx.js';
 import { toggleAudio } from './audio.js';
 import { setView } from './flight.js';
 import { save, downloadSave, importSaveFile } from './save.js';
+import { L } from './i18n.js';
 
 const $ = id => document.getElementById(id);
 const DIFFS = ['easy', 'normal', 'hard'], STARTS = ['lowi', 'muc'];
@@ -66,8 +67,8 @@ function saveNote(t) { const el = $('saveNote'); if (el) el.textContent = t; }
 async function importPicked(file) {
   if (!file) return;
   let ok = false; try { ok = await importSaveFile(file); } catch (e) { ok = false; }
-  if (!ok) { saveNote('Datei ist kein Tirol-Jet-Spielstand'); return; }
-  saveNote('Spielstand geladen – Neustart…');
+  if (!ok) { saveNote(L('File is not a Tirol Jet save file', 'Datei ist kein Tirol-Jet-Spielstand')); return; }
+  saveNote(L('Save file loaded – restarting…', 'Spielstand geladen – Neustart…'));
   setTimeout(() => location.reload(), 600);
 }
 
@@ -141,12 +142,12 @@ function savePhoto() {
   // the WebGL drawing buffer is only valid right after a render (no preserveDrawingBuffer): render, then read it at once
   ctx.render();
   ctx.renderer.domElement.toBlob(blob => {
-    if (!blob) { status('Foto fehlgeschlagen'); return; }
+    if (!blob) { status(L('Photo failed', 'Foto fehlgeschlagen')); return; }
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    status(`Gespeichert: ${name}`);
+    status(L(`Saved: ${name}`, `Gespeichert: ${name}`));
   }, 'image/png');
   const fl = $('photoFlash');
   if (fl) { fl.style.transition = 'none'; fl.style.opacity = '0.7'; requestAnimationFrame(() => { fl.style.transition = ''; fl.style.opacity = '0'; }); }
@@ -224,7 +225,7 @@ export function init() {
   $('setKillcam')?.addEventListener('click', e => setKillcam(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setInvert')?.addEventListener('click', e => setInvert(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
   $('setSound')?.addEventListener('click', e => setSound(e.currentTarget.getAttribute('aria-pressed') !== 'true'));
-  $('saveExport')?.addEventListener('click', () => { downloadSave(); saveNote('Exportiert'); });
+  $('saveExport')?.addEventListener('click', () => { downloadSave(); saveNote(L('Exported', 'Exportiert')); });
   $('saveImport')?.addEventListener('click', () => $('saveFile')?.click());
   $('saveFile')?.addEventListener('change', e => { importPicked(e.target.files?.[0]); e.target.value = ''; });
   $('btnLogbook')?.addEventListener('click', () => openSheet('logbook'));
@@ -255,7 +256,7 @@ export function init() {
       return;
     }
     if (code === 'KeyO') enterPhoto();
-    if (code === 'KeyH' && ctx.game.mode && !ctx.game.paused) { setHud(!ctx.hudHidden); ctx.showMsg(`<span style="font-size:22px">HUD ${ctx.hudHidden ? 'aus · H' : 'an'}</span>`, 1.2); }
+    if (code === 'KeyH' && ctx.game.mode && !ctx.game.paused) { setHud(!ctx.hudHidden); ctx.showMsg(`<span style="font-size:22px">HUD ${ctx.hudHidden ? L('off · H', 'aus · H') : L('on', 'an')}</span>`, 1.2); }
     if (code === 'KeyI' || code === 'KeyU' || code === 'KeyM') setTimeout(syncSettings, 0);   // main.js / combat.js toggle after this handler
   });
   ctx.resetHooks.push(() => { if (ph.active) exitPhoto(); });

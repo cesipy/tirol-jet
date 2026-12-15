@@ -2,13 +2,13 @@
 # Linux: play in the browser on the fast graphics card. Starts the tiny local web server and opens the game in Chrome /
 # Chromium (or Firefox) with the PRIME offload variables set, because browsers on Linux ignore the game's wish for the fast GPU.
 #   ./play.sh            local copy (this folder)
-#   ./play.sh online     the published game (https://cesipy.github.io/tirol-combat/), no local server
+#   ./play.sh online     the published game (https://cesipy.github.io/tirol-jet/), no local server
 # The browser runs as its own instance with its own profile (~/.local/share/tirol-jet-browser): a browser that is already
 # open would otherwise take over the tab and keep rendering on the integrated GPU. Einstellungen -> Grafik shows the card in use.
 cd "$(dirname "$0")"
 PORT=8765
 URL="http://localhost:$PORT/"
-if [ "$1" = "online" ]; then URL="https://cesipy.github.io/tirol-combat/"
+if [ "$1" = "online" ]; then URL="https://cesipy.github.io/tirol-jet/"
 else
   python3 tools/serve.py $PORT >/dev/null 2>&1 &
   SERVER=$!

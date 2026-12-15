@@ -41,6 +41,9 @@ Install: `sudo apt install ./tirol-jet_1.0.0_amd64.deb` (menu entry "Tirol Jet")
 `F11` = full screen. `TIROLJET_GPU=default tirol-jet` keeps the desktop's default card. **Einstellungen → Grafik** shows the card in use.
 
 ### Linux with an NVIDIA card next to an integrated GPU (in a browser)
+Easiest: `./play.sh` (local copy) or `./play.sh online` (published game) starts Chrome / Chromium / Firefox as its own
+instance on the fast card. By hand:
+
 The game asks the browser for the fast GPU, but on Linux Chrome and Firefox ignore that wish and render on the integrated one.
 **Einstellungen → Grafik** shows which card the game got. To use the NVIDIA card (proprietary driver), start the browser with
 PRIME render offload and reload the game:

@@ -31,7 +31,8 @@ import * as SKY from './sky.js';
 import { TP, KEEP_P, createCore } from './trees.worker.js';
 import { SHADOW_GLSL } from './shadows.js';
 
-const MAXN = Math.min(80000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
+const ULTRA = () => ctx.quality?.name === 'ultra';
+const MAXN = Math.min(ULTRA() ? 130000 : 80000, Math.max(8000, ctx.quality?.treeMax || 45000));   // instance budget (for the pool size)
 const HYST = 260;                                    // margin: trees are included for a camera HYST metres closer
 const PRED_T = 1.2;                                  // look-ahead along the velocity (s)
 const UPLOAD_BYTES = 0.5e6;                          // max instance data written / uploaded per frame
@@ -52,7 +53,7 @@ function quality() {
   if (!Q[lvl]) lvl = 'high';
   const o = QO; o.R = Q[lvl].R; o.D0 = Q[lvl].D0; o.on = !(q && typeof q === 'object' && q.trees === false);
   if (q && typeof q === 'object' && Number.isFinite(q.treeRadius)) {   // perf.js presets: 1500 / 3500 / 6000
-    o.R = Math.min(4500, Math.max(1200, q.treeRadius)); o.D0 = Math.min(450, Math.max(200, o.R * 0.11));
+    o.R = Math.min(ULTRA() ? 6000 : 4500, Math.max(1200, q.treeRadius)); o.D0 = Math.min(450, Math.max(200, o.R * 0.11));
   }
   return o;
 }
@@ -616,7 +617,7 @@ void main() {
 }
 `;
 
-const LODQ = { high: [230, 150], medium: [170, 110], low: [120, 75] };
+const LODQ = { ultra: [320, 210], high: [230, 150], medium: [170, 110], low: [120, 75] };
 const ULOD = { value: new THREE.Vector2(260, 160) };
 const UATLAS = { value: null };
 function makeMaterial(near, broad) {
@@ -1077,7 +1078,7 @@ export function update(dt) {
   if (on !== enabled) { enabled = on; for (const k of kinds) for (const m of k.meshes) m.visible = on; }
   if (!on) return;
   U.uCam.value.copy(cam); U.uR.value = q.R; U.uD0.value = q.D0; U.uT.value = nowT();
-  const lq = LODQ[ctx.quality?.level] || LODQ.medium; ULOD.value.set(lq[0], lq[1]);
+  const lq = LODQ[ctx.quality?.name] || LODQ[ctx.quality?.level] || LODQ.medium; ULOD.value.set(lq[0], lq[1]);
   U.uSun.value.copy(ctx.timeOfDay?.sunDir || SKY.SUN_DIR || U.uSun.value);
   ctx.camera.getWorldDirection(U.uFwd.value);
   { const c = ctx.camera, th = Math.tan((c.fov || 60) * Math.PI / 360); U.uCone.value = Math.cos(Math.min(1.5, Math.atan(th * Math.hypot(1, c.aspect || 1.6)) + 0.06)); }

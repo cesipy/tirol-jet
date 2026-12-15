@@ -1664,13 +1664,13 @@ const L2R = { r1: 450, r2: 1600, far: 0 };
 const L2Q = (() => { const u = new URLSearchParams(globalThis.location?.search || ''), f = k => { const v = +u.get(k); return v > 0 ? v : 0; }; return { near: f('l2near'), mid: f('l2mid'), far: f('l2far') }; })();
 const L2_FAR = { low: 4000, medium: 5000, high: 8000 };
 const REGION_FAR = { low: 4500, medium: 6000, high: 9000 };
-const BUDGET_TRIS = { low: 1.5e6, medium: 3.5e6, high: 6e6 };
+const BUDGET_TRIS = { low: 1.5e6, medium: 3.5e6, high: 6e6, ultra: 9e6 };
 function regionUpdate(dt, farR, nearR, sinkR) {
   if (!RW || (!REG.list.length && !REG.core)) return;
   const cam = ctx.camera.position, ah = RW.stream?.ahead || cam;
   // Bavarian tiles (Munich: 30-40 k buildings per tile): far range capped (REGION_FAR) and a triangle budget for all built
   // building geometry (BUDGET_TRIS by quality): over it, far cells beyond 4 km are neither built nor kept
-  const q = ctx.quality?.level || 'medium', budget = BUDGET_TRIS[q] || BUDGET_TRIS.medium, over = REG.stats.tris > budget * 0.85, overDrop = REG.stats.tris > budget;   // (hysteresis)
+  const q = ctx.quality?.name || ctx.quality?.level || 'medium', budget = BUDGET_TRIS[q] || BUDGET_TRIS.medium, over = REG.stats.tris > budget * 0.85, overDrop = REG.stats.tris > budget;   // (hysteresis)
   const Rc = { far: farR, near: nearR, small: sinkR, furn: FURN_R }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR, furn: FURN_R };
   if ((REG.scanT -= dt) <= 0 && !REG.job) {
     REG.scanT = 0.25;

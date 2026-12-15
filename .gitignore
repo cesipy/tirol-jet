@@ -3,3 +3,5 @@ tools/.cache/
 tools/physics/node_modules/
 tests/node_modules/
 tools/__pycache__/
+app/node_modules/
+app/dist/

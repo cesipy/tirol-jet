@@ -9,9 +9,14 @@
 import { ctx } from './ctx.js';
 import { save } from './save.js';
 
-export const LEVELS = ['low', 'medium', 'high'];
-const LABEL = { low: 'Niedrig', medium: 'Mittel', high: 'Hoch' };
+export const LEVELS = ['low', 'medium', 'high', 'ultra'];
+const LABEL = { low: 'Niedrig', medium: 'Mittel', high: 'Hoch', ultra: 'Ultra' };
 // pixelRatio is a cap (min with devicePixelRatio). particles = budget fraction (missiles.js / bombs.js read it).
+// 'ultra' (never auto-detected, for strong desktop cards): quality.name = 'ultra' but quality.level stays 'high', so every
+// module's low / medium / high table keeps working; modules with an extra ultra step read quality.name (photostream.js rings,
+// graphics.js TEX_R, trees.js radius / pool / LOD, buildings.js triangle budget). supersample: the scene renders at
+// devicePixelRatio x 1.5 (capped by pixelRatio) and is scaled down = supersampling on 1080p / 1440p screens; dynamic
+// resolution still backs off when the card cannot hold the frame rate.
 export const PRESETS = {
   low: {
     pixelRatio: 1.0, antialias: false, fpsCap: 30, bloom: false, bloomRes: 0.25, shadows: false, shadowCascades: 0, shadowMapSize: 0,
@@ -34,6 +39,14 @@ export const PRESETS = {
     buildingDetail: 2, buildingLodDist: 16000, particles: 1, particlesMax: 22000,
     hiresPhotos: true, anisotropy: 16, terrainLod: 1.6, hudPixelRatio: 2,
   },
+  ultra: {
+    as: 'high', supersample: 1.5,
+    pixelRatio: 2.0, antialias: false, fpsCap: 0, bloom: true, bloomRes: 1.0, shadows: true, shadowCascades: 3, shadowMapSize: 4096,
+    ao: true, aa: 'smaa', msaa: 4,
+    clouds: 'high', cloudSteps: 26, trees: true, treeRadius: 6000, treeMax: 130000,
+    buildingDetail: 2, buildingLodDist: 24000, particles: 1, particlesMax: 30000,
+    hiresPhotos: true, anisotropy: 16, terrainLod: 2.3, hudPixelRatio: 2,
+  },
 };
 // settings that only take effect after a reload (unless a module handles them in an onQualityChange hook)
 // (shadows, AO, bloom and anti-aliasing are applied live by graphics.js / postfx.js / shadows.js)
@@ -43,7 +56,8 @@ const MIN_PR = 0.75;
 // ------------------------------------------------------------------ detection
 function gpuName() {
   try {
-    const c = document.createElement('canvas'), gl = c.getContext('webgl2') || c.getContext('webgl');
+    const o = { powerPreference: 'high-performance' };   // same wish as the game's renderer (main.js): on a two-GPU machine name the card the game gets
+    const c = document.createElement('canvas'), gl = c.getContext('webgl2', o) || c.getContext('webgl', o);
     if (!gl) return '';
     const ext = gl.getExtension('WEBGL_debug_renderer_info');
     const r = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
@@ -110,7 +124,8 @@ export function detectLevel(gpu = gpuName(), env = {}) {
 const dpr = () => window.devicePixelRatio || 1;
 const fromLevel = level => {
   const p = PRESETS[level] || PRESETS.medium;
-  return { level, label: LABEL[level], ...p, pixelRatio: Math.min(dpr(), p.pixelRatio) };
+  const { as, ...f } = p, name = PRESETS[level] ? level : 'medium';
+  return { supersample: 1, ...f, level: as || name, name, label: LABEL[name], pixelRatio: Math.min(dpr() * (p.supersample || 1), p.pixelRatio) };
 };
 const gpu = gpuName();
 const urlQ = new URLSearchParams(location.search).get('q');
@@ -336,14 +351,14 @@ function setQuality(level, { save: store = true, msg = true } = {}) {
   }
   if (overlay) drawOverlay();
 }
-const cycleQuality = () => setQuality(LEVELS[(LEVELS.indexOf(quality.level) + 1) % LEVELS.length]);
+const cycleQuality = () => setQuality(LEVELS[(LEVELS.indexOf(quality.name) + 1) % LEVELS.length]);
 
 // menu selector: <select id="quality"> (values low|medium|high) or buttons with data-level
 let menuEl = null;
 function syncMenu() {
   if (!menuEl) return;
-  if (menuEl.tagName === 'SELECT') menuEl.value = quality.level;
-  else for (const b of menuEl.querySelectorAll('[data-level]')) b.classList.toggle('on', b.dataset.level === quality.level);
+  if (menuEl.tagName === 'SELECT') menuEl.value = quality.name;
+  else for (const b of menuEl.querySelectorAll('[data-level]')) b.classList.toggle('on', b.dataset.level === quality.name);
 }
 function hookMenu() {
   menuEl = document.getElementById('quality');
@@ -354,6 +369,17 @@ function hookMenu() {
     menuEl.addEventListener('keydown', e => e.stopPropagation());
   } else menuEl.addEventListener('click', e => { const b = e.target.closest('[data-level]'); if (b) setQuality(b.dataset.level); });
   menuEl.title = `GPU: ${gpu || 'unbekannt'} · auto: ${detectLevel(gpu)}`;
+  // settings sheet: the graphics card the browser gave the game. Linux laptops / desktops with an Intel or AMD iGPU next to an
+  // NVIDIA card: Chrome and Firefox ignore powerPreference there and render on the iGPU unless started with PRIME offload (README).
+  const info = document.getElementById('gpuInfo');
+  if (info) {
+    const m = gpu.match(/^ANGLE \(([^,]*),\s*([^,]*)/), name = (m ? m[2] : gpu).replace(/\s*(Direct3D|OpenGL|\(0x|\/PCIe).*$/i, '').trim();
+    const soft = /swiftshader|llvmpipe|lavapipe|softpipe|software|basic render/i.test(gpu);
+    const linuxIgpu = /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent) && !soft && !/nvidia|geforce|quadro|rtx|gtx/i.test(gpu);
+    info.textContent = !gpu ? 'Grafikkarte: unbekannt' : soft ? `Software-Renderer (${name}) – Hardwarebeschleunigung im Browser einschalten`
+      : `Grafikkarte: ${name}` + (linuxIgpu ? ' · NVIDIA-Karte eingebaut? Siehe README' : '');
+    info.title = gpu;
+  }
   syncMenu();
 }
 
@@ -379,7 +405,7 @@ function drawOverlay() {
     `CPU update ${f1(stats.updateMs)} ms · render ${f1(stats.renderMs)} ms`,
     info ? `calls ${info.render.calls}  tris ${fK(info.render.triangles)}  pts ${fK(info.render.points)}` : '',
     info ? `geo ${info.memory.geometries}  tex ${info.memory.textures}  programs ${info.programs?.length ?? '?'}` : '',
-    `quality ${q.level}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
+    `quality ${q.name}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
     db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ${dyn.rebases} rebases, ema ${f1(dyn.ema)})` : '',
     w?.lodStats ? `terrain LOD 1/2/4/8: ${w.lodStats.join(' / ')} (full ${w.stream?.full ?? '-'})` : '',
     '— per frame (ms) —',

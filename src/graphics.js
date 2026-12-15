@@ -435,7 +435,7 @@ function buildWaterMask() {
 // TEX_R + TEX_HYST. Hi-res photos get a colour gain matched to the overview (same area).
 const hiTextures = new Set();
 const anisoOf = () => Math.min(ctx.quality?.anisotropy || 4, ctx.renderer.capabilities.getMaxAnisotropy());
-const TEX_R = { low: 7000, medium: 12000, high: 18000 }, TEX_HYST = 6000, TEX_INFLIGHT = 3;
+const TEX_R = { low: 7000, medium: 12000, high: 18000, ultra: 26000 }, TEX_HYST = 6000, TEX_INFLIGHT = 3;
 const photo = { list: [], inflight: 0, queue: [], loaded: 0, dropped: 0, bytes: 0 };
 function chunkPhotoInit() {
   const w = ctx.world, hires = new Map((window.HIRES || []).map(h => [`${h.cx},${h.cy}`, h.img]));
@@ -482,7 +482,7 @@ function dropChunkPhoto(it) {
 }
 let photoScanT = 0;
 function pumpChunkPhotos(dt) {
-  const w = ctx.world, lvl = ctx.quality?.level || 'medium', R = TEX_R[lvl] || TEX_R.medium;
+  const w = ctx.world, lvl = ctx.quality?.level || 'medium', R = TEX_R[ctx.quality?.name] || TEX_R[lvl] || TEX_R.medium;
   if ((photoScanT -= dt) <= 0) {
     photoScanT = 0.2;
     const ahead = w.stream?.ahead, cand = [];

@@ -24,10 +24,32 @@ and opens the game in your browser (three.js is bundled in vendor/; only the web
 | `T` · `.`/`F4` · `P`/`F3` · `` ` ``/`F2` | time of day · weather · graphics quality · profiler |
 | `U` · `0` | kill cam on/off (Luftkampf) · photomesh prototype |
 | `M` · `Esc` · `9` | sound · pause/menu · restart the current mode (in flight: press twice) |
-| `Backspace` | skip the tutorial |
+| `Backspace` | end the tutorial (first flight: take-off, climb, turn, missile + gun on a practice target, flares) |
 
 On a Mac, F2/F3/F4 are media keys: use `` ` `` (profiler), `P` (graphics) and `.` (weather) instead.
 The game pauses by itself when the window loses focus.
+
+### Desktop app (Linux)
+`app/` wraps the game in Electron: its own window, no web server, and on Linux it starts itself on the NVIDIA card
+(PRIME render offload; `DRI_PRIME=1` with Mesa drivers) instead of the integrated GPU.
+```
+cd app && npm install
+npm start                # run from the repo
+npm run dist:linux       # app/dist: Tirol Jet-1.0.0.AppImage + tirol-jet_1.0.0_amd64.deb (x64; builds on macOS too)
+```
+Install: `sudo apt install ./tirol-jet_1.0.0_amd64.deb` (menu entry "Tirol Jet"), or `chmod +x "Tirol Jet-1.0.0.AppImage"` and run it.
+`F11` = full screen. `TIROLJET_GPU=default tirol-jet` keeps the desktop's default card. **Einstellungen → Grafik** shows the card in use.
+
+### Linux with an NVIDIA card next to an integrated GPU (in a browser)
+The game asks the browser for the fast GPU, but on Linux Chrome and Firefox ignore that wish and render on the integrated one.
+**Einstellungen → Grafik** shows which card the game got. To use the NVIDIA card (proprietary driver), start the browser with
+PRIME render offload and reload the game:
+```
+__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia google-chrome     # or: ... firefox
+```
+(Close every browser window first, otherwise the running browser process is reused. With the open-source driver:
+`DRI_PRIME=1 firefox`.) If the settings show a software renderer (llvmpipe / SwiftShader), switch on hardware acceleration in the
+browser settings and check `chrome://gpu`.
 
 Settings (graphics, difficulty, kill cam, invert, sound, free-flight start LOWI / München) are under **Einstellungen** in the menu.
 

@@ -42,6 +42,7 @@ const CONFIG = {
   low: { photo: [{ z: 16, n: 8 }], elev: { z: 14, n: 4 }, budget: 1, maxTiles: 2, lru: 32 },
   medium: { photo: [{ z: 15, n: 12 }, { z: 16, n: 12 }, { z: 17, n: 12 }, { z: 18, n: 12 }], elev: { z: 14, n: 6 }, budget: 2, maxTiles: 4, lru: 96 },
   high: { photo: [{ z: 15, n: 14 }, { z: 16, n: 14 }, { z: 17, n: 14 }, { z: 18, n: 14 }], elev: { z: 14, n: 8 }, budget: 3, maxTiles: 5, lru: 128 },
+  ultra: { photo: [{ z: 15, n: 16 }, { z: 16, n: 16 }, { z: 17, n: 16 }, { z: 18, n: 16 }], elev: { z: 14, n: 8 }, budget: 4, maxTiles: 6, lru: 160 },   // 4 × 4096² ≈ 360 MB
 };
 
 // ------------------------------------------------------------------------------------------------ shader extension
@@ -632,10 +633,10 @@ export async function init() {
   sendFix();   // (if dopfix.png was faster than this)
   ctx.photostream = { stats, rings: [], config: null, level: null, CONFIG, pending, uniforms: U, SLOTS };   // uniforms: the ring samplers, also read by buildings.js (photo roofs)
   loadSR();
-  build(ctx.quality?.level || 'medium');
+  build(ctx.quality?.name || ctx.quality?.level || 'medium');
   ctx.terrainExt.set(shaderExt());
   ctx.onQualityChange?.push(q => {
-    if ((q.level || 'medium') !== level) build(q.level);
+    if ((q.name || q.level || 'medium') !== level) build(q.name || q.level);
     else for (const rr of photoRings) rr.setAniso();
   });
   if (DEBUG) ctx.miniHooks.push(drawMini);

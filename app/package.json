@@ -1,0 +1,51 @@
+{
+  "name": "tirol-jet",
+  "productName": "Tirol Jet",
+  "version": "1.0.0",
+  "description": "Fighter jet over Innsbruck and the Inn valley on real terrain",
+  "homepage": "https://cesipy.github.io/tirol-combat/",
+  "author": "Cedric Sillaber",
+  "license": "UNLICENSED",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "selftest": "TIROLJET_SELFTEST=1 electron .",
+    "dist:linux": "electron-builder --linux AppImage deb --x64",
+    "dist:linux-arm": "electron-builder --linux AppImage --arm64"
+  },
+  "build": {
+    "appId": "io.github.cesipy.tiroljet",
+    "asar": true,
+    "files": [
+      "main.js",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "..",
+        "to": "game",
+        "filter": [
+          "index.html",
+          "src/**",
+          "vendor/**",
+          "data/**",
+          "!**/.DS_Store"
+        ]
+      }
+    ],
+    "directories": {
+      "output": "dist"
+    },
+    "linux": {
+      "category": "Game",
+      "executableName": "tirol-jet",
+      "synopsis": "Fighter jet over Tyrol",
+      "maintainer": "Cedric Sillaber"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

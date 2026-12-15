@@ -32,6 +32,8 @@ const PHOTO_URL = (z, x, y) => `https://mapsneu.wien.gv.at/basemap/bmaporthofoto
 const ELEV_URL = (z, x, y) => `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
 const TS = 256;                 // tile size (px)
 const PHOTO_LEVELS = 9;         // mip levels per tile: 256 .. 1 px
+const RETRY_FAST = [1.5, 4, 12];   // s until the 1st / 2nd / 3rd new attempt at a failed tile, then every RETRY_S
+const fails = new Map();           // tile key -> failed attempts
 const MAX_INFLIGHT = 10, MAX_INFLIGHT_ELEV = 2, RETRY_S = 60, FADE_S = 0.5;   // (tiles are ~10-25 KB: 10 in flight ≈ 60+ tiles/s)
 const SLOTS = 4;                // photo ring slots in the shader (0 = coarsest) = channels of the shared mask texture
 
@@ -320,7 +322,14 @@ const fetchElev = url => workerJob({ url });
 // > 1 % no-data white (the coarser ring / the baked photo, which is composited from both, shows there).
 // Live DOP tiles get the same colour correction as the baked photos (data/img/dopfix.png: desaturate by DOP_SAT, then a
 // per-channel low-frequency gain field towards Sentinel-2 / basemap.at tones, linear light), so they match.
+// Tiles come from the open-data WMTS "Luftbild Bayern" (by_dop, GoogleMapsCompatible grid, z <= 19 = the 20 cm photo, pre-cut
+// JPEGs with CORS * and max-age 1 d): ~60 ms per tile and ~65 tiles/s in flight. The WMS GetMap used before rendered every
+// tile on request and gave ~8 tiles/s under load, without cache headers - the rings stayed 2-9 % full in fast low flight
+// (tests/_photo_stream_measure.mjs). In a burst the WMTS answers some requests without the CORS header (a throttle; the same
+// URL is fine a moment later): failed tiles are asked again after RETRY_FAST seconds (schedule()). ?dopwms = the old WMS (comparison).
+const DOP_WMS = Q.has('dopwms');
 const DOP_URL = (z, x, y) => {
+  if (!DOP_WMS && z <= 19) return `https://wmtsod${1 + (x + y) % 3}.bayernwolke.de/wmts/by_dop/smerc/${z}/${x}/${y}`;   // 3 hosts, fixed per tile (HTTP cache)
   const m = t => t / 2 ** z * 2 * Math.PI * 6378137 - Math.PI * 6378137;
   return `https://geoservices.bayern.de/od/wms/dop/v1/dop40?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&LAYERS=by_dop40c&STYLES=&SRS=EPSG:3857&WIDTH=256&HEIGHT=256&FORMAT=image/jpeg&BBOX=${m(x)},${-m(y + 1)},${m(x + 1)},${-m(y)}`;
 };
@@ -495,7 +504,7 @@ function schedule() {
     const p = isElev ? fetchElev(ELEV_URL(r.z, tx, ty)) : fetchPhoto(photoSource(r.z, tx, ty), r.z, tx, ty);
     p.then(data => {
       inflight--; if (isElev) inflightElev--;
-      stats.loaded++;
+      stats.loaded++; if (fails.size) fails.delete(key);
       if (!r.alive) { if (data.close) data.close(); return; }
       if (r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 2; uploads.push({ r, s, tx, ty, data, key }); }
       else lruPut(key, data);
@@ -504,7 +513,9 @@ function schedule() {
       inflight--; if (isElev) inflightElev--;
       stats.failed++;
       if (DEBUG) console.warn('[ps] tile failed', key, String(err));
-      if (r.alive && r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + (/no data/.test(err) ? 1e6 : RETRY_S); }
+      const nf = (fails.get(key) || 0) + 1; if (fails.size > 4000) fails.clear(); fails.set(key, nf);
+      if (r.alive && r.state[s] === 1 && r.rTx[s] === tx && r.rTy[s] === ty) { r.state[s] = 4; r.retry[s] = performance.now() / 1000 + (/no data/.test(err) ? 1e6 : RETRY_FAST[nf - 1] ?? RETRY_S); }
+      if (active) schedule();
     });
   }
 }

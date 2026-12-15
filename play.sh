@@ -15,8 +15,12 @@ else
   trap 'kill $SERVER 2>/dev/null' EXIT
   sleep 1
 fi
+CHROME_FLAGS=()
 if [ -e /proc/driver/nvidia/version ]; then   # proprietary NVIDIA driver
   export __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia __VK_LAYER_NV_optimus=NVIDIA_only
+  # Chrome / Chromium run natively on Wayland and then render through Mesa on the integrated GPU, whatever these variables
+  # say: under X11 (XWayland on a Wayland desktop) they get the NVIDIA card. Firefox finds it on Wayland as well.
+  [ -n "$DISPLAY" ] && CHROME_FLAGS+=(--ozone-platform=x11)
   echo "Graphics: NVIDIA (PRIME render offload)"
 else
   export DRI_PRIME=1                          # Mesa drivers: second card if there is one, otherwise no effect
@@ -27,14 +31,17 @@ mkdir -p "$PROFILE"
 for B in google-chrome google-chrome-stable chromium chromium-browser brave-browser; do
   if command -v "$B" >/dev/null 2>&1; then
     echo "Tirol Jet: $URL in $B  (close the browser window to stop)"
-    "$B" --user-data-dir="$PROFILE/chromium" --no-first-run --ignore-gpu-blocklist --new-window "$URL" >/dev/null 2>&1
+    "$B" --user-data-dir="$PROFILE/chromium" --no-first-run --ignore-gpu-blocklist "${CHROME_FLAGS[@]}" --new-window "$URL" >/dev/null 2>&1
     exit 0
   fi
 done
 if command -v firefox >/dev/null 2>&1; then
   echo "Tirol Jet: $URL in firefox  (close the browser window to stop)"
-  mkdir -p "$PROFILE/firefox"
-  firefox --new-instance --profile "$PROFILE/firefox" "$URL" >/dev/null 2>&1
+  FXPROFILE="$PROFILE/firefox"
+  # the snap Firefox (Ubuntu's default) may not open hidden folders like ~/.local: it would not start at all
+  [ -x /snap/bin/firefox ] && FXPROFILE="$HOME/snap/firefox/common/tirol-jet-browser"
+  mkdir -p "$FXPROFILE"
+  firefox --new-instance --profile "$FXPROFILE" "$URL" >/dev/null 2>&1
   exit 0
 fi
 echo "No browser found (google-chrome, chromium, brave-browser, firefox). Open $URL yourself, started like this:"

@@ -48,8 +48,9 @@ The game asks the browser for the fast GPU, but on Linux Chrome and Firefox igno
 **Einstellungen → Grafik** shows which card the game got. To use the NVIDIA card (proprietary driver), start the browser with
 PRIME render offload and reload the game:
 ```
-__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia google-chrome     # or: ... firefox
+__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia google-chrome --ozone-platform=x11     # or: ... firefox
 ```
+(`--ozone-platform=x11`: on a Wayland desktop Chrome otherwise runs natively on Wayland and stays on the integrated GPU.)
 (Close every browser window first, otherwise the running browser process is reused. With the open-source driver:
 `DRI_PRIME=1 firefox`.) If the settings show a software renderer (llvmpipe / SwiftShader), switch on hardware acceleration in the
 browser settings and check `chrome://gpu`.

@@ -11,6 +11,7 @@
 import { ctx, THREE } from './ctx.js';
 import { save } from './save.js';
 import { UNLOCKS, unlockText } from './progress.js';
+import { L } from './i18n.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const V3 = THREE.Vector3, DEG = Math.PI / 180;
@@ -227,31 +228,31 @@ function canopyPt(z, th, grow = 0) {
 // locked ones (lock = unlock condition text, rule in progress.js UNLOCKS) need ctx.unlockLivery(id) (save unlocks.liveries).
 const RW = { disc: '#b8222e', tri: '#eeeeea' };   // Austrian roundel, full colour
 export const LIVERIES = [
-  { id: 'bundesheer', name: 'Bundesheer', sub: 'Luftstreitkräfte-Grau, wie 7L-WA in Zeltweg', top: '#7b8289', bot: '#a0a6ab', pattern: 'none',
+  { id: 'bundesheer', name: 'Bundesheer', sub: L('Air Force grey, like 7L-WA at Zeltweg', 'Luftstreitkräfte-Grau, wie 7L-WA in Zeltweg'), top: '#7b8289', bot: '#a0a6ab', pattern: 'none',
     roundel: RW, fin: 'flag', serial: 'rgba(48,52,56,0.85)', weather: 1, mat: { metalness: 0.28, roughness: 0.5 } },
-  { id: 'adler', name: 'Tiroler Adler', sub: 'Rot-Weiß-Rot mit dem Tiroler Adler am Leitwerk', top: '#eceeee', bot: '#f3f4f3', pattern: 'adler', colors: ['#c8102e'],
+  { id: 'adler', name: 'Tiroler Adler', sub: L('Red-white-red with the Tyrolean eagle on the fin', 'Rot-Weiß-Rot mit dem Tiroler Adler am Leitwerk'), top: '#eceeee', bot: '#f3f4f3', pattern: 'adler', colors: ['#c8102e'],
     roundel: RW, fin: 'eagle', serial: 'rgba(40,42,46,0.85)', weather: 0.45, mat: { metalness: 0.1, roughness: 0.32, clearcoat: 0.6, clearcoatRoughness: 0.15 } },
-  { id: 'nacht', name: 'Nachtschicht', sub: 'Nachttarn, Low-Vis-Kokarden', top: '#24282d', bot: '#2e3339', pattern: 'splinter', colors: ['#1a1d21', '#30353c'], seed: 11,
+  { id: 'nacht', name: L('Night shift', 'Nachtschicht'), sub: L('Night camo, low-vis roundels', 'Nachttarn, Low-Vis-Kokarden'), top: '#24282d', bot: '#2e3339', pattern: 'splinter', colors: ['#1a1d21', '#30353c'], seed: 11,
     roundel: { disc: '#3d434a', tri: '#565d65' }, fin: 'none', serial: 'rgba(92,98,106,0.85)', weather: 0.6, mat: { metalness: 0.2, roughness: 0.62 } },
-  { id: 'schnee', name: 'Schneetarn', sub: 'Alpiner Splittertarn, Weiß und Eisgrau', top: '#e2e8eb', bot: '#f1f4f5', pattern: 'splinter', colors: ['#aab8c3', '#c8d1d8', '#8d99a4'], seed: 5,
+  { id: 'schnee', name: L('Snow camo', 'Schneetarn'), sub: L('Alpine splinter camo, white and ice grey', 'Alpiner Splittertarn, Weiß und Eisgrau'), top: '#e2e8eb', bot: '#f1f4f5', pattern: 'splinter', colors: ['#aab8c3', '#c8d1d8', '#8d99a4'], seed: 5,
     roundel: { disc: '#97a3ad', tri: '#d6dde2' }, fin: 'lowvis', serial: 'rgba(110,118,126,0.85)', weather: 0.5, mat: { metalness: 0.12, roughness: 0.55 } },
-  { id: 'gluehen', name: 'Alpenglühen', sub: 'Abendrot über der Nordkette', top: '#e8706b', bot: '#f4e9d8', pattern: 'gradient', colors: ['#e8706b', '#f6b17a', '#b56f9a', '#5d4a8c'],
+  { id: 'gluehen', name: L('Alpenglow', 'Alpenglühen'), sub: L('Sunset glow over the Nordkette', 'Abendrot über der Nordkette'), top: '#e8706b', bot: '#f4e9d8', pattern: 'gradient', colors: ['#e8706b', '#f6b17a', '#b56f9a', '#5d4a8c'],
     roundel: RW, fin: 'flag', serial: 'rgba(255,240,226,0.92)', weather: 0.35, mat: { metalness: 0.25, roughness: 0.34, clearcoat: 0.8, clearcoatRoughness: 0.1 } },
-  { id: 'retro', name: 'Retro 60s', sub: 'Blankes Metall, Tagesleuchtfarbe, rote Nase', top: '#c4c9ce', bot: '#cdd1d4', pattern: 'retro', colors: ['#ff5a1f', '#c8102e', '#141618'],
+  { id: 'retro', name: 'Retro 60s', sub: L('Bare metal, dayglo, red nose', 'Blankes Metall, Tagesleuchtfarbe, rote Nase'), top: '#c4c9ce', bot: '#cdd1d4', pattern: 'retro', colors: ['#ff5a1f', '#c8102e', '#141618'],
     roundel: RW, fin: 'flag', serial: 'rgba(30,32,36,0.9)', weather: 0.3, mat: { metalness: 0.88, roughness: 0.3, clearcoat: 0.3, clearcoatRoughness: 0.2 } },
-  { id: 'foehn', name: 'Föhn', sub: 'Föhnfenster: Himmelblau mit Windfahnen', top: '#4f7fae', bot: '#bcd0e0', pattern: 'streaks', colors: ['#eef3f6', '#f3c9a0'], seed: 3,
+  { id: 'foehn', name: 'Föhn', sub: L('Föhn window: sky blue with wind streaks', 'Föhnfenster: Himmelblau mit Windfahnen'), top: '#4f7fae', bot: '#bcd0e0', pattern: 'streaks', colors: ['#eef3f6', '#f3c9a0'], seed: 3,
     roundel: RW, fin: 'flag', serial: 'rgba(240,245,250,0.9)', weather: 0.4, mat: { metalness: 0.2, roughness: 0.4, clearcoat: 0.5, clearcoatRoughness: 0.15 } },
-  { id: 'gletscher', name: 'Gletscher', sub: 'Digitaltarn in Gletschereis-Blau', top: '#bcd8e6', bot: '#e2eff5', pattern: 'digital', colors: ['#dcedf5', '#9cc4da', '#5f93b3', '#2f5f80'], seed: 9,
+  { id: 'gletscher', name: L('Glacier', 'Gletscher'), sub: L('Digital camo in glacier-ice blue', 'Digitaltarn in Gletschereis-Blau'), top: '#bcd8e6', bot: '#e2eff5', pattern: 'digital', colors: ['#dcedf5', '#9cc4da', '#5f93b3', '#2f5f80'], seed: 9,
     roundel: { disc: '#4d7a96', tri: '#c9e0ec' }, fin: 'lowvis', serial: 'rgba(40,80,108,0.85)', weather: 0.4, mat: { metalness: 0.15, roughness: 0.5 } },
-  { id: 'poster', name: 'Alpen-Poster', sub: 'Nachtblau, Creme, Messing: die Farben des Plakats', top: '#14213a', bot: '#e6dcc4', pattern: 'poster', colors: ['#c8102e', '#c9a45c'],
+  { id: 'poster', name: L('Alpine poster', 'Alpen-Poster'), sub: L('Night blue, cream, brass: the colours of the poster', 'Nachtblau, Creme, Messing: die Farben des Plakats'), top: '#14213a', bot: '#e6dcc4', pattern: 'poster', colors: ['#c8102e', '#c9a45c'],
     roundel: { disc: '#c8102e', tri: '#e6dcc4', ring: '#c9a45c' }, fin: 'flag', serial: 'rgba(201,164,92,0.95)', weather: 0.35, mat: { metalness: 0.2, roughness: 0.38, clearcoat: 0.7, clearcoatRoughness: 0.12 } },
-  { id: 'gold', name: 'Goldenes Dachl', sub: '2.657 feuervergoldete Schindeln', top: '#d8a93b', bot: '#c99a34', pattern: 'gold', colors: [],
+  { id: 'gold', name: 'Goldenes Dachl', sub: L('2,657 fire-gilded shingles', '2.657 feuervergoldete Schindeln'), top: '#d8a93b', bot: '#c99a34', pattern: 'gold', colors: [],
     roundel: { disc: '#141414', tri: null }, fin: 'none', serial: 'rgba(20,20,20,0.9)', weather: 0.15, mat: { metalness: 1, roughness: 0.25, clearcoat: 0.4, clearcoatRoughness: 0.1 } },
-  { id: 'custom', name: 'Eigenbau', sub: 'Zwei Farben und ein Muster nach Wahl', custom: true, a: '#2f5d50', b: '#d9c9a0', pattern: 'splinter',
+  { id: 'custom', name: L('Custom', 'Eigenbau'), sub: L('Two colours and a pattern of your choice', 'Zwei Farben und ein Muster nach Wahl'), custom: true, a: '#2f5d50', b: '#d9c9a0', pattern: 'splinter',
     roundel: RW, fin: 'flag', serial: 'rgba(30,32,36,0.85)', weather: 0.6, mat: { metalness: 0.25, roughness: 0.45, clearcoat: 0.3, clearcoatRoughness: 0.2 } },
 ];
 for (const L of LIVERIES) if (UNLOCKS[L.id]) L.lock = unlockText(L.id);   // progress.js rules (rank / race medal), unlocked by logbook.js
-export const CUSTOM_PATTERNS = [['none', 'Zweifarbig'], ['splinter', 'Splitter'], ['blotch', 'Flecken'], ['digital', 'Digital'], ['streaks', 'Streifen'], ['gradient', 'Verlauf']];
+export const CUSTOM_PATTERNS = [['none', L('Two-tone', 'Zweifarbig')], ['splinter', L('Splinter', 'Splitter')], ['blotch', L('Blotches', 'Flecken')], ['digital', 'Digital'], ['streaks', L('Streaks', 'Streifen')], ['gradient', L('Gradient', 'Verlauf')]];
 const unlockSet = () => new Set(save.get('unlocks.liveries', []));
 export const liveryUnlocked = id => { const L = LIVERIES.find(l => l.id === id); return !!L && (!L.lock || unlockSet().has(id)); };
 export function unlockLivery(id) {

@@ -11,6 +11,7 @@
 //   ctx.tutorial = { state, steps, target, step(), skip(), next(), begin(), reset() } for tests.
 import { ctx, THREE } from './ctx.js';
 import { save } from './save.js';
+import { L, de } from './i18n.js';
 
 const DEG = Math.PI / 180, STUCK_T = 30;
 let force = new URLSearchParams(location.search).has('tutorial');
@@ -23,7 +24,8 @@ const k = (...keys) => keys.map(x => `<kbd>${x}</kbd>`).join('');
 const agl = p => p.pos.y - ctx.world.heightAt(p.pos.x, p.pos.z);
 const hdgOf = p => Math.atan2(p.fwd.x, -p.fwd.z);
 const pull = () => ctx.game.invert ? `${k('W')}/${k('↑')}` : `${k('S')}/${k('↓')}`;
-const km = d => (d / 1000).toFixed(1).replace('.', ',') + ' km';
+const km = d => de ? (d / 1000).toFixed(1).replace('.', ',') + ' km' : (d / 1000).toFixed(1) + ' km';
+const SPACE = L('Space', 'Leer');
 const kmh = p => Math.round(p.speed * 3.6);
 
 // ---- practice target
@@ -37,7 +39,7 @@ function buildTarget() {
   const bk = new THREE.Mesh(new THREE.BoxGeometry(4, 3, 4), new THREE.MeshStandardMaterial({ color: 0x7a5530 })); bk.position.y = -25; g.add(bk);
   g.visible = false; ctx.scene.add(g);
   T.g = g;
-  T.target = { pos: g.position, vel: new THREE.Vector3(), radius: 20, alive: false, kind: 'target', name: 'Übungsziel', hit: src => hitTarget(src) };
+  T.target = { pos: g.position, vel: new THREE.Vector3(), radius: 20, alive: false, kind: 'target', name: L('Practice target', 'Übungsziel'), hit: src => hitTarget(src) };
 }
 function hitTarget(src) {
   if (!T.on || T.dead) return;
@@ -83,81 +85,91 @@ function keepTarget(p) {
 function whereTarget(p) {
   const d = _r.copy(T.g.position).sub(p.pos).length();
   const a = Math.atan2(_r.dot(p.right), _r.dot(p.fwd)) / DEG;
-  const dir = Math.abs(a) < 20 ? 'voraus' : Math.abs(a) > 130 ? 'hinter dir' : a < 0 ? '← links' : 'rechts →';
-  return `Ziel ${km(d)} · ${dir}`;
+  const dir = Math.abs(a) < 20 ? L('ahead', 'voraus') : Math.abs(a) > 130 ? L('behind you', 'hinter dir') : a < 0 ? L('← left', '← links') : L('right →', 'rechts →');
+  return `${L('Target', 'Ziel')} ${km(d)} · ${dir}`;
 }
 
 // check(p, dt) -> progress 0..1 (>= 1 = done). status(p) -> live line under the text (what to do right now).
 // hint: 'stats' (#stats cluster glow), 'speed' / 'heading' / 'alt' (HUD canvas brackets). enter / leave: step set-up.
 const STEPS = [
   { de: 'Schub geben', en: 'Throttle up', hint: 'stats',
-    body: () => `Halte ${k('⇧')} oder ${k('R')} bis Vollgas — die Parkbremse löst sich.<i>Hold Shift or R to full throttle (afterburner).</i>`,
-    status: p => S.t > 8 && p.throttle < 0.5 ? 'Taste <b>halten</b>, nicht tippen' : `Schub ${Math.round(p.throttle * 100)} %`,
+    body: () => L(`Hold ${k('⇧')} or ${k('R')} until full throttle — the parking brake releases.`,
+      `Halte ${k('⇧')} oder ${k('R')} bis Vollgas — die Parkbremse löst sich.<i>Hold Shift or R to full throttle (afterburner).</i>`),
+    status: p => S.t > 8 && p.throttle < 0.5 ? L('<b>Hold</b> the key, do not tap it', 'Taste <b>halten</b>, nicht tippen') : `${L('Throttle', 'Schub')} ${Math.round(p.throttle * 100)} %`,
     check: p => !p.onGround ? 1 : Math.min(1, p.throttle / 0.9 - 1e-3) + (p.throttle > 0.9 ? 1 : 0) },
   { de: 'Abheben', en: 'Rotate & lift off', hint: 'speed',
-    body: () => `Bei ~280 km/h mit ${pull()} die Nase heben.<i>At ~280 km/h pull back to raise the nose.</i>`,
-    status: p => !p.onGround ? 'Abgehoben — weiter steigen' : p.throttle < 0.9 ? `Mehr Schub: ${k('⇧')} halten`
-      : kmh(p) < 280 ? `${kmh(p)} / 280 km/h` : `<b>Jetzt ziehen!</b> ${pull()}`,
+    body: () => L(`At about 280 km/h pull back with ${pull()} to raise the nose.`,
+      `Bei ~280 km/h mit ${pull()} die Nase heben.<i>At ~280 km/h pull back to raise the nose.</i>`),
+    status: p => !p.onGround ? L('Airborne — keep climbing', 'Abgehoben — weiter steigen') : p.throttle < 0.9 ? L(`More throttle: hold ${k('⇧')}`, `Mehr Schub: ${k('⇧')} halten`)
+      : kmh(p) < 280 ? `${kmh(p)} / 280 km/h` : L(`<b>Pull now!</b> ${pull()}`, `<b>Jetzt ziehen!</b> ${pull()}`),
     check: p => p.onGround ? 0.7 * Math.min(1, p.speed * 3.6 / 280) : 0.7 + 0.3 * Math.min(1, agl(p) / 30) + (agl(p) > 30 ? 1 : 0) },
   { de: 'Fahrwerk ein', en: 'Gear up', hint: 'stats',
-    body: () => `Drücke ${k('G')} — das Fahrwerk fährt ein.<i>Press G to retract the landing gear.</i>`,
-    status: p => p.gear ? '' : 'Fährt ein …',
+    body: () => L(`Press ${k('G')} to retract the landing gear.`,
+      `Drücke ${k('G')} — das Fahrwerk fährt ein.<i>Press G to retract the landing gear.</i>`),
+    status: p => p.gear ? '' : L('Retracting …', 'Fährt ein …'),
     check: p => p.gear ? 0 : 1 - p.gearPos + (p.gearPos < 0.05 ? 1 : 0) },
   { de: 'Steigen', en: 'Climb', hint: 'alt',
-    body: () => `Steig auf <b>${S.goal} m</b>: Nase mit ${pull()} etwa 15° über den Horizont. Die Höhe steht rechts im HUD.<i>Climb to ${S.goal} m; altitude is on the right.</i>`,
+    body: () => L(`Climb to <b>${S.goal} m</b>: hold the nose about 15° above the horizon with ${pull()}. Your altitude is on the right of the HUD.`,
+      `Steig auf <b>${S.goal} m</b>: Nase mit ${pull()} etwa 15° über den Horizont. Die Höhe steht rechts im HUD.<i>Climb to ${S.goal} m; altitude is on the right.</i>`),
     enter: p => { S.alt0 = p.pos.y; S.goal = Math.ceil((p.pos.y + 450) / 100) * 100; },
-    status: p => kmh(p) < 235 ? '<b>Zu langsam</b> — Nase senken, Vollgas' : p.vs < -3 ? `${Math.round(p.pos.y)} / ${S.goal} m · Nase hoch`
-      : `${Math.round(p.pos.y)} / ${S.goal} m`,
+    status: p => kmh(p) < 235 ? L('<b>Too slow</b> — lower the nose, full throttle', '<b>Zu langsam</b> — Nase senken, Vollgas')
+      : p.vs < -3 ? `${Math.round(p.pos.y)} / ${S.goal} m · ${L('nose up', 'Nase hoch')}` : `${Math.round(p.pos.y)} / ${S.goal} m`,
     check: p => p.pos.y >= S.goal ? 1 : Math.max(0, (p.pos.y - S.alt0) / (S.goal - S.alt0)) * 0.99 },
   { de: 'Kurven fliegen', en: 'Make a turn', hint: 'heading',
-    body: () => `Erst mit ${k('A')}/${k('D')} in Schräglage rollen, dann mit ${pull()} ziehen — dreh um 90°.<i>Roll with A/D, then pull: change heading by 90°.</i>`,
+    body: () => L(`First roll into a bank with ${k('A')}/${k('D')}, then pull with ${pull()} — turn through 90°.`,
+      `Erst mit ${k('A')}/${k('D')} in Schräglage rollen, dann mit ${pull()} ziehen — dreh um 90°.<i>Roll with A/D, then pull: change heading by 90°.</i>`),
     enter: p => { S.acc = 0; S.lastHdg = hdgOf(p); },
-    status: p => agl(p) < 250 ? '<b>Zu tief</b> — erst steigen' : `${Math.min(90, Math.round(Math.abs(S.acc) / DEG))}° / 90°`,
+    status: p => agl(p) < 250 ? L('<b>Too low</b> — climb first', '<b>Zu tief</b> — erst steigen') : `${Math.min(90, Math.round(Math.abs(S.acc) / DEG))}° / 90°`,
     check: p => {
       const h = hdgOf(p); let d = h - S.lastHdg; S.lastHdg = h;
       d = (d + Math.PI * 3) % (Math.PI * 2) - Math.PI; S.acc += d;
       return Math.abs(S.acc) / (90 * DEG);
     } },
   { de: 'Rakete', en: 'Missile shot', target: true,
-    body: () => `Vor dir schwebt ein rot-weißes <b>Übungsziel</b>. Nase drauf, auf <b>LOCK</b> warten, dann ${k('X')}.`
-      + `<i>Point at the practice target, wait for LOCK, fire with X. ${k('Tab')} switches targets.</i>`,
+    body: () => L(`A red and white <b>practice target</b> floats ahead of you. Point the nose at it, wait for <b>LOCK</b>, then press ${k('X')}. ${k('Tab')} switches targets.`,
+      `Vor dir schwebt ein rot-weißes <b>Übungsziel</b>. Nase drauf, auf <b>LOCK</b> warten, dann ${k('X')}.`
+      + `<i>Point at the practice target, wait for LOCK, fire with X. ${k('Tab')} switches targets.</i>`),
     enter: () => { S.launched = false; useTarget(3200, 1200, 20, 40); },
     status: p => {
-      const L = ctx.missiles?.lock, mine = L?.tgt === T.target;
-      if (S.launched && mine) return 'Fox Two — Rakete unterwegs';
-      if (mine && L.locked) return `<b>LOCK</b> — jetzt ${k('X')}`;
-      if (mine && L.vis) return 'Aufschalten … Nase drauf halten';
-      if (L?.tgt && !mine && Math.abs(Math.atan2(_r.copy(T.g.position).sub(p.pos).dot(p.right), _r.dot(p.fwd))) < 30 * DEG) return `Anderes Ziel gewählt — ${k('Tab')} drücken`;
+      const lk = ctx.missiles?.lock, mine = lk?.tgt === T.target;
+      if (S.launched && mine) return L('Fox Two — missile away', 'Fox Two — Rakete unterwegs');
+      if (mine && lk.locked) return L(`<b>LOCK</b> — press ${k('X')} now`, `<b>LOCK</b> — jetzt ${k('X')}`);
+      if (mine && lk.vis) return L('Locking … keep the nose on it', 'Aufschalten … Nase drauf halten');
+      if (lk?.tgt && !mine && Math.abs(Math.atan2(_r.copy(T.g.position).sub(p.pos).dot(p.right), _r.dot(p.fwd))) < 30 * DEG) return L(`Other target selected — press ${k('Tab')}`, `Anderes Ziel gewählt — ${k('Tab')} drücken`);
       return whereTarget(p);
     },
     check: () => {
       if (T.dead) return 1;
-      const L = ctx.missiles?.lock, mine = L?.tgt === T.target;
-      return S.launched ? 0.8 : mine && L.locked ? 0.6 : mine && L.vis ? 0.15 + 0.4 * Math.min(1, L.t) : 0.05;
+      const lk = ctx.missiles?.lock, mine = lk?.tgt === T.target;
+      return S.launched ? 0.8 : mine && lk.locked ? 0.6 : mine && lk.vis ? 0.15 + 0.4 * Math.min(1, lk.t) : 0.05;
     } },
   { de: 'Kanone', en: 'Guns', target: true,
-    body: () => `Neues Ziel. Flieg näher ran, ziel mit dem Kreuz in der Bildmitte und feuere mit ${k('Leer')} kurze Stöße.`
-      + `<i>Close in, aim with the gun cross, fire short bursts with Space (range ~1 km).</i>`,
+    body: () => L(`A new target. Close in, aim with the cross in the middle of the screen and fire short bursts with ${k(SPACE)} (range about 1 km).`,
+      `Neues Ziel. Flieg näher ran, ziel mit dem Kreuz in der Bildmitte und feuere mit ${k(SPACE)} kurze Stöße.`
+      + `<i>Close in, aim with the gun cross, fire short bursts with Space (range ~1 km).</i>`),
     enter: () => { S.fired = false; useTarget(2200, 450, 26, 0); },
     status: p => {
       if (T.dead) return '';
       const d = _r.copy(T.g.position).sub(p.pos).length(), on = _r.dot(p.fwd) / d > Math.cos(6 * DEG);
-      return d < 1200 && on ? `<b>Feuer!</b> ${k('Leer')} · ${km(d)}` : d < 1200 ? `${km(d)} · Kreuz aufs Ziel` : whereTarget(p);
+      return d < 1200 && on ? `<b>${L('Fire!', 'Feuer!')}</b> ${k(SPACE)} · ${km(d)}` : d < 1200 ? `${km(d)} · ${L('cross on the target', 'Kreuz aufs Ziel')}` : whereTarget(p);
     },
     check: () => {
       if (T.dead && T.by === 'gun') return 1;
-      if (T.dead) { placeTarget(); ctx.showMsg('<span style="font-size:22px">Diesmal mit der Kanone</span>', 1.5); }
+      if (T.dead) { placeTarget(); ctx.showMsg(`<span style="font-size:22px">${L('With the cannon this time', 'Diesmal mit der Kanone')}</span>`, 1.5); }
       return S.fired ? 0.3 : 0;
     } },
   { de: 'Täuschkörper', en: 'Flares', hint: 'stats',
-    body: () => `Gegnerische Raketen lenkst du mit ${k('Z')} ab: Täuschkörper werfen und hart wegkurven. Probier es einmal.`
-      + `<i>Press Z to drop flares and chaff, then turn hard.</i>`,
+    body: () => L(`Enemy missiles are shaken off with ${k('Z')}: drop flares and chaff, then turn away hard. Try it once.`,
+      `Gegnerische Raketen lenkst du mit ${k('Z')} ab: Täuschkörper werfen und hart wegkurven. Probier es einmal.`
+      + `<i>Press Z to drop flares and chaff, then turn hard.</i>`),
     enter: () => { S.flared = false; },
     check: () => S.flared ? 1 : 0 },
-  { de: 'Fertig', en: 'Ready — viel Spaß!', next: true, last: true,
-    body: () => `<span class="tut-grid"><span>${k('B')} Bremse</span><span>${k('C')} Cockpit</span><span>${k('V')} Bombe</span><span>${k('O')} Fotomodus</span></span>`
+  { de: 'Fertig', en: L('Ready — have fun!', 'Ready — viel Spaß!'), next: true, last: true,
+    body: () => L(`<span class="tut-grid"><span>${k('B')} Brakes</span><span>${k('C')} Cockpit</span><span>${k('V')} Bomb</span><span>${k('O')} Photo mode</span></span>`
+      + `From now on the drones fight back. In the menu: <b>Landing check</b>, <b>Air combat</b> and every key under <b>Controls</b>.`,
+      `<span class="tut-grid"><span>${k('B')} Bremse</span><span>${k('C')} Cockpit</span><span>${k('V')} Bombe</span><span>${k('O')} Fotomodus</span></span>`
       + `Ab jetzt wehren sich die Drohnen. Im Menü: <b>Landeprüfung</b>, <b>Luftkampf</b> und alle Tasten unter <b>Steuerung</b>.`
-      + `<i>The drones now fight back. All keys: menu → Steuerung.</i>`,
+      + `<i>The drones now fight back. All keys: menu → Steuerung.</i>`),
     check: () => S.t > 25 ? 1 : 0 },
 ];
 
@@ -200,12 +212,13 @@ body.hud-off #tut, body:has(#menu[style*="flex"]) #tut { display: none !importan
 body.tut-stats #stats { animation: tutGlow 1.2s ease-in-out infinite; }
 `;
 let card = null, el = {};
+const NEXT = L('Next ›', 'Weiter ›');
 function buildDom() {
   const st = document.createElement('style'); st.id = 'tutStyle'; st.textContent = CSS; document.head.appendChild(st);
   card = document.createElement('div'); card.id = 'tut'; card.hidden = true;
   card.innerHTML = `<div class="hd"><span class="no"></span><span class="ti"></span><span class="of"></span></div>
     <div class="bd"></div><div class="st"></div><div class="bar"><b></b></div>
-    <div class="ft"><span class="ok">✓ Geschafft</span><button class="sk" title="Tutorial beenden">Beenden<kbd>⌫</kbd></button><button class="go">Weiter ›</button></div>`;
+    <div class="ft"><span class="ok">✓ ${L('Done', 'Geschafft')}</span><button class="sk" title="${L('End the tutorial', 'Tutorial beenden')}">${L('End', 'Beenden')}<kbd>⌫</kbd></button><button class="go">${NEXT}</button></div>`;
   document.body.appendChild(card);
   for (const c of ['no', 'ti', 'of', 'bd', 'st', 'ok', 'sk', 'go']) el[c] = card.querySelector('.' + c);
   el.bar = card.querySelector('.bar b');
@@ -218,13 +231,13 @@ function buildDom() {
 function render() {
   const st = STEPS[S.i];
   el.no.textContent = S.i + 1;
-  el.ti.innerHTML = `${st.de}<span class="en">${st.en}</span>`;
+  el.ti.innerHTML = de ? `${st.de}<span class="en">${st.en}</span>` : st.en;   // German: English subtitle, as before
   el.of.textContent = `${S.i + 1} / ${STEPS.length}`;
   el.bd.innerHTML = st.body();
   el.st.innerHTML = S.st = '';
   S.skipOn = !!st.next;
   el.go.style.display = st.next ? '' : 'none';
-  el.go.textContent = st.last ? 'Los geht\'s ›' : 'Weiter ›'; el.go.title = '';
+  el.go.textContent = st.last ? L('Let\'s go ›', 'Los geht\'s ›') : NEXT; el.go.title = '';
   el.sk.style.display = st.last ? 'none' : '';
   card.classList.remove('done');
   el.bar.style.width = '0%';
@@ -315,7 +328,7 @@ function targetArrow(hx, w, h) {
   hx.beginPath(); hx.moveTo(18, 0); hx.lineTo(-8, -11); hx.lineTo(-2, 0); hx.lineTo(-8, 11); hx.closePath(); hx.fill();
   hx.restore();
   hx.save(); hx.globalAlpha = 0.9; hx.fillStyle = amb; hx.font = `700 12px ${ctx.hudStyle?.font || 'sans-serif'}`; hx.textAlign = 'center'; hx.textBaseline = 'middle';
-  hx.fillText('ZIEL', w / 2 + c * (R - 30), h / 2 + sn * (R - 30)); hx.restore();
+  hx.fillText(L('TARGET', 'ZIEL'), w / 2 + c * (R - 30), h / 2 + sn * (R - 30)); hx.restore();
 }
 
 export function init() {
@@ -355,7 +368,7 @@ export function update(dt) {
   if (paused) return;
   // crash: hold the card, then restart the current step once the replacement jet is up
   if (!plane.alive) {
-    if (S.wasAlive) { S.wasAlive = false; card.classList.remove('done'); el.bd.innerHTML = 'Kein Problem — gleich nochmal.<i>Crashed. This step starts again after the respawn.</i>'; el.st.innerHTML = S.st = ''; el.bar.style.width = '0%'; }
+    if (S.wasAlive) { S.wasAlive = false; card.classList.remove('done'); el.bd.innerHTML = L('No problem — this step starts again after the respawn.', 'Kein Problem — gleich nochmal.<i>Crashed. This step starts again after the respawn.</i>'); el.st.innerHTML = S.st = ''; el.bar.style.width = '0%'; }
     return;
   }
   if (!S.wasAlive) { S.wasAlive = true; enter(plane.onGround ? 0 : S.i); }   // back on the runway (crash during take-off): from step 1
@@ -370,7 +383,7 @@ export function update(dt) {
     const t = st.status(plane) || '';
     if (t !== S.st) el.st.innerHTML = S.st = t;
   }
-  if (!S.skipOn && S.t > STUCK_T) { S.skipOn = true; el.go.style.display = ''; el.go.textContent = 'Weiter ›'; el.go.title = 'Diesen Schritt überspringen'; }
+  if (!S.skipOn && S.t > STUCK_T) { S.skipOn = true; el.go.style.display = ''; el.go.textContent = NEXT; el.go.title = L('Skip this step', 'Diesen Schritt überspringen'); }
   const pc = Math.round(Math.max(0, Math.min(1, p)) * 100);
   if (pc !== S.prog) { S.prog = pc; el.bar.style.width = pc + '%'; }
 }

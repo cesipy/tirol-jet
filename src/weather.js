@@ -13,6 +13,7 @@
 //      ctx.setWeather(id) · key . (Period) or F4 cycles · URL ?weather=klar|inversion|foehn|schnee|gewitter (not saved)
 import { ctx, THREE } from './ctx.js';
 import { save as store } from './save.js';
+import { L } from './i18n.js';
 import { ATMOS_GLSL, ATM_UNIFORMS, WX, refreshAtmosphere, SUN_DIR } from './sky.js';
 
 const KEYS = ['Period', 'F4'];
@@ -28,9 +29,9 @@ const NEUTRAL = {
 };
 const P = (id, name, o) => ({ id, name, v: { ...NEUTRAL, ...o } });
 export const WEATHERS = [
-  P('klar', 'Klar', {}),
+  P('klar', L('Clear', 'Klar'), {}),
   // winter high pressure: cold air pool in the Inn valley under a sharp inversion, sunny and clear above, old snow up high
-  P('inversion', 'Inversion · Nebelmeer', {
+  P('inversion', L('Inversion · sea of fog', 'Inversion · Nebelmeer'), {
     fog: 1, fogTop: 1080, betaMul: 0.75, cloud: [-0.4, 3000, 1700, 0.4, 0], cloudW: 1, cirrusMul: 0.5,
     snow: 0.85, snowLine: 1650, wValley: 0.25, wSynoptic: 0.6, wGust: 0.55, sat: 1.02,
   }),
@@ -40,13 +41,13 @@ export const WEATHERS = [
     lentic: 1, wall: 1, wValley: 0.15, wSynoptic: 0.5, wFoehn: 3.2, wGust: 1.6, sat: 1.1, tint: [1.05, 1.0, 0.93], expMul: 0.97,
   }),
   // north-west snowfall: low overcast deck, fresh snow down to ~1,300 m, flakes, flat cool light
-  P('schnee', 'Schneefall', {
+  P('schnee', L('Snowfall', 'Schneefall'), {
     snow: 1, snowLine: 1300, grey: 0.88, sunMul: 0.9, ambMul: 1.05, deckSun: 0.86, deckBase: 1850, deckTop: 2650, deckFog: 1,
     cloud: [1.2, 1850, 1500, 0.9, 1], cloudW: 1, cirrusMul: 0, betaMul: 5, scaleMul: 1.4, expMul: 1.4, envMul: 0.8,
     snowfall: 1, wValley: 0.6, wSynoptic: 1.2, wGust: 1.2, sat: 0.8, tint: [0.95, 0.99, 1.07],
   }),
   // summer thunderstorm: dark deck, cumulonimbus over the Karwendel, rain, lightning
-  P('gewitter', 'Gewitter', {
+  P('gewitter', L('Thunderstorm', 'Gewitter'), {
     grey: 0.6, sunMul: 0.55, ambMul: 0.8, deckBase: 2600,
     cloud: [0.5, 2500, 1900, 1.9, 1], cloudW: 1, cirrusMul: 0.2, betaMul: 2.6, scaleMul: 1.3, expMul: 1.2, envMul: 0.7,
     rain: 1, cb: 1, storm: 1, wSynoptic: 1.5, wGust: 1.8, sat: 0.85, tint: [0.95, 1.0, 1.05], snowLine: 2900, snow: 0.4,
@@ -81,7 +82,7 @@ export function setWeather(id, secs = 4, save = true) {
 const cycle = () => setWeather(WEATHERS[(WEATHERS.indexOf(to) + 1) % WEATHERS.length]);
 
 const api = {
-  id: 'klar', name: 'Klar', list: WEATHERS.map(w => ({ id: w.id, name: w.name })),
+  id: 'klar', name: WEATHERS[0].name, list: WEATHERS.map(w => ({ id: w.id, name: w.name })),
   set: setWeather, cycle, grade, onChange: listeners,
   get fogTop() { return to.v.fogTop; },
   set fogTop(m) { for (const w of WEATHERS) if (w.v.fog > 0) w.v.fogTop = m; if (from) from.fogTop = m; cur.fogTop = m; },
@@ -509,7 +510,7 @@ export async function init() {
   ctx.input.onPress(code => {
     if (!KEYS.includes(code)) return;
     const name = cycle();
-    ctx.showMsg(`<span style="font-size:22px">Wetter: ${name}</span>`, 1.8);
+    ctx.showMsg(`<span style="font-size:22px">${L('Weather', 'Wetter')}: ${name}</span>`, 1.8);
   });
   ctx.statHooks?.push(() => to.id === 'klar' ? '' : `<span class="k">WX</span>${to.name}`);
 }

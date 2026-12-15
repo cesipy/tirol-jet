@@ -18,6 +18,7 @@
 //    fast (debug burn multiplier, ?fuelfast=N) }. Pure maths exported for tests/unit/fuel.test.mjs.
 import { ctx, THREE } from './ctx.js';
 import { save } from './save.js';
+import { L, de } from './i18n.js';
 import { FM } from './flight.js';
 import { FAEB } from './faeb.js';
 
@@ -94,7 +95,7 @@ function service(dt) {
   if (!P.onGround) { if (P.airT > 3) S.svcDone = false; if (S.svc) S.svc = null; return; }
   const here = P.alive && !P.doomed && rwDist(P.pos) < FUEL.serviceR;
   const stopped = (P.gSpeed ?? P.speed) < 1;
-  if (S.svc && !stopped) { S.svc = null; ctx.showMsg('Betankung abgebrochen', 1.5); return; }
+  if (S.svc && !stopped) { S.svc = null; ctx.showMsg(L('Refuelling aborted', 'Betankung abgebrochen'), 1.5); return; }
   if (!S.svc) {
     if (S.svcDone || !here || !stopped || P.landRoll || ctx.game.mode === 'landing' || !needsService()) return;   // (check ride: graded stop)
     S.svc = { t: 0, fuel0: S.fuel };
@@ -105,7 +106,7 @@ function service(dt) {
   if (lim) S.fuel = v.fuel0 + (FUEL.internalKg - v.fuel0) * k;
   if ((S.msgT -= dt) <= 0 && k < 1) {
     S.msgT = 0.25;
-    ctx.showMsg(`Bodendienst LOWI · ${Math.round(k * 100)} %<br><span style="font-size:20px">Betanken · Aufmunitionieren – Bremse halten</span>`, 0.6);
+    ctx.showMsg(L(`Ground service LOWI · ${Math.round(k * 100)} %<br><span style="font-size:20px">Refuelling · rearming – hold the brake</span>`, `Bodendienst LOWI · ${Math.round(k * 100)} %<br><span style="font-size:20px">Betanken · Aufmunitionieren – Bremse halten</span>`), 0.6);
   }
   if (k < 1) return;
   // done: refill every store the modules keep, repair, flags off
@@ -113,19 +114,19 @@ function service(dt) {
   S.fuel = Math.max(S.fuel, lim ? FUEL.internalKg : S.fuel); S.rounds = FUEL.gunRounds;
   ctx.missiles?.refill?.(); ctx.bombs?.refill?.(); ctx.threats?.refill?.(); ctx.illumFlares?.reset?.(); ctx.player?.reset?.();
   S.svc = null; S.svcDone = true; S.bingo = S.low = S.out = false; P.flameout = false;
-  ctx.showMsg(`Betankt · Aufmunitioniert · Repariert<br><span style="font-size:20px">${lim ? `+${kg.toLocaleString('de-AT')} kg Treibstoff · ` : ''}frei zum Start</span>`, 3);
+  ctx.showMsg(L(`Refuelled · rearmed · repaired<br><span style="font-size:20px">${lim ? `+${kg.toLocaleString('en-US')} kg fuel · ` : ''}cleared for take-off</span>`, `Betankt · Aufmunitioniert · Repariert<br><span style="font-size:20px">${lim ? `+${kg.toLocaleString('de-AT')} kg Treibstoff · ` : ''}frei zum Start</span>`), 3);
   ctx.audio.tone?.(600, 900, 0.2, 0.06, 'square');
   ctx.emit('refuel', { kg: lim ? kg : 0, fuel: Math.round(S.fuel), mode: ctx.game.mode });
 }
 
 // ---------------------------------------------------------------- HUD
-const nf = v => Math.round(v).toLocaleString('de-AT');
+const nf = v => Math.round(v).toLocaleString(de ? 'de-AT' : 'en-US');
 function statHook() {
   const g = ctx.game, P = ctx.plane;
   if (!g.mode || !P) return '';
   const lim = limited();
   if (!lim) return `<span class="k">FUEL</span><span class="v">${nf(S.fuel)}</span><span class="u">kg · ∞</span>`;
-  const m = minutesLeft(S.fuel, S.flow), mt = Number.isFinite(m) ? (m >= 99 ? '99+' : m.toFixed(m < 10 ? 1 : 0).replace('.', ',')) + ' min' : '–';
+  const m = minutesLeft(S.fuel, S.flow), mt = Number.isFinite(m) ? (m >= 99 ? '99+' : de ? m.toFixed(m < 10 ? 1 : 0).replace('.', ',') : m.toFixed(m < 10 ? 1 : 0)) + ' min' : '–';
   const col = S.out || S.bingo ? '#ff6050' : S.low ? '#ffd040' : '';
   const ann = S.out && !P.onGround ? '<b style="color:#ff6050">FLAMEOUT</b> ' : S.bingo ? '<b style="color:#ff6050">BINGO</b> ' : S.low ? '<b style="color:#ffd040">FUEL LOW</b> ' : '';
   return `${ann}<span class="k">FUEL</span><span class="v"${col ? ` style="color:${col}"` : ''}>${nf(S.fuel)}</span><span class="u">kg · ${mt}</span>`;
@@ -166,7 +167,7 @@ export function update(dt) {
     if (lim && S.fuel <= 0 && !S.out) {
       S.out = true; P.flameout = true;
       warn('FLAMEOUT', 8);
-      ctx.showMsg('Triebwerke aus – Treibstoff leer<br><span style="font-size:20px">Gleitflug · nächstes Feld suchen</span>', 4);
+      ctx.showMsg(L('Engines out – fuel exhausted<br><span style="font-size:20px">Glide · find the nearest field</span>', 'Triebwerke aus – Treibstoff leer<br><span style="font-size:20px">Gleitflug · nächstes Feld suchen</span>'), 4);
       ctx.emit('fuelOut', {});
     } else if (S.fuel > 0 && S.out) { S.out = false; P.flameout = false; }
     if (!lim && P.flameout) P.flameout = false;
@@ -175,8 +176,8 @@ export function update(dt) {
       const dist = lowiDist(P.pos), need = bingoFuel(dist);
       if (!S.bingo && S.fuel > 0 && S.fuel <= need) {
         S.bingo = true; warn('BINGO FUEL', 6);
-        ctx.showMsg(`BINGO FUEL<br><span style="font-size:20px">Zurück nach Innsbruck · ${(dist / 1000).toFixed(0)} km · ${nf(S.fuel)} kg</span>`, 4);
-        ctx.radioCaption = { text: `Bingo Fuel – Kurs Innsbruck, ${(dist / 1000).toFixed(0)} km`, kind: 'tower', at: performance.now() };
+        ctx.showMsg(L(`BINGO FUEL<br><span style="font-size:20px">Return to Innsbruck · ${(dist / 1000).toFixed(0)} km · ${nf(S.fuel)} kg</span>`, `BINGO FUEL<br><span style="font-size:20px">Zurück nach Innsbruck · ${(dist / 1000).toFixed(0)} km · ${nf(S.fuel)} kg</span>`), 4);
+        ctx.radioCaption = { text: L(`Bingo fuel – steer Innsbruck, ${(dist / 1000).toFixed(0)} km`, `Bingo Fuel – Kurs Innsbruck, ${(dist / 1000).toFixed(0)} km`), kind: 'tower', at: performance.now() };
         ctx.emit('bingo', { fuel: Math.round(S.fuel), dist: Math.round(dist), need: Math.round(need) });
       } else if (S.bingo && S.fuel > need + 250) S.bingo = false;
       if (!S.low && S.fuel > 0 && S.fuel <= FUEL.lowKg) {

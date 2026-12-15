@@ -55,6 +55,8 @@ __NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia google-chrome --ozo
 `DRI_PRIME=1 firefox`.) If the settings show a software renderer (llvmpipe / SwiftShader), switch on hardware acceleration in the
 browser settings and check `chrome://gpu`.
 
+The game is in English by default; **Settings → Language** switches to German (`?lang=de` / `?lang=en` for one visit).
+
 Settings (graphics, difficulty, kill cam, invert, sound, free-flight start LOWI / München) are under **Einstellungen** in the menu.
 
 ## Rebuild the map data

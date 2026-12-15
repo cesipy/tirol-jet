@@ -22,7 +22,7 @@ try {
     localStorage.clear();
     localStorage.setItem('tiroljet.v1', JSON.stringify({ v: 1, settings: { quality: 'low', difficulty: 'normal', start: 'lowi' }, hints: { tutorialDone: true, gputipDismissed: true }, meta: { migrated: [] } }));
   });
-  await page.goto('http://127.0.0.1:8766/?noautopause&novoice', { waitUntil: 'load', timeout: 180000 });
+  await page.goto('http://127.0.0.1:8766/?noautopause&novoice&lang=de', { waitUntil: 'load', timeout: 180000 });
   await page.waitForFunction(() => window.__tj && !document.getElementById('loading') && window.__tj.fuel && window.__tj.landing && window.__tj.logbook, { timeout: 120000, polling: 250 });
   const frames = n => page.evaluate(n => new Promise(r => { let k = 0; const f = () => (++k >= n ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
   const G = fn => page.evaluate(fn);

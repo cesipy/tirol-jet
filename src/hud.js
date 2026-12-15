@@ -4,6 +4,7 @@
 // (~30 Hz) and the moving map (~25 Hz) are updated less often, and the DOM is only written when a value actually changed.
 import { ctx, THREE, DEG } from './ctx.js';
 import { save } from './save.js';
+import { L, de } from './i18n.js';
 const $ = id => document.getElementById(id);
 const hud = $('hud'), hx = hud.getContext('2d');
 const mini = $('minimap'), mx = mini.getContext('2d'), miniBase = document.createElement('canvas');
@@ -85,7 +86,7 @@ function setZoom(i, quiet = true) {
   miniSched.next = 0;   // redraw at once
   if (!quiet) {
     save.set('settings.minizoom', zoom);
-    ctx.showMsg?.(`<span style="font-size:22px">Karte ${RANGE / 1000} km · 5</span>`, 1);
+    ctx.showMsg?.(L(`<span style="font-size:22px">Map ${RANGE / 1000} km · 5</span>`, `<span style="font-size:22px">Karte ${RANGE / 1000} km · 5</span>`), 1);
   }
 }
 setZoom(+save.get('settings.minizoom', 0) || 0);
@@ -240,7 +241,7 @@ export function initLabels() {
     const el = p.el = document.createElement('div');
     el.className = 'lbl ' + (p.cls || '');
     const m = p.n.match(/^▲ (.+?) (\d+) m$/), apt = p.n.startsWith('✈ ');
-    if (m) el.innerHTML = `<span class="nm"><span class="tri">▲</span>${m[1]}</span><span class="el">${Number(m[2]).toLocaleString('de-AT')} m</span>`;
+    if (m) el.innerHTML = `<span class="nm"><span class="tri">▲</span>${m[1]}</span><span class="el">${Number(m[2]).toLocaleString(de ? 'de-AT' : 'en-US')} m</span>`;
     else if (apt) { el.classList.add('apt'); el.innerHTML = `<span class="nm"><span class="ic">✈</span>${p.n.slice(2)}</span>`; }
     else el.innerHTML = `<span class="nm">${p.n}</span>`;
     el.style.cssText = 'display:none;left:0;top:0;will-change:transform,opacity';   // positioned by transform only (see updateLabels)
@@ -981,5 +982,5 @@ export function updateStats(dt) {
   let near = null, nd = 3500;
   for (const p of world.places) { const d = Math.hypot(p.p.x - plane.pos.x, p.p.z - plane.pos.z); if (d < nd) { nd = d; near = p; } }
   const mt = ctx.missionText ? ctx.missionText() : '';
-  setMission((mt ? `<div class="mt">${mt}</div>` : '') + (near ? `<div id="over"><em>über</em> ${clean(near.n)}</div>` : ''));
+  setMission((mt ? `<div class="mt">${mt}</div>` : '') + (near ? `<div id="over"><em>${L('over', 'über')}</em> ${clean(near.n)}</div>` : ''));
 }

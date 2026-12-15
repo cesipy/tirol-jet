@@ -21,6 +21,7 @@
 // Pure helpers (formationSlot, isEnemyAir, selectTarget, fireClear, missileClear, terrainPull, stepFlight, pnAccel,
 // missilePk) are exported for tests/unit/wingman.test.mjs.
 import { ctx, THREE } from './ctx.js';
+import { L } from './i18n.js';
 
 const V3 = THREE.Vector3;
 const G = 9.81, N_MAX = 7.5, MIN_AGL = 150;
@@ -451,21 +452,21 @@ function spawn(extraBack, line) {
 function splash() {
   if (W.simT - W.lastSplash < 1.5) return;
   W.lastSplash = W.simT;
-  say(Math.random() < 0.5 ? 'FALKE 2: SPLASH ONE!' : 'FALKE 2: SPLASH — BANDIT BRENNT!');
+  say(Math.random() < 0.5 ? 'FALKE 2: SPLASH ONE!' : L('FALKE 2: SPLASH — BANDIT IN FLAMES!', 'FALKE 2: SPLASH — BANDIT BRENNT!'));
 }
 function hit(dmg) {
   if (!W.alive || W.state === 'down' || ctx.game.mode !== 'combat') return;
   W.hp -= Math.max(0, +dmg || 10);
   ctx.fx.explode(W.pos, 6, 4, 0xffdd88, 22);
   if (W.hp <= 0) { shotDown(); return; }
-  if (W.hp < 55 && !W.hurtSaid) { W.hurtSaid = true; say('FALKE 2: BIN GETROFFEN — BLEIBE DRAN!'); }
+  if (W.hp < 55 && !W.hurtSaid) { W.hurtSaid = true; say(L('FALKE 2: I\'M HIT — STAYING IN THE FIGHT!', 'FALKE 2: BIN GETROFFEN — BLEIBE DRAN!')); }
 }
 function shotDown() {
   W.alive = false; W.state = 'down'; W.downT = RESPAWN_T; W.tgt = null; W.hp = 0;
   W.fv.copy(W.vel).multiplyScalar(0.75); W.spin = (Math.random() < 0.5 ? -1 : 1) * (2 + Math.random() * 2);
   if (ctx.missiles?.boom) ctx.missiles.boom(W.pos, 1.1); else ctx.fx.explode(W.pos, 60, 8, 0xffaa55, 90);
   radioQ.length = 0;
-  say('FALKE 2: GETROFFEN — STEIGE AUS! FALKE 2 IST RAUS.');
+  say(L('FALKE 2: HIT — EJECTING! FALKE 2 IS OUT.', 'FALKE 2: GETROFFEN — STEIGE AUS! FALKE 2 IST RAUS.'));
 }
 function fallStep(dt) {
   const h = ctx.world.heightAt;
@@ -497,11 +498,11 @@ function think(dt) {
     if (W.tgt && (!W.tgt.alive || W.tgt.pos.distanceTo(P.pos) > DISENGAGE_R)) W.tgt = null;
     const t = selectTarget(list, W.pos, P.alive ? P.pos : null, ENGAGE_R);
     if (t && (!W.tgt || t.pos.distanceToSquared(W.pos) < W.tgt.pos.distanceToSquared(W.pos) * 0.5)) {
-      if (!W.tgt) say(t.kind === 'heli' ? 'FALKE 2: HELI IM TAL — ENGAGING!' : 'FALKE 2: BANDIT — ENGAGING!');
+      if (!W.tgt) say(t.kind === 'heli' ? L('FALKE 2: HELO IN THE VALLEY — ENGAGING!', 'FALKE 2: HELI IM TAL — ENGAGING!') : 'FALKE 2: BANDIT — ENGAGING!');
       W.tgt = t;
     }
     if (W.tgt) W.state = 'engage';
-    else if (W.state === 'engage') { W.state = 'rejoin'; W.inPos = false; say(W.simT - W.lastSplash < 3 ? 'FALKE 2: LUFTRAUM FREI — REJOINING.' : 'FALKE 2: REJOINING.'); }
+    else if (W.state === 'engage') { W.state = 'rejoin'; W.inPos = false; say(W.simT - W.lastSplash < 3 ? L('FALKE 2: AIRSPACE CLEAR — REJOINING.', 'FALKE 2: LUFTRAUM FREI — REJOINING.') : 'FALKE 2: REJOINING.'); }
   }
   const des = _des; let nMax = 4, Vd = 250; W.tau = 0.45;
   if (W.state === 'engage' && W.tgt) {
@@ -556,7 +557,7 @@ function weapons(dt, tg, dist, tof) {
         W.stock--; W.mslCd = MSL_CD;
         ctx.audio.at?.(W.pos, 'launch', 0.8);
         say('FALKE 2: FOX TWO!');
-        if (!W.stock) say('FALKE 2: WINCHESTER — NUR NOCH KANONE.');
+        if (!W.stock) say(L('FALKE 2: WINCHESTER — GUNS ONLY.', 'FALKE 2: WINCHESTER — NUR NOCH KANONE.'));
       }
     }
   }
@@ -705,15 +706,15 @@ export function update(dt, now) {
   const airborne = P.alive && !P.onGround && P.pos.y - h(P.pos.x, P.pos.z) > 40;
   W.airT = airborne ? W.airT + dt : 0;
   if (W.state === 'wait') {
-    if (W.airT > 3) spawn(240, 'FALKE 2: LEAD, FALKE 2 — SCHLIESSE AUF.');
+    if (W.airT > 3) spawn(240, L('FALKE 2: LEAD, FALKE 2 — JOINING UP.', 'FALKE 2: LEAD, FALKE 2 — SCHLIESSE AUF.'));
   } else if (W.state === 'down') {
     if (W.active) fallStep(dt);
     W.downT -= dt;
-    if ((W.downT <= 0 || newWave) && !W.active && W.airT > 2) spawn(500, 'FALKE 2: ERSATZMASCHINE IN DER LUFT — SCHLIESSE AUF.');
+    if ((W.downT <= 0 || newWave) && !W.active && W.airT > 2) spawn(500, L('FALKE 2: REPLACEMENT JET AIRBORNE — JOINING UP.', 'FALKE 2: ERSATZMASCHINE IN DER LUFT — SCHLIESSE AUF.'));
     else if (newWave) W.downT = 0;   // respawn as soon as the player is airborne
   } else if (W.alive) {
     // player respawned far away: the wingman joins up again instead of a long chase across the map
-    if (airborne && !W.tgt && W.pos.distanceToSquared(P.pos) > 7000 * 7000) spawn(400, 'FALKE 2: SCHLIESSE AUF.');
+    if (airborne && !W.tgt && W.pos.distanceToSquared(P.pos) > 7000 * 7000) spawn(400, L('FALKE 2: JOINING UP.', 'FALKE 2: SCHLIESSE AUF.'));
     think(dt);
     attitude(W, model.quaternion); model.position.copy(W.pos);
     if (animateJet && !JETCAM) {

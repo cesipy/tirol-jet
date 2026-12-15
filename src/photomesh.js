@@ -26,6 +26,7 @@
 // Toggle: key 0 (Digit0; K is the Cobra manoeuvre in flight.js), or URL ?photomesh=1 (default OFF). ?pmdebug tints tiles by LOD (red L0, green L1, blue L2).
 import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
+import { L } from './i18n.js';
 
 const Q = new URLSearchParams(location.search);
 const DEBUG = Q.has('pmdebug');
@@ -773,7 +774,7 @@ function applyQuality() {
 }
 function setEnabled(on, quiet) {
   applyQuality();
-  if (on && !cfg) { if (!quiet) ctx.showMsg('Photomesh: aus auf Qualität "Niedrig"', 2); on = false; }
+  if (on && !cfg) { if (!quiet) ctx.showMsg(L('Photomesh: off at quality "Low"', 'Photomesh: aus auf Qualität "Niedrig"'), 2); on = false; }
   enabled = on; if (on) enabledAt = performance.now();
   ctx.photomesh.enabled = on;
   if (on) {
@@ -785,7 +786,7 @@ function setEnabled(on, quiet) {
     PM_U.pmOn.value = 1;
   }
   if (grid) evaluate();
-  if (!quiet) ctx.showMsg(on ? 'Photomesh (Laser-DOM + Orthofoto) an — Prototyp' : 'Photomesh aus', 1.6);
+  if (!quiet) ctx.showMsg(on ? L('Photomesh (laser DSM + orthophoto) on — prototype', 'Photomesh (Laser-DOM + Orthofoto) an — Prototyp') : L('Photomesh off', 'Photomesh aus'), 1.6);
 }
 function startWorkers() {
   if (workers.length) return;

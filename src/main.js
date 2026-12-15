@@ -1,6 +1,6 @@
 // Boot, menu, game modes, main loop. Integration point for all modules.
 import { ctx, THREE } from './ctx.js';
-import './i18n.js';   // first: language (English default / German) applied to the static page text before anything looks at it
+import { L } from './i18n.js';   // first: language (English default / German) applied to the static page text before anything looks at it
 import './input.js';
 import { initAudio, toggleAudio, updateAudio } from './audio.js';
 import { world } from './world.js';
@@ -161,9 +161,9 @@ function startGame(mode) {
   ctx.spawnPlane(mode);
   ctx.timeScale = 1;
   const start = startOf(mode);
-  const msg = start !== 'lowi' ? `Anflug ${STARTS[start].name}<br><span style="font-size:20px">Kurs Süd – Richtung Alpen</span>`
-    : mode === 'landing' ? (ctx.landing?.briefing?.() || 'Landeprüfung: Anflug Piste 26')
-    : mode === 'race' ? 'Los geht\'s — fly through the rings!' : mode === 'combat' ? 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild' : 'Los geht\'s — pop the balloons, hunt the drones!';
+  const msg = start !== 'lowi' ? L(`Approach ${STARTS[start].name}<br><span style="font-size:20px">Heading south – towards the Alps</span>`, `Anflug ${STARTS[start].name}<br><span style="font-size:20px">Kurs Süd – Richtung Alpen</span>`)
+    : mode === 'landing' ? (ctx.landing?.briefing?.() || L('Landing check: approach runway 26', 'Landeprüfung: Anflug Piste 26'))
+    : mode === 'race' ? L('Let\'s go — fly through the rings!', 'Los geht\'s — fly through the rings!') : mode === 'combat' ? L('Scramble! Hostiles inbound — Exercise Alpenschild', 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild') : L('Let\'s go — pop the balloons, hunt the drones!', 'Los geht\'s — pop the balloons, hunt the drones!');
   ctx.ui?.openSheet?.(null);
   $('menu').style.display = 'none';
   if (start === 'lowi') { ctx.showMsg(msg, mode === 'landing' ? 7 : 3); game.paused = false; return; }
@@ -191,7 +191,7 @@ function respawn() {
   } else if (game.mode === 'free') {
     // free flight: back in the air at the last safe spot (~10-15 s before the crash); the runway only if there is none (crash during take-off)
     if (!respawnAirborne()) ctx.spawnPlane(game.mode);
-    ctx.showMsg('Neuer Versuch', 2);
+    ctx.showMsg(L('New attempt', 'Neuer Versuch'), 2);
   } else if (game.mode === 'combat') {
     // combat: no respawn after the last jet (debrief card, Esc -> menu); otherwise a replacement jet in the air
     if (game.done) return;
@@ -209,7 +209,7 @@ function openMenu() {
   const best = save.get('records.raceBest');
   const cbest = +save.get('records.combatBest', 0) || 0;
   ctx.logbook?.menuOpened?.();   // logbook.js: rank + XP bar
-  $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}` : ''].filter(Boolean).join(' · ');
+  $('best').textContent = [best ? `🏆 Best Ring Race time: ${ctx.fmt(+best)}` : '', cbest ? L(`⚔ Air combat best: ${cbest.toLocaleString('en-US')}`, `⚔ Luftkampf best: ${cbest.toLocaleString('de-AT')}`) : ''].filter(Boolean).join(' · ');
 }
 const resume = () => { initAudio(); ctx.ui?.openSheet?.(null); game.paused = false; $('menu').style.display = 'none'; };
 $('btnFree').onclick = () => { initAudio(); startGame('free'); };
@@ -227,7 +227,7 @@ function restartKey() {
   const menuOpen = $('menu').style.display !== 'none';
   if (menuOpen || game.done || performance.now() < restartAsk) { restartAsk = 0; ctx.restartGame(); return; }
   restartAsk = performance.now() + 2500;
-  ctx.showMsg('Neu starten?<br><span style="font-size:20px">Nochmal <kbd>9</kbd> drücken</span>', 2.5);
+  ctx.showMsg(L('Restart?<br><span style="font-size:20px">Press <kbd>9</kbd> again</span>', 'Neu starten?<br><span style="font-size:20px">Nochmal <kbd>9</kbd> drücken</span>'), 2.5);
 }
 ctx.input.onPress((code, e) => {
   if (e?.tjHandled) return;   // ui.js consumed it (Escape closing photo mode or a menu sheet)
@@ -235,8 +235,8 @@ ctx.input.onPress((code, e) => {
   if (code === 'Escape') { game.paused && !hold ? (game.mode && !game.done && resume()) : openMenu(); }
   if (code === 'KeyC') { setView(game.view === 'chase' ? 'cockpit' : 'chase'); save.set('settings.view', game.view); }
   // Shift+I (plain I sits next to U / O / P and was too easy to hit mid-flight); flight.js keeps Shift from moving the throttle
-  if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; save.set('settings.invert', game.invert); ctx.showMsg(game.invert ? 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>' : 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>', 2); }
-  if (code === 'KeyM') { const on = toggleAudio(); save.set('settings.sound', on); ctx.showMsg(on ? 'Ton an' : 'Ton aus', 1.2); }   // ui.js syncs the menu switch
+  if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; save.set('settings.invert', game.invert); ctx.showMsg(game.invert ? L('Pitch inverted<br><span style="font-size:20px">W / ↑ = nose up · ⇧I</span>', 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>') : L('Pitch normal<br><span style="font-size:20px">W / ↑ = nose down · ⇧I</span>', 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>'), 2); }
+  if (code === 'KeyM') { const on = toggleAudio(); save.set('settings.sound', on); ctx.showMsg(on ? L('Sound on', 'Ton an') : L('Sound off', 'Ton aus'), 1.2); }   // ui.js syncs the menu switch
   if (code === 'Digit9') restartKey();
 });
 // auto-pause: the window / tab loses focus during a flight -> pause menu, so the jet does not fly on unattended

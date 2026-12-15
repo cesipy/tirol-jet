@@ -40,6 +40,7 @@
 //   released before the next entry. State: state.cobra = { active, aoa (deg), t (s in the manoeuvre), rec, block, ... }.
 // =====================================================================================================
 import { ctx, THREE, DEG } from './ctx.js';
+import { L } from './i18n.js';
 import { buildJet, animateJet } from './eurofighter.js';   // Eurofighter Typhoon (jet.js = simpler fallback model)
 
 const V3 = THREE.Vector3;
@@ -418,8 +419,8 @@ export function spawnOnRunway() {
 // free-flight start points (menu Einstellungen → Start, ctx.game.start, localStorage tiroljet_start): LOWI = runway 08 threshold,
 // München = airborne ~1,000 m above Schwabing, heading south towards the Alps. The tutorial always starts on the runway.
 export const STARTS = {
-  lowi: { name: 'LOWI (Piste 08)' },
-  muc: { name: 'München', lat: 48.165, lon: 11.575, agl: 1000, hdg: 180, speed: 190 },
+  lowi: { name: L('LOWI (Runway 08)', 'LOWI (Piste 08)') },
+  muc: { name: L('Munich', 'München'), lat: 48.165, lon: 11.575, agl: 1000, hdg: 180, speed: 190 },
 };
 export function startPos(id, out = new V3()) {
   const S = STARTS[id]; if (!S?.lat) return null;

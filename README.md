@@ -4,7 +4,7 @@ Fly a fighter jet over **Innsbruck** and the Inn valley — real terrain (AWS Te
 real aerial photos (basemap.at, CC BY 4.0) and real buildings (© OpenStreetMap contributors).
 
 ## Play
-**Play online: https://cesipy.github.io/tirol-combat/** (desktop browser with a keyboard; first load ~25 MB).
+**Play online: https://cesipy.github.io/tirol-jet/** (desktop browser with a keyboard; first load ~25 MB).
 
 Locally: double-click **`play.command`** (first time: right-click → Open). It starts a tiny local web server
 and opens the game in your browser (three.js is bundled in vendor/; only the web fonts come from the internet).

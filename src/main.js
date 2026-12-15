@@ -1,5 +1,6 @@
 // Boot, menu, game modes, main loop. Integration point for all modules.
 import { ctx, THREE } from './ctx.js';
+import './i18n.js';   // first: language (English default / German) applied to the static page text before anything looks at it
 import './input.js';
 import { initAudio, toggleAudio, updateAudio } from './audio.js';
 import { world } from './world.js';

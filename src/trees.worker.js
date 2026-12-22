@@ -9,7 +9,7 @@
 // GPU attribute layout (iPos f32x4, iData f32x4 with w = slot + 2 * newlyIncluded, iCol u8x3, iDmg u8x2, iExt u8x4), per kind
 // (0 conifer, 1 broadleaf), sent as transferables. The worker keeps a mirror of every live tile (positions + undamaged
 // colours) so new blast circles / a damage reset become per-tile colour/damage patches here as well.
-// Messages in:  init {era,FM,FW,FH,hts,W,H,cell,WM,DM,rw,photo,photoW,photoH,photoBase,ptx0,pty0,coreJ} | bld {pts,off,box} | dmg {areas,epoch}
+// Messages in:  init {era,FM,FW,FH,top,hts,W,H,cell,WM,DM,rw,photo,photoW,photoH,photoBase,ptx0,pty0,coreJ} | bld {pts,off,box} | dmg {areas,epoch}
 //               gen {era,R,D0,HY,list:[{key,ti,tj,cx,cy,cz,force}]} | drop {key} | reset {era}
 //               buf {buf} (a 'tiles' buffer handed back for reuse)
 // Messages out: meta {ntx,nty,cnt,y0,y1} | tiles {era,buf,nf,nb,items:[{key,replace,n:[n0,n1],f:[..],b:[..]}]}
@@ -24,7 +24,7 @@ const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.05
 const thash = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return s - Math.floor(s); };
 
 export function createCore(post) {
-  let FM = null, FW = 0, FH = 0, PX = 1, PZ = 1, hts = null, W = 0, H = 0, cell = 1, WM = 0, DM = 0, X0 = 0, Z0 = 0, rw = null;
+  let FM = null, TOPH = null, FW = 0, FH = 0, PX = 1, PZ = 1, hts = null, W = 0, H = 0, cell = 1, WM = 0, DM = 0, X0 = 0, Z0 = 0, rw = null;
   let photo = null, photoW = 0, photoH = 0, S2L = null;
   // per-tile orthophotos (data/img/t/TX_TY.jpg, 768 px per z12 tile = one px per forest-mask pixel): crown colour of each
   // tree from the photo pixel under it; in the Bavarian rows (OSM forest polygons) candidates on pixels that show no
@@ -238,10 +238,11 @@ export function createCore(post) {
           const y = triHeight(x, z);
           const yb = Math.fround(y - 0.4), dyy = yb - cy, d = Math.max(0, Math.sqrt(dh * dh + dyy * dyy) - HY);
           if (r >= (slot ? keep2F(d, D0) : keepF(d, D0, R))) continue;
-          if (y > 1850 + 120 * hash2(i, j, 9)) continue;
+          const th = TOPH && !urb ? TOPH[(j >> 1) * (FW >> 1) + (i >> 1)] : 0, top = th > 128 ? th - 128 : 0;   // measured height of the trees here (m), 0 = unknown
+          if (y > (top ? 1980 : 1850) + 120 * hash2(i, j, 9)) continue;
           const gx = (heightAt(x + cell, z) - heightAt(x - cell, z)) / (2 * cell), gz = (heightAt(x, z + cell) - heightAt(x, z - cell)) / (2 * cell);
           const sl = Math.sqrt(gx * gx + gz * gz);
-          if (sl > 1.0) continue;                                // > 45 deg: rock
+          if (sl > (top > 3 ? 1.6 : 1.0)) continue;                // > 45 deg: rock (unless the laser saw trees)
           if (inRunway(x, z)) continue;
           if (inBuilding(x, z)) continue;
           if (urb && (inBuilding(x + 2.5, z) || inBuilding(x - 2.5, z) || inBuilding(x, z + 2.5) || inBuilding(x, z - 2.5))) continue;   // trunk clear of the walls
@@ -279,8 +280,9 @@ export function createCore(post) {
           // (urban: street / courtyard trees, smaller)
           // (forest: ~1 in 7 is a young / suppressed tree -> uneven canopy)
           const yg = !urb && hash2(i, j, 91 + slot) < 0.15 ? 0.6 : 1;
-          const h = (kind ? (urb ? 9 + 11 * hh : bav ? 13 + 14 * hh : 12 + 12 * hh) : (urb ? 10 + 10 * hh : 15 + 17 * hh)) * tl * yg;
-          const w = h * (kind ? (bav ? 0.55 + 0.25 * hw : 0.5 + 0.2 * hw) : 0.3 + 0.08 * hw) * (yg < 1 ? 1.15 : 1);
+          // measured: the cell's height is that of its tallest trees, the others stay a little below
+          const h = top ? Math.max(1.4, top * (0.74 + 0.34 * hh) * (yg < 1 ? 0.7 : 1)) : (kind ? (urb ? 9 + 11 * hh : bav ? 13 + 14 * hh : 12 + 12 * hh) : (urb ? 10 + 10 * hh : 15 + 17 * hh)) * tl * yg;
+          const w = (top ? 0.65 * h + Math.min(7, 2 + h) : h) * (kind ? (bav ? 0.55 + 0.25 * hw : 0.5 + 0.2 * hw) : 0.3 + 0.08 * hw) * (yg < 1 ? 1.15 : 1);
           const v = hash2(i, j, 51 + slot);
           let c0, c1, c2;
           if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
@@ -465,6 +467,7 @@ export function createCore(post) {
     switch (m.t) {
       case 'init':
         ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
+        TOPH = m.top || null;
         relief = m.relief || null; ({ bil: heightAt, tri: triHeight } = reliefSampler({ hts, W, H, cell, X0, Z0 }, relief));
         photoBase = m.photoBase || null; ptx0 = m.ptx0 || 0; pty0 = m.pty0 || 0; coreJ = m.coreJ ?? Infinity; city = m.city || null;
         PX = WM / FW; PZ = DM / FH; leaf = !!m.leaf;

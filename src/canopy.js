@@ -12,16 +12,16 @@ import { LOOK } from './sky.js';
 const Q = new URLSearchParams(typeof location !== 'undefined' ? location.search : '');
 // started on 'low': the old, shorter path (even switched off, the bigger shader cost ~0.5 ms there); ?canopy=1 forces it on
 export const CANOPY = Q.get('canopy') ? Q.get('canopy') !== '0' : ctx.quality?.level !== 'low';
-// x: 1 = on, 0 = no forest map, -1 = map there but surface off (switched to low in the menu), y: lift (m), z / w: lift starts / is complete at this distance (m)
+// x: 1 = on, 0 = no forest map, -1 = map there but surface off (switched to low in the menu), y: lift (m) at G = 1 (~0.72 of the tree height), z / w: lift starts / is complete at this distance (m)
 export const canopyMarch = { value: 2100 };   // crowns are ray-marched up to here (m), 0 = flat (low)
-export const canopyUniform = { value: new THREE.Vector4(0, 16, 290, 600) };
+export const canopyUniform = { value: new THREE.Vector4(0, 46, 290, 600) };
 
 export const CANOPY_VS = CANOPY ? /* glsl */`
   if (cnp.x > 0.0) {   // forest: the surface rises to the crowns, starting a little inside the edge
     float cd = distance(w.xyz, cameraPosition);
     if (cd > cnp.z) {
-      float cm = textureLod(forestMap, vec2(uv.x, 1.0 - uv.y), 0.7).r;
-      w.y += cnp.y * smoothstep(0.55, 0.95, cm) * smoothstep(cnp.z, cnp.w, cd) * (1.0 - 0.55 * clamp((w.y - 1450.0) / 450.0, 0.0, 1.0)) * (1.0 - smoothstep(1880.0, 2000.0, w.y));
+      vec2 cm = textureLod(forestMap, vec2(uv.x, 1.0 - uv.y), 0.7).rg;   // coverage, tree height / 63.75 m
+      w.y += cnp.y * cm.y * smoothstep(0.55, 0.95, cm.x) * smoothstep(cnp.z, cnp.w, cd) * (1.0 - smoothstep(1980.0, 2100.0, w.y));
     }
   }` : '';
 
@@ -54,16 +54,16 @@ vec3 leafLight(vec3 n, float sh, vec3 V, float sv) {
 export const CANOPY_FS = CANOPY ? /* glsl */`
   float canW = 0.0, canF = 0.0, canS = 1.0, canV = 1.0, canL = 0.0; vec3 canN = nGeo, canA = vec3(0.0);
   if (cnp.x > 0.0) {
-    float cm = texture2D(forestMap, vec2(vUv.x, 1.0 - vUv.y)).r;
-    if (cm > 0.2 && vW.y < 2010.0) {
+    vec2 ch = texture2D(forestMap, vec2(vUv.x, 1.0 - vUv.y)).rg; float cm = ch.x;
+    if (cm > 0.2 && vW.y < 2100.0) {
       vec3 cs = sqrt(max(alb, 0.0));
       float cl = dot(cs, vec3(0.3, 0.59, 0.11)); canL = cl;
       float cf = smoothstep(0.3, 0.6, cm) * (1.0 - smoothstep(0.0, 0.11, cl - mix(0.35, 0.44, cm * cm)));   // forest, but no clearing / road in the photo
-      canW = cf * (1.0 - smoothstep(1900.0, 2010.0, vW.y));
+      canW = cf * (1.0 - smoothstep(1980.0, 2100.0, vW.y));
       // under the full-density trees: shaded forest floor instead of the canopy photo
-      canF = canW * (1.0 - smoothstep(cnp.z * 0.55, cnp.z, dist));
+      canF = canW * (1.0 - smoothstep(cnp.z * 0.55, cnp.z, dist)) * smoothstep(7.0, 16.0, ch.y * 63.75);   // (low, open growth: the photo's ground stays)
       alb = mix(alb, vec3(0.030, 0.027, 0.016) * (0.7 + 1.2 * cl), 0.85 * canF);
-      canW *= smoothstep(cnp.z * 0.55, cnp.z, dist) * (1.0 - smoothstep(cnpM * 0.6, cnpM * 1.3, dist));   // further out the photo has the better texture (a flat canopy looks like a lawn)
+      canW *= smoothstep(2.0, 7.0, ch.y * 63.75) * smoothstep(cnp.z * 0.55, cnp.z, dist) * (1.0 - smoothstep(cnpM * 0.6, cnpM * 1.3, dist));   // further out the photo has the better texture (a flat canopy looks like a lawn)
     }
     if (canW > 0.004) {
       vec4 cn = textureLod(atmNoise, vW.xz / 5300.0, 0.0);         // r, g: warp (~660 / 330 m cells), b, a: species, tone (~165 / 83 m)
@@ -100,25 +100,35 @@ export const CANOPY_FS = CANOPY ? /* glsl */`
   }
 ` : '';
 
-// coverage map: half the resolution of data/forest.bin, texel = share of tree pixels, 0 inside burnt circles (damage.js)
+// forest map: half the resolution of data/forest.bin, R = share of tree pixels, 0 inside burnt circles (damage.js), G = tree height x 4 m
 const TWO = new Uint8Array(1024); for (let v = 0; v < 256; v++) for (let k = 0; k < 4; k++) TWO[4 * v + k] = 63.75 * ((v >> (2 * k) & 1) + (v >> (2 * k + 1) & 1));
 function coverRows(F, D, o0, x0, x1, y) {   // texels 4 * x0 .. 4 * x1 of row y -> D
   const B = F.bits, a = 2 * y * (F.w >> 3), b = a + (F.w >> 3);
   for (let x = x0, o = o0; x < x1; x++, o += 4) { const p = 4 * B[a + x], q = 4 * B[b + x]; if (p | q) for (let k = 0; k < 4; k++) D[o + k] = TWO[p + k] + TWO[q + k]; else D[o] = D[o + 1] = D[o + 2] = D[o + 3] = 0; }
 }
+// cover C[o ..] of n texels from x0 of row y + their height -> RG pairs (no height data: 22 m, lower towards the tree line)
+function withTop(C, RG, o, n, x0, y) {
+  const w = F.w >> 1, T = F.top, W = ctx.world;
+  for (let x = 0; x < n; x++) {
+    let m = 0;
+    if (T) m = T[y * w + x0 + x] & 127;
+    else if (C[o + x]) m = 22 * (1 - 0.55 * Math.min(1, Math.max(0, (W.hts[((y + 0.5) * W.H / (F.h >> 1) | 0) * W.W + ((x0 + x + 0.5) * W.W / w | 0)] - 1450) / 450)));
+    RG[2 * (o + x)] = C[o + x]; RG[2 * (o + x) + 1] = m * 4;
+  }
+}
 let F = null, map = null;
 export async function buildForestMap(uniform) {   // sliced (~50 ms in total)
   if (!CANOPY) return;
   F = await ctx.world.loadForest?.(); if (!F?.bits) return;
-  const w = F.w >> 1, h = F.h >> 1, D = new Uint8Array(w * h);
+  const w = F.w >> 1, h = F.h >> 1, D = new Uint8Array(w * h), RG = new Uint8Array(2 * w * h);
   let t = performance.now();
   for (let y = 0; y < h; y++) {
-    coverRows(F, D, y * w, 0, F.w >> 3, y);
+    coverRows(F, D, y * w, 0, F.w >> 3, y); withTop(D, RG, y * w, w, 0, y);
     if (performance.now() - t > 5) { await new Promise(r => setTimeout(r, 0)); t = performance.now(); }
   }
-  const tx = new THREE.DataTexture(D, w, h, THREE.RedFormat, THREE.UnsignedByteType);
+  const tx = new THREE.DataTexture(RG, w, h, THREE.RGFormat, THREE.UnsignedByteType);
   tx.minFilter = THREE.LinearMipmapLinearFilter; tx.magFilter = THREE.LinearFilter; tx.generateMipmaps = true; tx.unpackAlignment = 1; tx.needsUpdate = true;
-  ctx.renderer.initTexture(tx); tx.image.data = null;   // (20 MB: patches are rebuilt from the bits)
+  ctx.renderer.initTexture(tx); tx.image.data = null;   // (40 MB: patches are rebuilt from the bits)
   map = tx; uniform.value = tx; canopyUniform.value.x = -1;   // (updateCanopy switches it on)
 }
 // per frame (trees.js): hand-over distances follow the tree density, burnt circles lose their canopy (restored on a reset)
@@ -138,7 +148,8 @@ export function updateCanopy(D0, level) {
     const pw = 4 * (x1 - x0), P = new Uint8Array(pw * (y1 - y0));
     for (let y = y0; y < y1; y++) coverRows(F, P, (y - y0) * pw, x0, x1, y);
     for (const c of now) for (let y = y0; y < y1; y++) for (let x = 0; x < pw; x++) { const dx = (4 * x0 + x + 0.5) / sx + W.X0 - c.x, dz = (y + 0.5) / sz + W.Z0 - c.z; if (dx * dx + dz * dz < c.r * c.r) P[(y - y0) * pw + x] = 0; }
-    const t = new THREE.DataTexture(P, pw, y1 - y0, THREE.RedFormat, THREE.UnsignedByteType); t.unpackAlignment = 1;
+    const PG = new Uint8Array(2 * P.length); for (let y = y0; y < y1; y++) withTop(P, PG, (y - y0) * pw, pw, 4 * x0, y);
+    const t = new THREE.DataTexture(PG, pw, y1 - y0, THREE.RGFormat, THREE.UnsignedByteType); t.unpackAlignment = 1;
     ctx.renderer.copyTextureToTexture(t, map, null, new THREE.Vector3(4 * x0, y0, 0));
   }
 }

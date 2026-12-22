@@ -172,3 +172,18 @@ test('Bavarian building tiles (data/bld): index matches the files, records decod
   console.log(`  Bavarian buildings: ${total} in ${keys.length} tiles`);
   assert.ok(total > 300000, 'Munich + Upper Bavaria: several 100 k buildings');
 });
+
+test('treeheight.bin: matches the forest mask, heights plausible and falling towards the tree line', async () => {
+  const { readFileSync } = await import('node:fs'), { gunzipSync } = await import('node:zlib'), rd = f => readFileSync(new URL('../../data/' + f, import.meta.url));
+  const b = gunzipSync(rd('treeheight.bin')), F = globalThis.FOREST || (loadData('forest'), globalThis.FOREST), w = F.w >> 1, h = F.h >> 1, bits = rd('forest.bin'), T = rd('terrain.bin');
+  assert.equal(b.toString('latin1', 0, 4), 'TJTH'); assert.equal(b.readUInt32LE(8), w); assert.equal(b.readUInt32LE(12), h); assert.equal(b.length, 16 + w * h);
+  let miss = 0, n = 0; const low = [], high = [];
+  for (let y = 3; y < h; y += 5) for (let x = 1; x < w; x += 3) {
+    const v = b[16 + y * w + x], k = 2 * y * F.w + 2 * x; if (!(bits[k >> 3] >> (k & 7) & 1)) continue;
+    n++; if (!v) miss++;
+    if (v > 128) { const alt = T.readUInt16LE(2 * (Math.floor((y + 0.5) / 1.5) * (F.w / 3) + Math.floor((x + 0.5) / 1.5))) / 4; if (alt < 1300) low.push(v - 128); else if (alt > 1800) high.push(v - 128); }
+  }
+  const med = a => a.sort((p, q) => p - q)[a.length >> 1];
+  assert.equal(miss, 0, `${miss} of ${n} forest pixels without a height`);
+  assert.ok(med(low) > 14 && med(low) < 26, `valley ${med(low)} m`); assert.ok(med(high) < med(low) - 5, `tree line ${med(high)} m`);
+});

@@ -395,6 +395,10 @@ disagree (log depth, cumulus sprites, facade material, flame cones, tree satelli
   `setSurface()` in trees.js thins the instances where the surface is on; on low it is off and the trees keep their old density.
   `data/forest.bin` (Tyrol rows) comes from `tools/encode_forest_core.py`: OSM forest polygons + photo + garden trees near buildings, water
   cut out. It needs the forest.bin of `encode_forest_region.py` as input, so never run it twice in a row.
+- **Tree heights** (`data/treeheight.bin`, 3 MB, `world.forest.top`, `?treeheights=0` = off): laser surface minus terrain model (Land Tirol 5 m,
+  CC BY 4.0) per ~17 m cell, by `tools/encode_trees.py`, which also clears forest pixels on bare ground (~10 %) in `forest.bin`. Run it last,
+  after any rebuild of `forest.bin` (delete `tools/.cache/forest_base.bin` first). The worker sizes every measured tree by it, `forestMap`.g
+  (height × 4 m) lifts the canopy surface. Bavaria: sizes by chance as before.
 - **Smoke, fire, exhaust** (`smoke.js`, `plume.js`, `effects.js`): one lighting model for all sprite systems, `data/img/smoke.webp`
   (`tools/build_smoke.mjs`) holds the light from right-left / top-below + opacity of four billows. Both afterburners are one ray-marched box.
   Heat haze replaces one line of postfx.js `FINAL_FS` before it is compiled. Such exact-text patches are guarded by

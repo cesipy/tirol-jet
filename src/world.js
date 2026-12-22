@@ -451,15 +451,26 @@ for (const p of places) {
 const place = name => places.find(p => p.n.includes(name));
 
 // ---- forest mask (data/forest.bin, 1 bit per pixel, 768 px per z12 tile, LSB-first): fetched in the background
-// world.forest = { w, h, bits: Uint8Array | null }, world.loadForest() -> promise of it (trees.js, damage.js)
-const forest = { w: window.FOREST?.w || 0, h: window.FOREST?.h || 0, bits: null };
+// world.forest = { w, h, bits: Uint8Array | null, top: Uint8Array | null }, world.loadForest() -> promise of it (trees.js, damage.js)
+// top: tree heights (m, + 128 = measured by laser, 0 = no forest) in cells of 2 x 2 mask pixels (tools/encode_trees.py); null: sizes by chance
+const forest = { w: window.FOREST?.w || 0, h: window.FOREST?.h || 0, bits: null, top: null };
 let forestP = null;
 function loadForest() {
   const F = window.FOREST;
+  const heights = async () => {
+    try {
+      if (!F.heights || /[?&]treeheights=0/.test(globalThis.location?.search || '')) return null;
+      const r = await fetch(F.heights); if (!r.ok) throw new Error('HTTP ' + r.status);
+      const b = await gunzip(await r.arrayBuffer()), d = new DataView(b.buffer, b.byteOffset), w = d.getUint32(8, true), h = d.getUint32(12, true);
+      if (d.getUint32(0) !== 0x544a5448 || w !== F.w >> 1 || h !== F.h >> 1 || b.length !== 16 + w * h) throw new Error('format');
+      return b.slice(16);
+    } catch (e) { console.warn('tree heights', e); return null; }
+  };
   if (!forestP) forestP = !F ? Promise.resolve(null) : (async () => {
+    const top = heights();
     if (F.data) { const b = atob(F.data); forest.bits = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) forest.bits[i] = b.charCodeAt(i); }
     else forest.bits = new Uint8Array(F.buf || await (await fetch(F.bin)).arrayBuffer());
-    F.buf = null;
+    F.buf = null; forest.top = await top;
     return forest;
   })().catch(e => { console.warn('forest mask', e); return null; });
   return forestP;

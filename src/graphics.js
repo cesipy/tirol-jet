@@ -100,8 +100,10 @@ const DETAIL_GLSL = /* glsl */`
       float g = textureGrad(detB, vW.xz / 7.3 + 0.21, dWx.xz / 7.3, dWy.xz / 7.3).b;
       am += wBare * (g - 0.5) * 0.12;
     }
-    alb *= max(1.0 + am * vary * dfade, 0.0);
-    n = normalize(n + pert * vary * dfade);
+    // close to the ground the 30 cm photo is magnified into mush: the procedural fine structure carries the image there
+    float nearK = 1.0 + 1.4 * (1.0 - smoothstep(30.0, 260.0, dist));
+    alb *= max(1.0 + am * vary * dfade * nearK, 0.0);
+    n = normalize(n + pert * vary * dfade * nearK);
     #ifdef DET_DEBUG
     alb = wRock * vec3(0.5, 0.5, 0.55) + wForest * vec3(0.0, 0.12, 0.0) + wGrass * vec3(0.3, 0.8, 0.1) + wSnow * vec3(1.0) + wBare * vec3(0.8, 0.35, 0.1);
     #endif

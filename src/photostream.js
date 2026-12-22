@@ -364,7 +364,7 @@ function bavShare(z, tx, ty) {
 // photo upscaled with Real-ESRGAN and mixed with the original): while the camera is low over such an area the finest photo
 // ring is swapped from z18 to the area's zoom (half the window, twice the detail; z17 / z18-as-streamed cover the rest).
 // No extra sampler, no extra GPU memory. ?sr=0 off. Slots of that ring outside the area stay empty (Ring.inMap; coarser ring shows).
-const SR_AREAS = Q.get('sr') === '0' ? [] : [];
+const SR_AREAS = (Q.get('sr') || '').split(',').filter(n => /^[a-z]+$/.test(n));   // opt-in for now: ?sr=absam
 const sr = [];   // loaded manifests {z, x0, y0, x1, y1}
 let srOn = null; // manifest the finest ring currently follows
 function loadSR() {

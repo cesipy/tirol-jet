@@ -105,12 +105,25 @@ Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunk
   with the depth into the mask, desaturated 20 %, darkened ≤ 20 % towards the wall. BA = OSM carriageway edge distance /
   centre-line lateral (data/roads.bin, half width from lanes × 3–3.5 m): below ~650 m AGL within ~650 m a slightly darker
   asphalt tone, faint kerb + gutter, dashed centre line (3 m / 6 m) on 2-lane carriageways. Off on `low` and above ~2.6 km AGL.
-  `?gm=0`, `?gmroads=0`, `?gmdebug` (mask red, carriageways blue). Shots: `tests/_ground_shots.mjs`.
+  `?gm=0`, `?gmroads=0`, `?gmdebug` (mask red, carriageways blue), `?gmshadow=0|debug` (below). Shots: `tests/_ground_shots.mjs`.
+  `ctx.groundmask.stats.workerMs` (whole window) / `.shadowMs` (shadow field part).
   Ground AO (`?gmao=0` off): the worker also builds a half-res (1.6 m) sky-view field `skyView()` from the footprints with
   occluder heights (eave/ridge mean): V = mean cos² of the horizon elevation over 8 azimuths up to ~44 m, packed 4 values per
   texel into N/8 extra rows of the same texture (sampler budget: the terrain has 16). The terrain multiplies its ambient
   (sky) term by it (`skyOcc`, fades out 500–850 m from the camera): a few metres at wall feet, much darker in narrow courtyards,
   the direct sun keeps its shadow map. The old flat "darken towards the wall" under the mask is reduced when AO is on.
+  Baked photo shadows (`?gmshadow=0` off, `?gmshadow=debug` = bare photo, roofs included, with the shadow field tinted
+  magenta): the photos carry the building shadows of their flight campaign's sun next to the game's own. The worker
+  rasterises for every building the ground shadow of its prism (footprint swept by caster height × sun vector; height =
+  eave + half the roof, flat roofs h) at 0.8 m (`bakedShadow`), copies the nearest free texel's value under the ground mask
+  (roofs never count), averages 2 × 2 and stores the 1.6 m field in the unused right half of the AO rows (same layout,
+  columns M..N-1: no texture growth, no sampler; ~30-90 ms of worker time per window). Sun vector per building from
+  data/lean.json (`sunField`: 250 m cells, sunConf ≥ 0.4 → own sun at strength 0.75-1; low sunConf / unmeasured → a good
+  cell of the same photo source within 2 cells, else `defaults[src]`, strength 0.5; source from data/img/bavaria.png like
+  photostream.js; Bavarian DOP only within 13 km of Marienplatz, rural Bavaria off; lean.json missing → off). Terrain
+  (ext.albedo, 1-2 reads at `pXZ`, inside the window only): a dark pixel (luminance < 0.05..0.12) under the field is
+  lifted per channel by `gmSh.rgb` (sky-lit → sun + sky; window uniform by the casters' photo source, basemap.at vs DOP),
+  40 % of its chroma dropped, capped at luminance 0.32; vegetation only 30 %. Tree shadows are not in the field.
 - `trees.js` + `trees.worker.js` – instanced trees as alpha-tested foliage cards (no blending), own ShaderMaterial. One
   procedural RGBA atlas built at init (`buildAtlas`, ~0.5 s in slices: R = leaf shade, GB = normal, A = coverage, own mip
   chain with per-cell coverage-preserving alpha): canvas-painted spruce branch fans + leaf clusters, and the far-LOD

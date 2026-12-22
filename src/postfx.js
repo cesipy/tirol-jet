@@ -162,9 +162,28 @@ void main() {
   gl_FragColor = vec4(mix(prev, target, uK), 0.0, 0.0, 1.0);
 }`;
 
+// ---- light shafts at quarter resolution: how much bright open sky lies on the way from the pixel to the sun (12 jittered
+// taps). Sky = depth at far; its exposed brightness weights it, so dark cloud bodies (drawn without depth) block the light
+// like mountains and buildings do. The final pass adds sun-coloured in-scatter where the way is open.
+const SHAFT_FS = /* glsl */`
+uniform sampler2D tScene, tDepth; uniform vec2 uSun, uUV, uUVMax; uniform float uExposure;
+varying vec2 vUv;
+void main() {
+  vec2 dir = uSun - vUv;
+  float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))), acc = 0.0;
+  for (int i = 0; i < 12; i++) {
+    vec2 p = vUv + dir * ((float(i) + jit) / 12.0);
+    if (any(greaterThan(abs(p - 0.5), vec2(0.5)))) { acc += 0.7; continue; }
+    vec2 q = min(p * uUV, uUVMax);
+    float l = dot(texture2D(tScene, q).rgb, vec3(0.2126, 0.7152, 0.0722)) * uExposure;
+    acc += step(0.99999, texture2D(tDepth, q).x) * smoothstep(0.2, 1.1, l);
+  }
+  gl_FragColor = vec4(acc / 12.0);
+}`;
+
 // ---- final merged pass (flare + grade + exposure + ACES + sRGB + dither + AO + bloom)
 const FINAL_FS = /* glsl */`
-uniform sampler2D tScene, tBloom, tAO, tDepth, tExp;
+uniform sampler2D tScene, tBloom, tAO, tDepth, tExp, tShaft;
 uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure, uRays;
 uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto; uniform vec2 uFlash;
 varying vec2 vUv;
@@ -197,18 +216,9 @@ void main() {
   }
   if (uBloomOn > 0.5) col += texture2D(tBloom, vUv).rgb * uBloomStr;
   vec2 asp = vec2(uAspect, 1.0);
-  if (uRays > 0.002) {
-    // light shafts: share of open sky (depth = far; terrain, buildings and the cumulus write depth) on the way to the sun,
-    // 10 jittered depth taps. Open paths add sun-coloured in-scatter around the sun, blocked ones stay dark = rays.
-    vec2 dir = uSun - vUv;
-    float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))), acc = 0.0;
-    for (int i = 0; i < 10; i++) {
-      vec2 p = vUv + dir * ((float(i) + jit) * 0.1);
-      acc += any(greaterThan(abs(p - 0.5), vec2(0.5))) ? 1.0 : step(0.99999, texture2D(tDepth, min(p * uUV, uUVMax)).x);
-    }
-    acc *= 0.1;
-    float rr = length(dir * asp);
-    col += uSunCol * (uRays * acc * acc * (0.045 * exp(-rr * 2.4) + 0.02 * exp(-rr * 0.9)));
+  if (uRays > 0.002) {   // light shafts (SHAFT_FS, quarter resolution)
+    float sh = texture2D(tShaft, vUv).r, rr = length((uSun - vUv) * asp);
+    col += uSunCol * (uRays * sh * sh * (0.07 * exp(-rr * 2.4) + 0.028 * exp(-rr * 0.9)));
   }
   if (uVis > 0.002) {
     vec3 sc = uSunCol * uVis;
@@ -268,6 +278,9 @@ export class PostPipeline {
     this.ldrRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });   // RGBA8, sRGB-encoded values (AA input)
     this.aoRT = new THREE.WebGLRenderTarget(1, 1, { type: HF, format: THREE.RGFormat, depthBuffer: false });
     this.aoRT2 = this.aoRT.clone();
+    this.shaftRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
+    this.shaftMat = mat(SHAFT_FS, { tScene: { value: null }, tDepth: { value: this.sceneRT.depthTexture }, uSun: { value: new THREE.Vector2() },
+      uUV: { value: null }, uUVMax: { value: null }, uExposure: { value: 1 } });   // (uv extents: set per frame)
     this.lumRT = new THREE.WebGLRenderTarget(64, 32, { type: HF, format: THREE.RGFormat, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
     this.expRT = [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false }));
     this.expI = 0; this.expFirst = true;
@@ -281,7 +294,7 @@ export class PostPipeline {
     this.lumMat = mat(LUM_FS, { tScene: { value: null }, uUV: { value: this.uv } });
     this.adaptMat = mat(ADAPT_FS, { tLum: { value: this.lumRT.texture }, tPrev: { value: null }, uK: { value: 1 } });
     this.final = mat(FINAL_FS, {
-      tScene: { value: null }, tBloom: { value: null }, tAO: { value: this.aoRT2.texture }, tDepth: { value: this.sceneRT.depthTexture }, tExp: { value: null },
+      tScene: { value: null }, tBloom: { value: null }, tAO: { value: this.aoRT2.texture }, tDepth: { value: this.sceneRT.depthTexture }, tExp: { value: null }, tShaft: { value: null },
       uSun: { value: new THREE.Vector2(0.5, 0.5) }, uVis: { value: 0 }, uSunCol: { value: new THREE.Vector3(1, 1, 1) }, uAspect: { value: 1.6 },
       uGrade: { value: new THREE.Vector4(0.97, 1.05, 0.3, 0.14) }, uNight: { value: 0 }, uTint: { value: new THREE.Vector3(1, 1, 1) },
       uAOSize: { value: new THREE.Vector2(1, 1) }, uLogF: { value: 1 }, uBloomOn: { value: 1 }, uBloomStr: { value: 0.1 }, uAOOn: { value: 1 }, uAOStr: { value: 0.75 },
@@ -324,6 +337,7 @@ export class PostPipeline {
     for (const rt of [this.sceneRT, this.pingRT, this.ldrRT]) rt.setSize(w, h);
     const aw = Math.max(1, w >> 1), ah = Math.max(1, h >> 1);
     this.aoRT.setSize(aw, ah); this.aoRT2.setSize(aw, ah);
+    this.shaftRT.setSize(Math.max(1, w >> 2), Math.max(1, h >> 2));
     this.aoBlurMat.uniforms.uTexel.value.set(1 / aw, 1 / ah);
     this.final.uniforms.uAOSize.value.set(aw, ah);
     this.final.uniforms.uAspect.value = innerWidth / innerHeight;
@@ -386,6 +400,12 @@ export class PostPipeline {
       this.blit(this.adaptMat, next);
       this.expI ^= 1; this.expFirst = false;
       U.tExp.value = next.texture;
+    }
+    if (U.uRays.value > 0.002) {
+      const S = this.shaftMat.uniforms;
+      S.tScene.value = cur.texture; S.uSun.value.copy(U.uSun.value); S.uUV.value = this.uv; S.uUVMax.value = this.uvMax; S.uExposure.value = renderer.toneMappingExposure;
+      this.blit(this.shaftMat, this.shaftRT);
+      U.tShaft.value = this.shaftRT.texture;
     }
     U.tScene.value = cur.texture; U.tBloom.value = this.bloom.texture; U.uBloomOn.value = this.bloomOn ? 1 : 0; U.uBloomStr.value = this.bloom.strength / this.bloom.levels;
     U.uAOOn.value = this.aoOn ? 1 : 0; U.uLogF.value = logF;

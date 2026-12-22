@@ -399,6 +399,9 @@ disagree (log depth, cumulus sprites, facade material, flame cones, tree satelli
   CC BY 4.0) per ~17 m cell, by `tools/encode_trees.py`, which also clears forest pixels on bare ground (~10 %) in `forest.bin`. Run it last,
   after any rebuild of `forest.bin` (delete `tools/.cache/forest_base.bin` first). The worker sizes every measured tree by it, `forestMap`.g
   (height × 4 m) lifts the canopy surface. Bavaria: sizes by chance as before.
+- **Clean-up of 2026-12-22** (old look: `?crumbs=1` `?unshade=0` `?roofs=0` `?gold=0`): clouds.js `SHAPE_FS` sinks lone scraps below the threshold by
+  the mean coverage within 900 m (a smooth measure: a hard one cuts slivers); `photoAlbedo()` takes the navy cast off dark photo shadows and lifts
+  them; roofs close up follow the roofing pattern, the photo only tints (`cl` in buildings_look.js); Golden hour has its own warmer light.
 - **Smoke, fire, exhaust** (`smoke.js`, `plume.js`, `effects.js`): one lighting model for all sprite systems, `data/img/smoke.webp`
   (`tools/build_smoke.mjs`) holds the light from right-left / top-below + opacity of four billows. Both afterburners are one ray-marched box.
   Heat haze replaces one line of postfx.js `FINAL_FS` before it is compiled. Such exact-text patches are guarded by

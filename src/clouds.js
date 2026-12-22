@@ -46,7 +46,9 @@ const SIZE = 112000;
 const MAP_GLSL = /* glsl */`
 #define cuK (1.6 * atmCloud.z)
 vec2 cuDrift() { return atmCirrus.z * vec2(4.5, -1.5); }`;
+const CRUMB = /[?&]crumbs=1/.test(globalThis.location?.search || '') ? '0.0' : '0.03';   // ?crumbs=1 = keep the scraps
 const SHAPE_FS = /* glsl */`
+#define CRUMB ${CRUMB}
 uniform vec2 uC; varying vec2 vUv;
 ${ATMOS_GLSL}
 ${MAP_GLSL}
@@ -63,6 +65,11 @@ void main() {
   float big = c;
   for (int i = 0; i < 6; i++) { float a = float(i) * 1.0472; big = max(big, max(f(q + 380.0 * vec2(cos(a), sin(a))), f(q + 800.0 * vec2(cos(a + 0.52), sin(a + 0.52))) - 0.006)); }
   float small = mix(3.4, 1.0, smoothstep(0.0, 0.05, big - atmCuThr()));
+  // scraps: M = mean coverage excess within ~900 m (smooth, so nothing is cut). Where it is tiny a peak just above the threshold
+  // is a lone crumb, not a cloud: it sinks below the threshold
+  float M = max(c - atmCuThr(), 0.0);
+  for (int i = 0; i < 12; i++) { float a = float(i) * 2.39996, r = 900.0 * sqrt((float(i) + 0.5) / 12.0); M += max(f(q + r * vec2(cos(a), sin(a))) - atmCuThr(), 0.0); }
+  c -= CRUMB * (1.0 - smoothstep(0.001, 0.014, M / 13.0));
   gl_FragColor = vec4(c, length(g), 0.0, small * mix(2.4, 0.62, smoothstep(0.25, 0.75, n.r * 0.6 + n.g * 0.4)));
 }`;
 const SHADE_FS = /* glsl */`

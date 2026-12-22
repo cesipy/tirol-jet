@@ -11,6 +11,7 @@
 import { ctx, THREE } from './ctx.js';
 import * as SKY from './sky.js';
 import { SHADOW_GLSL } from './shadows.js';
+const ROOFS = !/[?&]roofs=0/.test(globalThis.location?.search || '');   // ?roofs=0: the photo at full strength close up
 
 // ---- vertex layout (all attributes 4-byte aligned: Metal needs no converted copy)
 //  position i16 x y z (0.05 m, mesh.scale) + pad · bN i8 normal xyz, code (part | 8 pitched | 16 street | 32 main street | 64 balcony wall)
@@ -371,7 +372,10 @@ void main() {
         vec3 pc = ${SKY.LOOK ? 'photoAlbedo(ph.rgb / ph.a) * 0.92' : 'ph.rgb / ph.a'}; float pl = dot(pc, LUM);   // (sky.js: the photo's haze off, same correction as the ground around the house)
         pc = max(mix(vec3(pl), pc, 1.05), 0.0);
         float k = clamp(pl / max(Lc, 0.03), 0.35, 2.4);
-        vec3 a = col * mix(1.0, k, 0.8), b = pc * 0.8;
+        // close up the photo is only a smear with shadows of its own on it: there the roofing leads and the photo just tints
+        float cl = ${ROOFS ? '1.0 - smoothstep(0.12, 0.75, length(vec2(length(dWx), length(dWy))) * 0.7)' : '0.0'};
+        k = mix(k, 1.0 + (slope > 0.5 ? 0.38 : 0.62) * (clamp(k, 0.55, 1.6) - 1.0), cl);
+        vec3 a = col * mix(1.0, k, 0.8), b = mix(pc, col * k, 0.7 * cl) * 0.8;
         pCov = ph.a * uPhotoRoof;
         col = mix(col, min(mix(b, a, slope > 0.5 ? 0.5 : 0.25), vec3(0.52)), pCov);
       }

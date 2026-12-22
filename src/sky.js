@@ -55,6 +55,7 @@ export const PRESETS = [
 // ~1/5 of the sun. Before, horizon and haze were 0.55-0.7 (paler than sunlit ground: a veil over everything) and shade got 1/3.
 // hemi / side = gain of the sky light / of the sunset-side horizon light on built-in materials (buildings, jets); their diffuse
 // env-map light is off with LOOK (it doubled the sky light).
+const GOLD = !/[?&]gold=0/.test(globalThis.location?.search || ''), UNSHADE = !/[?&]unshade=0/.test(globalThis.location?.search || '');   // ?gold=0, ?unshade=0: before
 const LOOK_PRESETS = {
   // Dusk / Blue hour keep their design; the terrain albedo is darker now (photoAlbedo), so light on it goes up by the same share
   'Dusk': { ambSky: [0.23, 0.265, 0.38], ambGround: [0.075, 0.068, 0.06], light: [0.25, 3.9, 1.1, 0.5], hemi: 1.25, side: 0.75 },
@@ -62,7 +63,10 @@ const LOOK_PRESETS = {
   'Midday': { sun: [1.0, 0.94, 0.85], zenith: [0.030, 0.098, 0.32], horSun: [0.27, 0.37, 0.50], horAnti: [0.22, 0.32, 0.46],
     mie: [0.2, 0.75, 0.2, 0.25], beta: [1.5e-5, 2.0e-5, 2.8e-5], ray: 0.85, ambSky: [0.20, 0.25, 0.335], ambGround: [0.10, 0.092, 0.07],
     light: [0.3, 1.0, 0.0, 0.45], exposure: 1.15, hemi: 1.1, side: 0.1, greyK: 1.5 },
-  'Golden hour': { horSun: [0.60, 0.40, 0.23], horAnti: [0.22, 0.26, 0.35], beta: [2.2e-5, 2.6e-5, 3.3e-5], ambSky: [0.21, 0.25, 0.345],
+  'Golden hour': GOLD ? { sun: [1.0, 0.50, 0.17], sunI: 1.6, hiSun: [1.45, 0.86, 0.46], zenith: [0.034, 0.092, 0.25], horSun: [0.95, 0.52, 0.20], horAnti: [0.27, 0.275, 0.33],
+    belt: [0.03, 0.013, 0.010], mie: [0.6, 0.80, 0.38, 0.45], beta: [2.2e-5, 2.5e-5, 3.0e-5], ambSky: [0.175, 0.215, 0.325], ambGround: [0.085, 0.064, 0.042],
+    light: [0.3, 2.0, 0.6, 0.5], exposure: 1.1, hemi: 1.0, side: 0.55, greyK: 1.2 }
+    : { horSun: [0.60, 0.40, 0.23], horAnti: [0.22, 0.26, 0.35], beta: [2.2e-5, 2.6e-5, 3.3e-5], ambSky: [0.21, 0.25, 0.345],
     light: [0.3, 1.9, 0.6, 0.5], exposure: 1.1, hemi: 1.1, side: 0.4, greyK: 1.2 },
 };
 if (LOOK) for (const p of PRESETS) Object.assign(p, LOOK_PRESETS[p.name]);
@@ -180,6 +184,10 @@ vec3 photoAlbedo(vec3 c) {
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = max(c - vec3(0.006, 0.010, 0.018) * min(l * 14.0, 1.0), 0.0);
   l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  ${UNSHADE ? `// shadows of the flight day (houses, cranes, ridges) are dark and navy blue: the game casts its own. Blue cast off, lifted
+  float shd = smoothstep(1.12, 1.55, c.b / (c.r + 0.002)) * smoothstep(0.98, 1.12, c.b / (c.g + 0.002)) * (1.0 - smoothstep(0.07, 0.15, l)) * smoothstep(0.001, 0.006, l);
+  c = mix(c, (0.022 + 1.75 * l) * mix(vec3(1.0), c * vec3(1.35, 1.02, 0.70) / max(l, 0.001), 0.35), 0.85 * shd);
+  l = dot(c, vec3(0.2126, 0.7152, 0.0722));` : ''}
   float veg = smoothstep(0.0, 0.16, (c.g - max(c.r * 0.96, c.b)) / (l + 0.01)) * (1.0 - min(1.7 * atmParams.z, 0.92));   // (colours fade at dusk)
   c = max(mix(vec3(l), c, 1.17 + 0.16 * veg), 0.0) * mix(vec3(1.0), vec3(1.12, 1.0, 0.80), veg);
   c.r += 0.6 * veg * max(0.72 * c.g - c.r, 0.0);   // (no emerald lawns)

@@ -1130,7 +1130,7 @@ export async function init() {
   const cc = world.ll2world?.(48.1374, 11.5755);   // Munich (Marienplatz): urban trees from the photo canopy within 11 km
   const photoT = pOk ? { photoBase: new URL('data/img/t/', location.href).href, ptx0: TR.tx0, pty0: TR.ty0, coreJ: ((TR.coreTy0 ?? TR.ty0) - TR.ty0) * 768,
     city: cc && !NOURBAN ? { x: cc.x, z: cc.z, r: 11000 } : null } : {};
-  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, X0: world.X0, Z0: world.Z0, rw, photo, photoW, photoH, leaf: CANOPY, ...photoT };
+  const initMsg = { t: 'init', era, FM, FW, FH, hts: world.hts, relief: world.relief, W: world.W, H: world.H, cell: world.cell, WM: world.WM, DM: world.DM, X0: world.X0, Z0: world.Z0, rw, photo, photoW, photoH, leaf: CANOPY, ...photoT };
   startWorker(initMsg);
 }
 

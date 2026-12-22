@@ -640,7 +640,7 @@
 <!-- aerial photos are plain JPEG files (fast, parallel, no base64 parsing); built by tools/build_map.py + build_extras.py.
      ORTHO = whole-map overview (far terrain, minimap); the per-tile photos (data/img/t/) and HIRES stream in (graphics.js) -->
 <link rel="preload" href="data/img/overview.jpg" as="image">
-<link rel="preload" href="data/terrain.bin" as="fetch" crossorigin>
+<link rel="preload" href="data/terrain.z" as="fetch" crossorigin>
 <script>
   window.ORTHO = 'data/img/overview.jpg';
   // hi-res chunk photos per z12 tile (tx, ty); chunk index = tile - the terrain grid's first tile (TERRAIN.tx0 / ty0)

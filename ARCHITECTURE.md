@@ -6,7 +6,8 @@ Run with `./play.command` (or `python3 -m http.server` in this folder) — ES mo
 ## Data (built by Python in `tools/`, loaded as classic <script>s that set globals)
 | global | file | content |
 |---|---|---|
-| `TERRAIN` | data/terrain.js + data/terrain.bin | terrain.js = metadata `{w: 1792, h: 4864, scale: 4, tx0, ty0, coreTy0, west/east/north/south, bin}`; terrain.bin = heights uint16 LE (metres×4), row-major, 256 samples per z12 tile, fetched by world.js (top-level await; node tests: `tests/lib/setup.mjs` puts the bytes in `TERRAIN.buf`). Web-Mercator z12 tiles x 2175–2181, y 1420–1438 (Innsbruck → Munich; extent in `tools/mapframe.py`, built by `tools/build_map.py`) |
+| `TERRAIN` | data/terrain.js + data/terrain.bin | terrain.js = metadata `{w: 1792, h: 4864, scale: 4, tx0, ty0, coreTy0, west/east/north/south, bin}`; terrain.bin = heights uint16 LE (metres×4), row-major, 256 samples per z12 tile, fetched by world.js (top-level await; node tests: `tests/lib/setup.mjs` puts the bytes in `TERRAIN.buf`). Web-Mercator z12 tiles x 2175–2181, y 1420–1438 (Innsbruck → Munich; extent in `tools/mapframe.py`, built by `tools/build_map.py`). The browser loads the packed copy `data/terrain.z` (4.8 instead of 17 MB, same heights; `terrain.bin` is the fallback) |
+| relief | data/relief.bin | fine mountain relief from the Land Tirol 5 m laser terrain (CC BY 4.0), 13 MB: 2610 steep blocks of 32×32 cells at 4× (gentle ones 2×) the grid resolution, as residuals to the grid. Built by `tools/encode_relief.py`, which also moves the grid samples in those blocks onto the laser terrain and writes `terrain.bin` + `terrain.z`. **After every `build_map.py` run that changes the elevations: delete `tools/.cache/terrain_base.bin` and run it again** |
 | `ORTHO` | data/img/overview.jpg | whole-map overview photo, 256 px per z12 tile (1792×4864, ~26 m/px): far terrain (`map` sampler), minimap, tree tints, damage vegetation (`ctx.orthoImg`) |
 | tile photos | data/img/t/TX_TY.jpg | 768² base photo per z12 tile (~8.7 m/px) = the terrain chunk's own texture, streamed by graphics.js. Austria: basemap.at; Bavaria: DOP40 (geodaten.bayern.de) colour-harmonised (see Data pipeline); core tiles cut unchanged from the old whole-map photo |
 | `HIRES` | data/img/hires_TX_TY.jpg (list in index.html, cx/cy = tile − `TERRAIN.tx0/ty0`) / data/hires_*.js | 2048² JPEG for terrain chunk (cx,cy) (~3.2 m/px), used instead of the 768² tile photo when `quality.hiresPhotos`. 8 chunks: z12 tiles x 2176–2179, y 1435–1436 |
@@ -56,6 +57,12 @@ chunk draws its coarse LOD. Index buffers are shared by all chunks of a grid siz
 (`attribute.onUpload`). `world.terrainStats()`, `world.streamBusy()` (tests). A vertical skirt around each chunk (depth = the
 stride-8 worst edge error) hides LOD cracks (on the map border it reaches the flat ground ring at `GROUND_Y` = 560 m, which has
 a hole under the map: no overdraw).
+**Fine relief** (`relief.js`, `reliefmesh.js`; not on low, `?relief=0` turns it off): `world.heightAt` (smooth) and
+`world.triHeight` (exactly the drawn triangles at full detail) include it, so physics, trees, houses and craters agree. Never
+interpolate `world.hts` yourself for something that lies on the ground. `world.reliefMesh` draws one mesh per steep block within
+14 km, cells of 26 / 13 / 6.6 m by the error on screen (`TOL`), cuts the block out of the chunk's index (`cut`) and lays its
+edges onto coarser neighbours (`stitch`: no cracks). Blocks and chunks get a `renderOrder` of 0 .. 0.5 by distance, so near
+ground hides far slopes before they are shaded. No relief around the runway, in the valley floor and in Bavaria.
 Read terrain heights from `world.hts`/`heightAt`, never from the mesh (far chunks are coarse).
 
 ## Modules (src/)

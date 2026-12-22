@@ -58,16 +58,7 @@ function decode() {
 const hash = n => { n = Math.imul(n ^ 0x9e3779b9, 0x85ebca6b); n ^= n >>> 13; n = Math.imul(n, 0xc2b2ae35); n ^= n >>> 16; return (n >>> 0) / 4294967296; };
 const s2l = c => (c /= 255) <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 let TH;   // exact terrain height of the rendered triangle mesh (same diagonal split as world.buildTerrain)
-function makeTerrainFn(world) {
-  const { hts, W, H, cell, X0, Z0 } = world;
-  return (x, z) => {
-    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-    if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
-    return hts[k + W + 1] + (hts[k + W] - hts[k + W + 1]) * (1 - a) + (hts[k + 1] - hts[k + W + 1]) * (1 - b);
-  };
-}
+const makeTerrainFn = world => world.triHeight;
 function inPoly(P, x, z) {
   let c = false; const n = P.length / 2;
   for (let i = 0, j = n - 1; i < n; j = i++) {

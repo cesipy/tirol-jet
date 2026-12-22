@@ -27,6 +27,7 @@
 import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS, LOOK } from './sky.js';
 import { L } from './i18n.js';
+import { reliefSampler } from './relief.js';
 
 const Q = new URLSearchParams(location.search);
 const DEBUG = Q.has('pmdebug');
@@ -51,13 +52,7 @@ function workerMain() {
   const lonToX = lon => X0 + (lon - B.west) / (B.east - B.west) * WM;
   const latToZ = lat => Z0 + (MN - mercY(lat)) / (MN - MS) * DM;
   // exact height of the rendered terrain triangle mesh (same diagonal split as world.buildTerrain / buildings.js)
-  function baseTri(x, z) {
-    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-    if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
-    return hts[k + W + 1] + (hts[k + W] - hts[k + W + 1]) * (1 - a) + (hts[k + 1] - hts[k + W + 1]) * (1 - b);
-  }
+  let baseTri = null;   // (set by 'init': reliefSampler of relief.js, its source is pasted in front of the worker)
   const isWater = (x, z) => {
     if (!wm) return false;
     const i = Math.floor((x - X0) / WM * wmW), j = Math.floor((z - Z0) / DM * wmH);
@@ -96,6 +91,7 @@ function workerMain() {
     return { w, h, data: out };
   }
   let netBytes = 0;
+  // layers by number since 2026 (GetCapabilities): 7 = Gelaendemodell_50cm_M28, 8 = Oberflaechenmodell_50cm_M28; the names give 404
   async function coverage(cov, lon0, lat0, lon1, lat1, w, h) {
     const url = `${WCS}&COVERAGE=${cov}&BBOX=${lon0.toFixed(7)},${lat0.toFixed(7)},${lon1.toFixed(7)},${lat1.toFixed(7)}&WIDTH=${w}&HEIGHT=${h}`;
     let err;
@@ -118,7 +114,7 @@ function workerMain() {
     const key = tx + ',' + ty;
     if (!dgmCache.has(key)) {
       const lon0 = tx * TW, lat0 = ty * TH, dl = TW / (DG - 1), dp = TH / (DG - 1), n = DG + 2 * DGB;
-      const p = coverage('Gelaendemodell_50cm_M28', lon0 - (DGB + 0.5) * dl, lat0 - (DGB + 0.5) * dp, lon0 + TW + (DGB + 0.5) * dl, lat0 + TH + (DGB + 0.5) * dp, n, n);
+      const p = coverage(7, lon0 - (DGB + 0.5) * dl, lat0 - (DGB + 0.5) * dp, lon0 + TW + (DGB + 0.5) * dl, lat0 + TH + (DGB + 0.5) * dp, n, n);
       p.catch(() => dgmCache.delete(key));
       dgmCache.set(key, p);
       if (dgmCache.size > 400) dgmCache.delete(dgmCache.keys().next().value);
@@ -244,7 +240,7 @@ function workerMain() {
     const dl = TW / (G - 1), dp = TH / (G - 1), N = G + 2;   // N: with a 1-sample border for normals
     const t0 = performance.now();
     const [dom, dgm, bitmap] = await Promise.all([
-      coverage('Oberflaechenmodell_50cm_M28', lon0 - 1.5 * dl, lat0 - 1.5 * dp, lon1 + 1.5 * dl, lat1 + 1.5 * dp, N, N),
+      coverage(8, lon0 - 1.5 * dl, lat0 - 1.5 * dp, lon1 + 1.5 * dl, lat1 + 1.5 * dp, N, N),
       dgmFor(tx, ty),
       ortho(lon0, lat0, lon1, lat1, zoom, texMax),
     ]);
@@ -393,6 +389,7 @@ function workerMain() {
     const m = e.data;
     if (m.type === 'init') {
       ({ W, H, cell, WM, DM, hts, bounds: B, TW, TH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
+      baseTri = reliefSampler({ hts, W, H, cell, X0, Z0 }, m.relief).tri;
       MN = mercY(B.north); MS = mercY(B.south);
       return;
     }
@@ -792,14 +789,14 @@ function setEnabled(on, quiet) {
 }
 function startWorkers() {
   if (workers.length) return;
-  const src = `(${workerMain.toString()})();`;
+  const src = `${reliefSampler.toString()}\n(${workerMain.toString()})();`;
   const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
   const w = ctx.world;
   for (let i = 0; i < 2; i++) {
     const wk = new Worker(url);
     wk.onmessage = onResult;
     wk.onerror = e => { console.error('photomesh worker', e.message); stats.lastErr = e.message; };
-    wk.postMessage({ type: 'init', W: w.W, H: w.H, cell: w.cell, WM: w.WM, DM: w.DM, X0: w.X0, Z0: w.Z0, hts: w.hts, bounds: { west: w.bounds.west, east: w.bounds.east, north: w.bounds.north, south: w.bounds.south }, TW, TH });
+    wk.postMessage({ type: 'init', W: w.W, H: w.H, cell: w.cell, WM: w.WM, DM: w.DM, X0: w.X0, Z0: w.Z0, hts: w.hts, relief: w.relief, bounds: { west: w.bounds.west, east: w.bounds.east, north: w.bounds.north, south: w.bounds.south }, TW, TH });
     workers.push(wk);
   }
   sendWater();

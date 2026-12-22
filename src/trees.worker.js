@@ -15,6 +15,7 @@
 // Messages out: meta {ntx,nty,cnt,y0,y1} | tiles {era,buf,nf,nb,items:[{key,replace,n:[n0,n1],f:[..],b:[..]}]}
 //               (per kind: floats pos 4n + dat 4n at f[k], bytes col 3n + dmg 2n + ext 4n at nf*4 + b[k])
 //               patch {era,key,n,col,dmg}
+import { reliefSampler } from './relief.js';
 export const TP = 48;   // tile = 48 x 48 mask pixels (~396 m)
 export const KEEP_P = 1.8;   // instance density beyond D0: (D0 / d) ^ KEEP_P (trees.js: JS + vertex shader)
 
@@ -37,12 +38,7 @@ export function createCore(post) {
   let areas = [], epoch = -1, seenId = 0, era = 0;
   const tiles = new Map();   // key -> { box:[x0,z0,x1,z1], k:[{n, xz:Float32Array, col0:Uint8Array, col:Uint8Array, dmg:Uint8Array}] x2, damaged }
 
-  const heightAt = (x, z) => {   // world.js heightAt (bilinear)
-    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-    return (hts[k] * (1 - a) + hts[k + 1] * a) * (1 - b) + (hts[k + W] * (1 - a) + hts[k + W + 1] * a) * b;
-  };
+  let heightAt = null, triHeight = null, relief = null;   // world.js heightAt / triHeight (relief.js), set by 'init'
   const inRunway = (x, z) => {
     if (!rw) return false;
     const px = x - rw.ax, pz = z - rw.az, along = px * rw.dx + pz * rw.dz, across = Math.abs(-px * rw.dz + pz * rw.dx);
@@ -239,14 +235,7 @@ export function createCore(post) {
           const x = x0 + (hash2(i, j, 3 + slot * 5) - 0.5) * PX * 0.95, z = z0 + (hash2(i, j, 5 + slot * 3) - 0.5) * PZ * 0.95;
           const ddx = x - cx, ddz = z - cz, dh = Math.sqrt(ddx * ddx + ddz * ddz), dl = dh - HY;
           if (dl > 0 && (slot ? dl >= D2 : (dl >= R || r >= KU[Math.min(KN, dl | 0)]))) continue;   // cheap reject (horizontal <= 3D)
-          let y;
-          {
-            let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-            fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-            const tI = fi | 0, tJ = fj | 0, a = fi - tI, b = fj - tJ, tk = tJ * W + tI;
-            y = a + b <= 1 ? hts[tk] + (hts[tk + 1] - hts[tk]) * a + (hts[tk + W] - hts[tk]) * b
-              : hts[tk + W + 1] + (hts[tk + W] - hts[tk + W + 1]) * (1 - a) + (hts[tk + 1] - hts[tk + W + 1]) * (1 - b);
-          }
+          const y = triHeight(x, z);
           const yb = Math.fround(y - 0.4), dyy = yb - cy, d = Math.max(0, Math.sqrt(dh * dh + dyy * dyy) - HY);
           if (r >= (slot ? keep2F(d, D0) : keepF(d, D0, R))) continue;
           if (y > 1850 + 120 * hash2(i, j, 9)) continue;
@@ -461,6 +450,7 @@ export function createCore(post) {
       const ra = Math.max(0, Math.floor((za - Z0) / cell - 0.5) - 1), rb = Math.min(H - 1, Math.ceil((zb - Z0) / cell - 0.5) + 1);
       let lo = Infinity, hi = -Infinity;
       for (let r = ra; r <= rb; r++) for (let q = ca; q <= cb; q++) { const h = hts[r * W + q]; if (h < lo) lo = h; if (h > hi) hi = h; }
+      if (relief) { const k = relief.at[Math.floor((ra + rb) / 2 / relief.B) * relief.bw + Math.floor((ca + cb) / 2 / relief.B)]; if (k >= 0) { lo -= relief.err[2 * k] * 1.5; hi += relief.err[2 * k] * 1.5; } }
       y0[t] = lo - 0.5; y1[t] = hi;
     }
     return { t: 'meta', ntx, nty, cnt, y0, y1 };
@@ -475,6 +465,7 @@ export function createCore(post) {
     switch (m.t) {
       case 'init':
         ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
+        relief = m.relief || null; ({ bil: heightAt, tri: triHeight } = reliefSampler({ hts, W, H, cell, X0, Z0 }, relief));
         photoBase = m.photoBase || null; ptx0 = m.ptx0 || 0; pty0 = m.pty0 || 0; coreJ = m.coreJ ?? Infinity; city = m.city || null;
         PX = WM / FW; PZ = DM / FH; leaf = !!m.leaf;
         S2L = new Float64Array(256); for (let c = 0; c < 256; c++) S2L[c] = s2l(c);

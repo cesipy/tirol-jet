@@ -155,14 +155,7 @@ const hdr = (r, g, b, k) => new THREE.Color().setRGB(r, g, b).multiplyScalar(k);
 const partQ = () => { const p = ctx.quality?.particles; return typeof p === 'number' ? clamp(p, 0.3, 1) : 0.7; };
 
 // exact height of the rendered terrain triangle (same as bombs.js): vehicles sit on the surface
-function triHeight(x, z) {
-  const w = ctx.world, W = w.W, H = w.H, hts = w.hts;
-  let fi = (x - w.X0) / w.cell - 0.5, fj = (z - w.Z0) / w.cell - 0.5;
-  fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-  const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-  const h00 = hts[k], h10 = hts[k + 1], h01 = hts[k + W], h11 = hts[k + W + 1];
-  return a + b <= 1 ? h00 + a * (h10 - h00) + b * (h01 - h00) : h11 + (1 - a) * (h01 - h11) + (1 - b) * (h10 - h11);
-}
+const triHeight = (x, z) => ctx.world.triHeight(x, z);
 function losClear(a, b, lift = 0) {
   const d = Math.hypot(b.x - a.x, b.z - a.z), n = Math.min(48, Math.max(4, Math.ceil(d / 150))), h = ctx.world.heightAt;
   for (let i = 1; i < n; i++) {

@@ -88,7 +88,7 @@ await orthoImg.decode().catch(() => new Promise(res => { if (orthoImg.complete) 
 orthoTex.needsUpdate = true;
 perf.mark('ortho decode');
 setMiniImage(orthoImg);
-scene.add(world.buildTerrain(orthoTex));
+scene.add(world.buildTerrain(orthoTex)); if (world.reliefMesh) scene.add(world.reliefMesh.group);
 renderer.initTexture(orthoTex);   // upload now (behind the loading screen), not in the first frame
 perf.mark('terrain mesh+upload');
 ctx.onQualityChange.push((q, prev) => {

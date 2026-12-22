@@ -1,6 +1,9 @@
 // Terrain data, coordinate helpers, terrain mesh, named places.
 // World frame: x = east (m), y = up (m above sea level, real), z = south (m). North = -z.
 import { ctx, THREE, DEG } from './ctx.js';
+import { quality } from './perf.js';
+import { gunzip, unpack, makeRelief, reliefSampler } from './relief.js';
+import { ReliefMesh } from './reliefmesh.js';
 
 const T = window.TERRAIN;
 const W = T.w, H = T.h;
@@ -8,10 +11,22 @@ const W = T.w, H = T.h;
 // old data: base64 in T.data
 let u16;
 if (T.data) { const bin = atob(T.data); u16 = new Uint16Array(W * H); for (let k = 0; k < W * H; k++) u16[k] = bin.charCodeAt(2 * k) | (bin.charCodeAt(2 * k + 1) << 8); }
-else u16 = new Uint16Array(T.buf || await (await fetch(T.bin)).arrayBuffer(), 0, W * H);
+// fine relief of the mountains (relief.js): not on 'low'; without it (old data, failed download) the grid alone is the terrain
+const RELIEF_ON = quality.level !== 'low' && !/[?&]relief=0/.test(globalThis.location?.search || '');
+const reliefP = !RELIEF_ON || !(T.reliefBuf || T.relief) ? null : (async () => makeRelief(await gunzip(T.reliefBuf || await fetch(T.relief).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }))))()
+  .catch(e => { console.warn('relief', e); return null; });
+if (!u16 && !T.buf && T.z) {   // terrain.bin packed (4.8 instead of 17 MB)
+  try {
+    const r = await fetch(T.z); if (!r.ok) throw new Error('HTTP ' + r.status);
+    const b = await gunzip(await r.arrayBuffer()), n = W * H; if (b.length !== 2 * n) throw new Error('size');
+    u16 = unpack(b.subarray(0, n), b.subarray(n), W, H, new Uint16Array(n));
+  } catch (e) { console.warn('terrain.z', e); u16 = null; }
+}
+if (!u16) u16 = new Uint16Array(T.buf || await (await fetch(T.bin)).arrayBuffer(), 0, W * H);
 const hts = new Float32Array(W * H);
 for (let k = 0; k < W * H; k++) hts[k] = u16[k] / T.scale;
 u16 = null; T.buf = null;
+const relief = await reliefP; T.reliefBuf = null;
 const mercY = lat => Math.log(Math.tan(Math.PI / 4 + lat * DEG / 2));
 // ---- fixed world frame (identical in tools/mapframe.py). It does NOT depend on the baked extent, so every hard-coded
 // world coordinate (runway, airport, combat routes, patrols, ...) stays valid when the map grows:
@@ -45,12 +60,8 @@ function world2ll(x, z) {
   const m = MERC0 - z / KM;
   return { lat: (2 * Math.atan(Math.exp(m)) - Math.PI / 2) / DEG, lon: LON0 + x / KX };
 }
-function heightAt(x, z) {
-  let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-  fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-  const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-  return (hts[k] * (1 - a) + hts[k + 1] * a) * (1 - b) + (hts[k + W] * (1 - a) + hts[k + W + 1] * a) * b;
-}
+// heightAt: smooth (bilinear), triHeight: exactly the drawn triangles at full detail (things that lie on the ground)
+const { bil: heightAt, tri: triHeight } = reliefSampler({ hts, W, H, cell, X0, Z0 }, relief);
 function maxHeightAround(p, r) {
   let m = -1e9;
   for (let dx = -r; dx <= r; dx += r / 4) for (let dz = -r; dz <= r; dz += r / 4) m = Math.max(m, heightAt(p.x + dx, p.z + dz));
@@ -269,9 +280,10 @@ function finishFull(m, attrs) {
 function dropFull(m) {
   const u = m.userData;
   if (u.lod < 2) { u.lod = 2; m.geometry = u.lods[2]; }
-  for (const k of [0, 1]) { const g = u.lods[k]; if (!g) continue; g.index = null; g.dispose(); u.lods[k] = null; }   // (shared index kept)
+  for (const k of [0, 1]) { const g = u.lods[k]; if (!g) continue; g.index = g.userData.own || null; g.dispose(); u.lods[k] = null; }   // (shared index kept)
   u.full = false; stream.dropped++;
 }
+const reliefMesh = relief ? new ReliefMesh({ relief, hts, W, H, cell, X0, Z0, CHUNK, NCX, NCY, chunks, triHeight, gridIndex, sampleList: _sampleList, freeOnUpload }) : null;
 function buildTerrain(baseTexture) {
   const box3 = new THREE.Box3(), sph = new THREE.Sphere();
   for (let cy = 0; cy < NCY; cy++) for (let cx = 0; cx < NCX; cx++) {
@@ -368,6 +380,7 @@ function updateTerrainLod(p, scale = 1, budgetMs) {
   }
   const ms = performance.now() - t0; stream.ms = ms; stream.msMax = Math.max(stream.msMax * 0.99, ms);
   stream.pending = stream.job ? 1 : 0;
+  reliefMesh?.update(p, _ahead, scale, budgetMs);
   return lodStats;
 }
 // for tests / tools: true while a full buffer that is needed right now is still being built
@@ -456,6 +469,7 @@ if (typeof fetch !== 'undefined' && window.FOREST && !window.FOREST.data) loadFo
 export const world = {
   forest, loadForest,
   W, H, hts, cell, WM, DM, X0, X1, Z0, Z1, CORE, CORE_Z0, FRAME, CHUNK, NCX, NCY, bounds: T, inMap,
+  relief, reliefMesh, triHeight,
   ll2world, world2ll, heightAt, maxHeightAround, snapToPeak,
   RUNWAY, places, place,
   terrain, chunks, buildTerrain, updateTerrainLod, LOD_STRIDES, LOD_DIST, lodStats, GROUND_Y, stream, streamBusy, terrainStats,

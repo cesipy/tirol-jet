@@ -127,7 +127,7 @@ async function combatWorld() {
   const W = 128, H = 100, WM = 33800, DM = 27040, GY = 600;
   ctx.world = {
     W, H, WM, DM, X0: -WM / 2, X1: WM / 2, Z0: -DM / 2, Z1: DM / 2, CORE_Z0: -DM / 2, inMap: (x, z, m = 0) => Math.abs(x) <= WM / 2 + m && Math.abs(z) <= DM / 2 + m,
-    cell: WM / W, hts: new Float32Array(W * H).fill(GY), heightAt: () => GY, places: [],
+    cell: WM / W, hts: new Float32Array(W * H).fill(GY), heightAt: () => GY, triHeight: () => GY, places: [],
     RUNWAY: { a: V(-1000, GY, 0), b: V(1000, GY, 0), width: 45 },
   };
   ctx.scene = new THREE.Scene(); ctx.camera = new THREE.PerspectiveCamera(60, 1.6, 1, 50000);

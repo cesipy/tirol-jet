@@ -44,16 +44,7 @@ const FALLBACK_BOXES = [   // F frame: along0, along1, across0, across1, height 
 let R, L, dir, nrm, FA, Fdir, Fn, TH, pave, lights, lightMat, fallbackDone = false, checkT = 0;
 
 // ------------------------------------------------------------------------------------------------ helpers
-export function makeTH(w) {   // exact height of the rendered terrain triangles (same diagonal split as world.buildTerrain)
-  const { hts, W, H, cell, X0, Z0 } = w;
-  return (x, z) => {
-    let fi = (x - X0) / cell - 0.5, fj = (z - Z0) / cell - 0.5;
-    fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-    const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-    if (a + b <= 1) return hts[k] + (hts[k + 1] - hts[k]) * a + (hts[k + W] - hts[k]) * b;
-    return hts[k + W + 1] + (hts[k + W] - hts[k + W + 1]) * (1 - a) + (hts[k + 1] - hts[k + W + 1]) * (1 - b);
-  };
-}
+export const makeTH = w => w.triHeight;   // exact height of the rendered terrain triangles
 const rwXZ = (s, t) => [R.a.x + dir.x * s + nrm.x * t, R.a.z + dir.z * s + nrm.z * t];
 const fXZ = (al, ac) => [FA.x + Fdir.x * al + Fn.x * ac, FA.z + Fdir.z * al + Fn.z * ac];
 const toRw = (x, z) => { const rx = x - R.a.x, rz = z - R.a.z; return [rx * dir.x + rz * dir.z, rx * nrm.x + rz * nrm.z]; };

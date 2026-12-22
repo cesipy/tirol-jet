@@ -66,19 +66,19 @@ test('landmark elevations are plausible (26 m DEM smooths peaks, so tolerances a
   assert.ok(gnad > 780 && gnad < 1000, `Gnadenwald ${gnad.toFixed(0)} m (≈880 terrace)`);
 });
 
-test('heightAt is continuous (bilinear): no jumps > slope bound between 1 m steps', { skip }, () => {
-  // max real slope ~ 60° on a 26 m grid → |Δh| per metre ≤ ~2 m. Probe chunk boundaries specially.
-  let worst = 0, where = '';
-  const xs = [], step = 1;
-  for (let cx = 1; cx < world.NCX; cx++) xs.push(cx * world.CHUNK * world.cell + world.X0);
-  for (const x0 of xs) for (let z = world.Z0 + 500; z < world.Z1 - 500; z += 397) {
-    for (let dx = -40; dx < 40; dx += step) {
-      const d = Math.abs(world.heightAt(x0 + dx + step, z) - world.heightAt(x0 + dx, z));
-      if (d > worst) { worst = d; where = `x=${(x0 + dx).toFixed(0)} z=${z.toFixed(0)}`; }
-    }
+test('heightAt is continuous: no breaks across chunk seams', { skip }, () => {
+  // the laser relief has real vertical walls (200 m over 5 m), so a slope bound says nothing: every steep metre is bisected
+  // down to 1 mm. A slope shrinks with the step, a break in the surface stays.
+  const h = world.heightAt; let worst = 0, where = '', steep = 0;
+  for (let cx = 1; cx < world.NCX; cx++) for (let z = world.Z0 + 500, x0 = cx * world.CHUNK * world.cell + world.X0; z < world.Z1 - 500; z += 397) for (let dx = -40; dx < 40; dx++) {
+    let a = x0 + dx, b = a + 1; if (Math.abs(h(b, z) - h(a, z)) < 0.5) continue;
+    steep++;
+    while (b - a > 0.001) { const m = (a + b) / 2; if (Math.abs(h(m, z) - h(a, z)) > Math.abs(h(b, z) - h(m, z))) b = m; else a = m; }
+    const d = Math.abs(h(b, z) - h(a, z)); if (d > worst) { worst = d; where = `x=${a.toFixed(1)} z=${z.toFixed(0)}`; }
   }
-  // (bound 3.2: the Karwendel walls north of the Hinterautal, Laliderer Wände, are ~70° over a 26 m cell)
-  assert.ok(worst < 3.2, `max Δh per metre across chunk seams ${worst.toFixed(2)} at ${where}`);
+  assert.ok(steep > 100, 'steep ground was probed');
+  // (0.125 m: midpoints rounded to the 1/4 m storage step where a full block meets a half resolution one, + 1 mm of cliff)
+  assert.ok(worst < 0.2, `break of ${worst.toFixed(2)} m at ${where}`);
   // NaN / out-of-bounds safety
   for (const [x, z] of [[1e7, 0], [-1e7, 0], [0, 1e7], [0, -1e7], [NaN, 0]]) {
     const h = world.heightAt(x, z);

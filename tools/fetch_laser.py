@@ -20,7 +20,7 @@ TILES = os.path.join(CACHE, "laser")
 os.makedirs(TILES, exist_ok=True)
 WCS = ("https://gis.tirol.gv.at/arcgis/services/Service_Public/terrain/MapServer/WCSServer"
        "?service=WCS&version=1.0.0&request=GetCoverage&CRS=EPSG:4326&RESPONSE_CRS=EPSG:4326&FORMAT=GeoTIFF")
-COV = {"dom": "Oberflaechenmodell_50cm_M28", "dgm": "Gelaendemodell_50cm_M28"}
+COV = {"dom": "8", "dgm": "7"}   # Oberflaechenmodell_50cm_M28, Gelaendemodell_50cm_M28 (numbers since 2026: the names give 404)
 TW, TH = 0.004, 0.003          # tile size in degrees (~300 x 330 m)
 PW, PH = 150, 167              # pixels per tile (~2 m)
 

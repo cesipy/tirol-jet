@@ -45,14 +45,7 @@ let simT = 0, partQ = 1, group, inited = false;
 // =====================================================================
 // Terrain (exact rendered triangles, same as bombs.js / damage.js)
 // =====================================================================
-function triHeight(x, z) {
-  const w = ctx.world, W = w.W, H = w.H, hts = w.hts;
-  let fi = (x - w.X0) / w.cell - 0.5, fj = (z - w.Z0) / w.cell - 0.5;
-  fi = Math.max(0, Math.min(W - 1.001, fi)); fj = Math.max(0, Math.min(H - 1.001, fj));
-  const i = fi | 0, j = fj | 0, a = fi - i, b = fj - j, k = j * W + i;
-  const h00 = hts[k], h10 = hts[k + 1], h01 = hts[k + W], h11 = hts[k + W + 1];
-  return a + b <= 1 ? h00 + a * (h10 - h00) + b * (h01 - h00) : h11 + (1 - a) * (h01 - h11) + (1 - b) * (h10 - h11);
-}
+const triHeight = (x, z) => ctx.world.triHeight(x, z);
 function terrainNormal(x, z, out) {
   const gx = triHeight(x + 3, z) - triHeight(x - 3, z), gz = triHeight(x, z + 3) - triHeight(x, z - 3);
   return out.set(-gx / 6, 1, -gz / 6).normalize();

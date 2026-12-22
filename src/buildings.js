@@ -3,35 +3,30 @@
 // Geometry: one merged BufferGeometry per 1.5 km cell. Roofs: height field h(p) = eave + min_s(plane_s(p)) over the
 // sides of the oriented bounding box (gabled = 2 sides, hipped/pyramidal = 4, skillion = 1), each roof face = footprint
 // (plus overhang) clipped to where its plane is the lowest -> correct roofs for any footprint shape, walls follow h(p).
-// Shader (MeshStandardMaterial + onBeforeCompile): windows per floor with frames/shutters/reflections, Tyrolean wood
-// gables + balconies with geraniums, roof tile courses, AO at the ground / corners / under the eaves, distance fade,
-// night: random lit windows + warm street glow (ctx.timeOfDay.nightFactor). Munich (LoD2): facade families (Gruenderzeit /
-// post-war / office ribbons / glass curtain walls) with parallax window reveals, sills, cornices, shop fronts on the streets
-// that data/roads.bin says the wall faces, brick / stone / glass from OSM building:material (data/bld/materials.json) +
-// LANDMARKS (Frauenkirche brick); see ARCHITECTURE.md "Munich facades".
+// Look + drawing: buildings_look.js (facade / roof shader, clusters, LOD per cluster). The MeshStandardMaterial shader further
+// down (SHADER_*) is the older look, kept for ?bld=0. Facade families (Gruenderzeit / post-war / office ribbons / curtain walls),
+// shop fronts on the streets that data/roads.bin says the wall faces, brick / stone / glass from OSM building:material
+// (data/bld/materials.json) + LANDMARKS; see ARCHITECTURE.md "Munich facades".
 // Blast damage (cosmetic only, geometry + collisions unchanged): the latest 32 circles of ctx.damage.areas (damage.js)
-// arrive as uniforms -> soot on facades / roofs falling off with distance, blown-out dark windows (some with fire inside
-// while fresh), missing tiles and holes on the roofs closest to the impact. Roof fires / smoke are emitted by damage.js.
-// Realism: photo-sampled roof colours mapped onto real roofing (clay / slate / gravel / sedum, roofMaterial()); chimneys
-// and rooftop units (emitBox, ~10 tris each) live in their own per-cell 'furn' mesh: only within FURN_R (1.2 km), no shadow
-// casting, counted apart from the triangle budget (REG.stats.furnTris); the shader adds doors, base course, cornice,
-// weathering (broad noise per vertex), per-tile variation, cladding ribs + roller doors on halls.
+// arrive as uniforms. Roof fires / smoke are emitted by damage.js.
+// Photo-sampled roof colours are mapped onto real roofing (clay / slate / gravel / sedum, roofMaterial()); chimneys, rooftop
+// units and balconies (emitBox) are a section of the near variant.
 // Bavaria (data/bld, TJB2): footprints may have courtyards (inner rings); inside the LoD2 coverage the buildings carry the
 // real roof surfaces of the Bavarian LoD2 models (emitLod2: surfaces + walls under the roof edges the encoder kept).
 // Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots; the sky dome is placed before
 // this camera jump, so far from the start it shows black) · ?furn=0 = no chimneys / rooftop units.
 import { ctx, THREE, DEG } from './ctx.js';
 import * as SKY from './sky.js';
+import { lookMaterial, lookFrame, clusterMesh, SEC, LOOK } from './buildings_look.js';
 
 const CELL = 3000;
-const FURN_R = 1200;       // chimneys / rooftop units ('furn' cell meshes) are drawn within this distance only
 const SMALL_AREA = 130;    // small buildings (area < this, low) sink into the ground beyond the LOD range
 const MAX_DMG = 32;
 const uniforms = { uNight: { value: 0 }, uTime: { value: 0 }, uSinkR: { value: 4500 },
   uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 }, uPhotoRoof: { value: 1 } };
 const meshes = [];
 let records = [];
-const MAT = { big: null, small: null };
+const MAT = { near: null, far: null, small: null };
 let coreDone = false;
 
 // ---------------------------------------------------------------- decoding
@@ -124,7 +119,7 @@ const CITY_COM = [[196, 196, 192], [182, 184, 186], [206, 200, 188], [170, 174, 
 // fresh-white palette made every block glow brighter than the sunlit street even in its own shade. Tagged CSS-like
 // colours and the palettes lose 38 % of their chroma (pink / mint / yellow blocks side by side read as a toy town).
 function cityWall(c, r) {
-  const Y = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255, cap = 0.46 + 0.14 * r, k = Y > cap ? cap / Y : 1;
+  const Y = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255, cap = (OLD_LOOK ? 0.46 : 0.5) + 0.14 * r, k = Y > cap ? cap / Y : 1;
   for (let i = 0; i < 3; i++) c[i] = Math.round((c[i] * 0.62 + Y * 255 * 0.38) * k);
 }
 // Munich facade families (styleAll, city tiles): post-war render is paler and greyer than the Gruenderzeit ochres; office
@@ -209,28 +204,46 @@ function streetOf(mx, mz, nx, nz, L) {
 }
 
 // ---------------------------------------------------------------- geometry writer
+// Vertex layout: buildings_look.js. Every triangle belongs to a section (SEC: walls per quadrant, roof, soffit, furniture);
+// sortCluster() orders the triangles of one cluster by section, so whole ranges can be left out when drawing.
 let cap = 0, icap = 0, nv = 0, ni = 0;
-let P, NR, CL, AT, CD, IX;
+let P, NR, CL, AT, ST4, IX, SC;
 function grow(v, i) {
   if (nv + v > cap) {
     const c = Math.max(cap * 2, nv + v, 1 << 16);
-    const np = new Float32Array(3 * c), nn = new Int8Array(3 * c), nc = new Uint8Array(3 * c), na = new Int16Array(4 * c), nd = new Uint8Array(4 * c);
-    if (cap) { np.set(P); nn.set(NR); nc.set(CL); na.set(AT); nd.set(CD); }
-    P = np; NR = nn; CL = nc; AT = na; CD = nd; cap = c;
+    const np = new Int16Array(4 * c), nn = new Int8Array(4 * c), nc = new Uint8Array(4 * c), na = new Int16Array(4 * c), nd = new Uint8Array(4 * c);
+    if (cap) { np.set(P); nn.set(NR); nc.set(CL); na.set(AT); nd.set(ST4); }
+    P = np; NR = nn; CL = nc; AT = na; ST4 = nd; cap = c;
   }
-  if (ni + i > icap) { const c = Math.max(icap * 2, ni + i, 1 << 17), n = new Uint32Array(c); if (icap) n.set(IX); IX = n; icap = c; }
+  if (ni + i > icap) { const c = Math.max(icap * 2, ni + i, 1 << 17), n = new Uint32Array(c), m = new Uint8Array(c / 3 + 1); if (icap) { n.set(IX); m.set(SC); } IX = n; SC = m; icap = c; }
 }
-let OX = 0, OZ = 0;   // current cell origin
-let cur;              // per-building constants for vtx(): {col, part, style, seed, fh, g0, eaveY}
+const QS = 0.05;      // position step (m): i16 = +-1638 m around the cell centre
+let OX = 0, OZ = 0, OY = 0;   // current cell origin
+let cur;              // per-building constants for vtx(): {col, part, style, seed, fh, g0, eaveY, ov}
+let RISE = 0;         // roof line above the eave at this place of a wall (gables)
+const c16 = v => v < -32760 ? -32760 : v > 32760 ? 32760 : Math.round(v);
 function vtx(x, y, z, nx, ny, nz, u, L) {
-  const k = nv++;
-  P[3 * k] = x - OX; P[3 * k + 1] = y; P[3 * k + 2] = z - OZ;
-  NR[3 * k] = nx * 127; NR[3 * k + 1] = ny * 127; NR[3 * k + 2] = nz * 127;
-  const c = cur.col; CL[3 * k] = c[0]; CL[3 * k + 1] = c[1]; CL[3 * k + 2] = c[2];
-  AT[4 * k] = u * 10; AT[4 * k + 1] = L * 10;
-  AT[4 * k + 2] = Math.max(-3270, Math.min(3270, (y - cur.g0) * 10)); AT[4 * k + 3] = Math.max(-3270, Math.min(3270, (y - cur.eaveY) * 10));
-  CD[4 * k] = cur.part; CD[4 * k + 1] = cur.style; CD[4 * k + 2] = cur.seed; CD[4 * k + 3] = cur.fh;
-  return k;
+  const k = 4 * nv;
+  P[k] = c16((x - OX) / QS); P[k + 1] = c16((y - OY) / QS); P[k + 2] = c16((z - OZ) / QS);
+  NR[k] = Math.round(nx * 127); NR[k + 1] = Math.round(ny * 127); NR[k + 2] = Math.round(nz * 127); NR[k + 3] = cur.part;
+  const c = cur.col; CL[k] = c[0]; CL[k + 1] = c[1]; CL[k + 2] = c[2]; CL[k + 3] = cur.seed;
+  AT[k] = c16(u * 10); AT[k + 1] = c16(L * 10); AT[k + 2] = c16((y - cur.g0) * 10); AT[k + 3] = c16((y - cur.eaveY) * 10);
+  ST4[k] = cur.style; ST4[k + 1] = cur.fh; ST4[k + 2] = cur.ov; ST4[k + 3] = RISE <= 0 ? 0 : RISE > 25.5 ? 255 : Math.round(RISE * 10);
+  return nv++;
+}
+function tri(a, b, c, sec) { SC[ni / 3] = sec; IX[ni++] = a; IX[ni++] = b; IX[ni++] = c; }
+const quadrant = (nx, nz) => (nx >= 0 ? 1 : 0) | (nz >= 0 ? 2 : 0);
+let _tmpI = new Uint32Array(1 << 14), _tmpS = new Uint8Array(1 << 12);
+// triangles from index i0 on = one cluster: counting sort by section -> index starts per section in at[o..]
+function sortCluster(i0, at, o) {
+  const m = ni - i0, t0 = i0 / 3, n = m / 3, cnt = new Int32Array(SEC.N + 1);
+  if (!m) { for (let k = 0; k < SEC.N; k++) at[o + k] = i0; return; }
+  if (_tmpI.length < m) { _tmpI = new Uint32Array(2 * m); }
+  if (_tmpS.length < n) _tmpS = new Uint8Array(2 * n);
+  _tmpI.set(IX.subarray(i0, ni)); _tmpS.set(SC.subarray(t0, t0 + n));
+  for (let i = 0; i < n; i++) cnt[_tmpS[i] + 1]++;
+  for (let k = 0; k < SEC.N; k++) { cnt[k + 1] += cnt[k]; at[o + k] = i0 + 3 * cnt[k]; }
+  for (let i = 0; i < n; i++) { const d = i0 + 3 * cnt[_tmpS[i]]++; IX[d] = _tmpI[3 * i]; IX[d + 1] = _tmpI[3 * i + 1]; IX[d + 2] = _tmpI[3 * i + 2]; }
 }
 
 // ---------------------------------------------------------------- one building
@@ -428,7 +441,7 @@ function triangulateHoles(C, Hs) {
   return idx;
 }
 function roofSides(b, eaveY) {
-  const { ux, uz, hl, hw, ocx, ocz } = b.obb, rh = Math.max(0, b.h - b.eave), S = [];
+  const { ux, uz, hl, hw, ocx, ocz } = b.obb, rh = Math.min(Math.max(0, b.h - b.eave), b.rv ? hw * 1.1 : 1e9), S = [];   // (LoD2 far shells: h may be a tower)
   if (b.roof === 0 || rh < 0.3) return S;
   const side = (nx, nz, d, k, o = 0) => S.push({ A: o + k * (d + nx * ocx + nz * ocz), Bx: -k * nx, Bz: -k * nz });
   const vx = -uz, vz = ux;
@@ -443,37 +456,39 @@ function roofSides(b, eaveY) {
   return S;
 }
 
-// small oriented box (chimney, rooftop unit) in cell-local building coordinates: 4 sides + top, flat normals.
-// Drawn as a windowless wall (style 0) + a roof-coded top so the shader adds no windows / tiles to it.
+// small oriented box (chimney, rooftop unit, balcony) in cell-local building coordinates: 4 sides + top (+ bottom), flat
+// normals, own part code 3; st = 1: wooden railing. Heights are stored relative to the box' own foot.
 const _bx = new Float64Array(8);
-function emitBox(cx, cz, x, z, ax, az, hl, hw, y0, y1, sideCol, topCol) {
+function emitBox(cx, cz, x, z, ax, az, hl, hw, y0, y1, sideCol, topCol, st = 0, bottom = false) {
   const vx = -az, vz = ax;
   const c = _bx; let k = 0;
   for (const [a, b] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { c[k++] = x + ax * a * hl + vx * b * hw; c[k++] = z + az * a * hl + vz * b * hw; }
   let A = 0; for (let i = 0; i < 4; i++) { const j = (i + 1) & 3; A += c[2 * i] * c[2 * j + 1] - c[2 * j] * c[2 * i + 1]; }
   const ord = A > 0 ? [3, 2, 1, 0] : [0, 1, 2, 3];   // clockwise in xz like the footprints -> outward = (-dz, dx)
-  const style = cur.style, part = cur.part;
-  cur.style = 0; cur.part = 0; cur.col = sideCol;
-  grow(20, 30);
+  const style = cur.style, part = cur.part, g0 = cur.g0, ov = cur.ov;
+  cur.style = st; cur.part = 3; cur.col = sideCol; cur.g0 = y0; cur.ov = 0; RISE = 0;
+  grow(24, 36);
   for (let s = 0; s < 4; s++) {
     const p = ord[s], q = ord[(s + 1) & 3];
     const x0 = c[2 * p], z0 = c[2 * p + 1], x1 = c[2 * q], z1 = c[2 * q + 1], L = Math.hypot(x1 - x0, z1 - z0) || 1;
     const nx = -(z1 - z0) / L, nz = (x1 - x0) / L;
+    if (st === 1 && nx * vx + nz * vz < -0.9) continue;   // (against the wall)
     const v0 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L), v1 = vtx(x1 + cx, y0, z1 + cz, nx, 0, nz, L, L);
     const v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L), v3 = vtx(x0 + cx, y1, z0 + cz, nx, 0, nz, 0, L);
-    IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
+    tri(v0, v1, v2, SEC.FURN); tri(v0, v2, v3, SEC.FURN);
   }
-  cur.part = 1; cur.col = topCol;
-  const t0 = nv;
-  for (let s = 0; s < 4; s++) vtx(c[2 * ord[s]] + cx, y1, c[2 * ord[s] + 1] + cz, 0, 1, 0, 0, 0);
-  // (same up-facing test as the roof faces)
+  cur.col = topCol;
   const e = (i, d) => c[2 * ord[i] + d];
-  const cr = (e(1, 0) - e(0, 0)) * (e(2, 1) - e(0, 1)) - (e(1, 1) - e(0, 1)) * (e(2, 0) - e(0, 0));
-  if (cr > 0) { IX[ni++] = t0; IX[ni++] = t0 + 2; IX[ni++] = t0 + 1; IX[ni++] = t0; IX[ni++] = t0 + 3; IX[ni++] = t0 + 2; }
-  else { IX[ni++] = t0; IX[ni++] = t0 + 1; IX[ni++] = t0 + 2; IX[ni++] = t0; IX[ni++] = t0 + 2; IX[ni++] = t0 + 3; }
-  cur.style = style; cur.part = part;
+  const cr = (e(1, 0) - e(0, 0)) * (e(2, 1) - e(0, 1)) - (e(1, 1) - e(0, 1)) * (e(2, 0) - e(0, 0));   // (same up-facing test as the roofs)
+  for (let f = 0; f < (bottom ? 2 : 1); f++) {
+    const t0 = nv; for (let s = 0; s < 4; s++) vtx(c[2 * ord[s]] + cx, f ? y0 : y1, c[2 * ord[s] + 1] + cz, 0, f ? -1 : 1, 0, 0, 0);
+    if ((cr > 0) !== (f === 1)) { tri(t0, t0 + 2, t0 + 1, SEC.FURN); tri(t0, t0 + 3, t0 + 2, SEC.FURN); }
+    else { tri(t0, t0 + 1, t0 + 2, SEC.FURN); tri(t0, t0 + 2, t0 + 3, SEC.FURN); }
+  }
+  cur.style = style; cur.part = part; cur.g0 = g0; cur.ov = ov;
 }
 const PHOTO_ROOFS = new URLSearchParams(globalThis.location?.search || '').get('photoroofs') !== '0';   // debug: ?photoroofs=0
+const OLD_LOOK = new URLSearchParams(globalThis.location?.search || '').get('bld') === '0';   // ?bld=0: the older facade / roof shader
 const NO_FURNITURE = new URLSearchParams(globalThis.location?.search || '').get('furn') === '0';   // debug: ?furn=0
 const CHIMNEY_TOP = [40, 38, 37], UNIT_SIDE = [150, 153, 156], UNIT_TOP = [118, 121, 124];   // linear 0..255
 
@@ -500,27 +515,59 @@ function dpRing(F, n, tol) {
   return o;
 }
 const ringArea = F => { let a = 0; for (let i = 0, n = F.length / 2; i < n; i++) { const j = (i + 1) % n; a += F[2 * i] * F[2 * j + 1] - F[2 * j] * F[2 * i + 1]; } return a / 2; };
+// roof triangles T (indices into the flat x/z ring list F, vertices from k0 on), turned to face up
+function faceUp(F, T, k0) {
+  for (let i = 0; i < T.length; i += 3) {
+    let a = T[i], c = T[i + 1], d = T[i + 2];
+    const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
+    if (cr > 0) { const t = c; c = d; d = t; }
+    tri(k0 + a, k0 + c, k0 + d, SEC.ROOF);
+  }
+}
+// a wall no one can see: another building at least as high stands against it (three points 0.35 m in front of it). The
+// LoD2 tiles come with their party walls dropped (near / mid); this covers the core map and the far shells
+let NB = null;   // spatial index of the cell being built
+const PW_T = [0.12, 0.5, 0.88];
+function partyWall(b, x, z, dx, dz, nx, nz, top) {
+  if (!NB) return false;
+  for (const t of PW_T) {
+    const px = x + dx * t + nx * 0.35, pz = z + dz * t + nz * 0.35, l = NB.grid.get(Math.floor(px / NB.cellSize) * 100003 + Math.floor(pz / NB.cellSize));
+    let hit = false;
+    if (l) for (const i of l) {
+      const o = NB.list[i];
+      if (o === b || px < o.x0 || px > o.x1 || pz < o.z0 || pz > o.z1 || o.g0 + o.eave < top - 0.4 || o.base > b.base + 3) continue;
+      if (inFoot(o, px, pz)) { hit = true; break; }
+    }
+    if (!hit) return false;
+  }
+  return true;
+}
+// wall with a wooden Tyrolean balcony (the same choice for the near boxes and the painted far ones)
+const balcWall = (b, nx, nz, L) => L >= 5.5 && balcOf(b).some(e => e.nx * nx + e.nz * nz > 0.96 && e.L > 0.6 * L);
 function emitBuilding(b, simple = false) {
   let n = b.n, L0 = locOf(b), HL = holesLoc(b);   // courtyards: walls facing inwards (rings oriented by prepare()), roof triangulated around them
   const cx = b.cx, cz = b.cz;
-  if (simple && b.gasl !== undefined && !b.holes && b.area > 0.75 * 4 * b.obb.hl * b.obb.hw) {
+  if (simple && !b.holes && n > 4 && b.area > (b.gasl !== undefined ? 0.75 : 0.82) * 4 * b.obb.hl * b.obb.hw) {
     // a near-rectangular LoD2 footprint: its oriented bounding box (4 walls + 2 top triangles; Munich: most of them)
     const { ux, uz, hl, hw, ocx, ocz } = b.obb, vx = -uz, vz = ux, R = _obbR;
     let k = 0; for (const [a, c] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) { R[k++] = ocx + ux * a * hl + vx * c * hw; R[k++] = ocz + uz * a * hl + vz * c * hw; }
     if (ringArea(R) > 0) for (let i = 0; i < 2; i++) { const j = 3 - i; const tx = R[2 * i], tz = R[2 * i + 1]; R[2 * i] = R[2 * j]; R[2 * i + 1] = R[2 * j + 1]; R[2 * j] = tx; R[2 * j + 1] = tz; }
     L0 = R; n = 4; HL = null;
-  } else if (simple && b.gasl !== undefined) {
+  } else if (simple && n > 4) {
     L0 = dpRing(L0, n, FAR_TOL); n = L0.length / 2;
     if (HL) { HL = HL.map(H => dpRing(H, H.length / 2, FAR_TOL)).filter(H => H.length >= 6 && Math.abs(ringArea(H)) > 40); if (!HL.length) HL = null; }
   }
-  const g0 = b.g0, base = b.base, eaveY = g0 + b.eave, topY = g0 + (simple ? b.eave + 0.45 * (b.h - b.eave) : b.h);
-  const S = simple ? [] : roofSides(b, eaveY), pitched = S.length > 0;
+  const g0 = b.g0, base = b.base, eaveY = g0 + b.eave, topY = g0 + b.h;
+  const S = HL || (b.rv && b.holes) ? [] : roofSides(b, eaveY), pitched = S.length > 0;
   const hf = (x, z) => {
-    if (!pitched) return topY;
+    if (!pitched) return flatY;
     let m = 1e9; for (const s of S) { const v = s.A + s.Bx * x + s.Bz * z; if (v < m) m = v; }
     return Math.min(topY + 0.01, eaveY + m);
   };
-  cur.g0 = g0; cur.eaveY = eaveY;
+  const flatY = b.roof === 0 ? topY : eaveY + 0.45 * (topY - eaveY);   // (a roof without its real shape: mid height)
+  const ov = pitched ? Math.min(b.overhang, b.obb.hw * 0.3) : 0;
+  const dip = ov > 0.05 && !simple ? 0.12 : 0;   // wall tops end below an overhanging roof (in its plane they flicker through)
+  cur.g0 = g0; cur.eaveY = eaveY; cur.ov = Math.round(ov * 10);
   // ---- walls (edges split where the active roof plane changes so the wall top follows the roof exactly)
   cur.part = pitched ? 8 : 0; cur.col = b.wallCol;
   const ring = [];   // augmented ring for the roof outline: [x, z, ...]
@@ -532,7 +579,8 @@ function emitBuilding(b, simple = false) {
     const dx = x1 - x0, dz = z1 - z0, L = Math.hypot(dx, dz);
     if (L < 0.05) continue;
     const nx = -dz / L, nz = dx / L;
-    cur.part = (pitched ? 8 : 0) + (b.city && !simple ? 16 * streetOf(x0 + dx * 0.5 + cx, z0 + dz * 0.5 + cz, nx, nz, L) : 0);
+    const sec = quadrant(nx, nz), hidden = partyWall(b, x0 + cx, z0 + cz, dx, dz, nx, nz, Math.max(hf(x0, z0), hf(x1, z1), pitched ? hf(x0 + dx * 0.5, z0 + dz * 0.5) : -1e9));
+    cur.part = (pitched ? 8 : 0) + (hidden ? 0 : (b.city && !simple ? 16 * streetOf(x0 + dx * 0.5 + cx, z0 + dz * 0.5 + cz, nx, nz, L) : 0) + (balcWall(b, nx, nz, L) ? 64 : 0));
     ts.length = 0; ts.push(0);
     for (let s = 0; s < S.length; s++) for (let t = s + 1; t < S.length; t++) {
       const a = S[t].A - S[s].A, bx = S[t].Bx - S[s].Bx, bz = S[t].Bz - S[s].Bz;
@@ -547,34 +595,29 @@ function emitBuilding(b, simple = false) {
       const ta = ts[k], tb = ts[k + 1];
       const ax = x0 + dx * ta, az = z0 + dz * ta, bx = x0 + dx * tb, bz = z0 + dz * tb;
       if (r < 0) ring.push(ax, az);
+      if (hidden) continue;
       const ya = hf(ax, az), yb = hf(bx, bz);
       grow(4, 6);
-      const v0 = vtx(ax + cx, base, az + cz, nx, 0, nz, ta * L, L), v1 = vtx(bx + cx, base, bz + cz, nx, 0, nz, tb * L, L);
-      const v2 = vtx(bx + cx, yb, bz + cz, nx, 0, nz, tb * L, L), v3 = vtx(ax + cx, ya, az + cz, nx, 0, nz, ta * L, L);
-      IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
+      RISE = ya - eaveY; const v0 = vtx(ax + cx, base, az + cz, nx, 0, nz, ta * L, L), v3 = vtx(ax + cx, ya - dip, az + cz, nx, 0, nz, ta * L, L);
+      RISE = yb - eaveY; const v1 = vtx(bx + cx, base, bz + cz, nx, 0, nz, tb * L, L), v2 = vtx(bx + cx, yb - dip, bz + cz, nx, 0, nz, tb * L, L);
+      RISE = 0; tri(v0, v1, v2, sec); tri(v0, v2, v3, sec);
     }
   }
   }
   const m = ring.length / 2; if (m < 3) return;
   if (HL && !pitched) {   // flat roof (or far box) with courtyards
     cur.part = 1; cur.col = b.roofCol;
-    const tri = triangulateHoles(ring, HL); if (!tri.length) return;
+    const T = triangulateHoles(ring, HL); if (!T.length) return;
     const k0 = nv, all = [ring, ...HL]; let cnt = 0; for (const R of all) cnt += R.length / 2;
-    grow(cnt, tri.length);
-    for (const R of all) for (let i = 0; i < R.length; i += 2) vtx(R[i] + cx, topY, R[i + 1] + cz, 0, 1, 0, 0, 0);
+    grow(cnt, T.length);
+    for (const R of all) for (let i = 0; i < R.length; i += 2) vtx(R[i] + cx, flatY, R[i + 1] + cz, 0, 1, 0, 0, 0);
     const F = [].concat(...all.map(R => Array.from(R)));
-    for (let i = 0; i < tri.length; i += 3) {
-      let a = tri[i], c = tri[i + 1], d = tri[i + 2];
-      const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
-      if (cr > 0) { const t = c; c = d; d = t; }
-      IX[ni++] = k0 + a; IX[ni++] = k0 + c; IX[ni++] = k0 + d;
-    }
+    faceUp(F, T, k0);
     return;
   }
   // ---- overhang ring (miter offset)
   let outline = ring;
-  const ov = pitched ? Math.min(b.overhang, b.obb.hw * 0.3) : 0;
-  if (ov > 0.05) {
+  if (ov > 0.05 && !simple) {
     outline = new Array(ring.length);
     for (let i = 0; i < m; i++) {
       const p = (i + m - 1) % m, q = (i + 1) % m;
@@ -595,25 +638,20 @@ function emitBuilding(b, simple = false) {
       F = clip(F, S[t].Bx - S[s].Bx, S[t].Bz - S[s].Bz, S[t].A - S[s].A);
     }
     if (F.length < 6) continue;
-    const tri = triangulate(F); if (!tri.length) continue;
+    const T = triangulate(F); if (!T.length) continue;
     let nx = 0, ny = 1, nz = 0;
     if (pitched) { const l = Math.hypot(S[s].Bx, 1, S[s].Bz); nx = -S[s].Bx / l; ny = 1 / l; nz = -S[s].Bz / l; }
     const k0 = nv, fn = F.length / 2;
-    grow(fn, tri.length);
+    grow(fn, T.length);
     for (let i = 0; i < fn; i++) {
       const x = F[2 * i], z = F[2 * i + 1];
-      const y = pitched ? Math.min(topY + 0.01, eaveY + S[s].A + S[s].Bx * x + S[s].Bz * z) : topY;
+      const y = pitched ? Math.min(topY + 0.01, eaveY + S[s].A + S[s].Bx * x + S[s].Bz * z) : flatY;
       vtx(x + cx, y, z + cz, nx, ny, nz, 0, 0);
     }
-    for (let i = 0; i < tri.length; i += 3) {
-      let a = tri[i], c = tri[i + 1], d = tri[i + 2];
-      const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
-      if (cr > 0) { const t = c; c = d; d = t; }   // make it face up
-      IX[ni++] = k0 + a; IX[ni++] = k0 + c; IX[ni++] = k0 + d;
-    }
+    faceUp(F, T, k0);
   }
   // ---- soffit / fascia under the overhang
-  if (ov > 0.05) {
+  if (ov > 0.05 && !simple) {
     cur.part = 10; cur.col = b.soffitCol;
     grow(4 * m, 6 * m);
     for (let i = 0; i < m; i++) {
@@ -628,8 +666,7 @@ function emitBuilding(b, simple = false) {
       if (flip) { nx = -nx; ny = -ny; nz = -nz; }
       const v0 = vtx(ex0 + cx, e0y, ez0 + cz, nx, ny, nz, 0, 0), v1 = vtx(ex1 + cx, e1y, ez1 + cz, nx, ny, nz, 0, 0);
       const v2 = vtx(fx1 + cx, f1y, fz1 + cz, nx, ny, nz, 0, 0), v3 = vtx(fx0 + cx, f0y, fz0 + cz, nx, ny, nz, 0, 0);
-      if (!flip) { IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3; }
-      else { IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v1; IX[ni++] = v0; IX[ni++] = v3; IX[ni++] = v2; }
+      if (!flip) { tri(v0, v1, v2, SEC.SOFFIT); tri(v0, v2, v3, SEC.SOFFIT); } else { tri(v0, v2, v1, SEC.SOFFIT); tri(v0, v3, v2, SEC.SOFFIT); }
     }
   }
 }
@@ -641,7 +678,7 @@ function emitBuilding(b, simple = false) {
 // simple = mid LOD: polygons simplified (simplifyPolys), every wall straight down to the ground (no roof lookup)
 function emitLod2(b, simple = false) {
   const V = b.rv, cx = b.cx, cz = b.cz, g0 = b.g0, base = b.base, polys = simple ? simplifyPolys(b, roofPolys(b)) : roofPolys(b);
-  cur.g0 = g0;
+  cur.g0 = g0; cur.ov = 0;
   // ---- roof surfaces
   cur.col = b.roofCol;
   for (const q of polys) {
@@ -654,16 +691,11 @@ function emitLod2(b, simple = false) {
       for (let i = 0; i < R.length; i++) { F[2 * i] = V[3 * R[i]]; F[2 * i + 1] = V[3 * R[i] + 1]; }
       if (r === 0) C.push(F); else Hs.push(F);
     }
-    const tri = Hs.length ? triangulateHoles(C[0], Hs) : triangulate(C[0]); if (!tri.length) continue;
+    const T = Hs.length ? triangulateHoles(C[0], Hs) : triangulate(C[0]); if (!T.length) continue;
     const idx = [].concat(...q.rings.map(R => Array.from(R))), F = [].concat(...[C[0], ...Hs].map(a => Array.from(a)));
-    const k0 = nv; grow(idx.length, tri.length);
+    const k0 = nv; grow(idx.length, T.length);
     for (const i of idx) vtx(V[3 * i] + cx, g0 + V[3 * i + 2], V[3 * i + 1] + cz, nx, ny, nz, 0, 0);
-    for (let i = 0; i < tri.length; i += 3) {
-      let a = tri[i], c = tri[i + 1], d = tri[i + 2];
-      const cr = (F[2 * c] - F[2 * a]) * (F[2 * d + 1] - F[2 * a + 1]) - (F[2 * c + 1] - F[2 * a + 1]) * (F[2 * d] - F[2 * a]);
-      if (cr > 0) { const t = c; c = d; d = t; }   // face up
-      IX[ni++] = k0 + a; IX[ni++] = k0 + c; IX[ni++] = k0 + d;
-    }
+    faceUp(F, T, k0);
   }
   // ---- walls under the boundary edges of the roof surface set that need one (codes from the encoder: 0 hidden by a
   // neighbour / another part of the roof, 1 down to the ground, 2 down to this building's own lower roof part)
@@ -687,9 +719,10 @@ function emitLod2(b, simple = false) {
         cur.eaveY = Math.min(y0, y1);
         cur.part = b.city ? 16 * streetOf(x0 + dx * 0.5 + cx, z0 + dz * 0.5 + cz, nx, nz, L) : 0;
         grow(4, 6);
-        const v0 = vtx(x0 + cx, bot, z0 + cz, nx, 0, nz, 0, L), v1 = vtx(x1 + cx, bot, z1 + cz, nx, 0, nz, L, L);
-        const v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L), v3 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L);
-        IX[ni++] = v0; IX[ni++] = v1; IX[ni++] = v2; IX[ni++] = v0; IX[ni++] = v2; IX[ni++] = v3;
+        const sec = quadrant(nx, nz);
+        RISE = y0 - cur.eaveY; const v0 = vtx(x0 + cx, bot, z0 + cz, nx, 0, nz, 0, L), v3 = vtx(x0 + cx, y0, z0 + cz, nx, 0, nz, 0, L);
+        RISE = y1 - cur.eaveY; const v1 = vtx(x1 + cx, bot, z1 + cz, nx, 0, nz, L, L), v2 = vtx(x1 + cx, y1, z1 + cz, nx, 0, nz, L, L);
+        RISE = 0; tri(v0, v1, v2, sec); tri(v0, v2, v3, sec);
       }
     }
   }
@@ -725,51 +758,61 @@ function simplifyPolys(b, polys) {
   return R;
 }
 
-// roof furniture ('furn' variant, ~10 triangles each): a chimney near the ridge of houses / farms / town houses,
+// roof furniture (furniture section of the near variant, ~10 triangles each): a chimney near the ridge of houses / farms / town houses,
 // ventilation / AC units on larger flat roofs. Sits on the near-LOD roof (same height field as emitBuilding).
-// Balconies as real boxes (part of the 'furn' variant: near only, no shadows): the facades were flat boxes with painted
+// Balconies as real boxes (same section: near only): the facades were flat boxes with painted
 // windows. Tyrolean houses / farms: a dark wooden balcony along the whole wall on the first (big houses: + second) floor
 // of the 1-2 sunniest long walls; apartment blocks / Altbau / post-war: stacks of single balconies in some window columns
 // (the same column / storey grid as the facade shader: colW per style, floorH) on up to 2 long walls, <= 14 per building.
 // Walls with another footprint 1.5 m in front (party walls, re-entrant corners) get none.
-const WOOD_BALC = [34, 19, 10], WOOD_TOP = [22, 13, 8], SLAB_TOP = [58, 56, 54], NO_BALC = new URLSearchParams(globalThis.location?.search || '').get('balconies') === '0';
-function emitBalconies(b) {
-  if (NO_BALC || b.type === 2 || b.type === 4 || b.type === 5 || b.area < 45) return;
-  const st = b.style & 63, tyrol = st === 1 || st === 4, block = st === 2 || st === 6 || st === 10 || st === 11;
-  if (!tyrol && !block) return;
-  const fh = Math.max(b.fh * 0.1, 2.4), seed = b.seed / 255, nFl = Math.floor((b.eave - 0.35) / fh);
-  if (nFl < 2 || (block && hash(b.id * 41 + 9) < (st === 10 || st === 6 ? 0.45 : 0.2))) return;
-  const n = b.n, F = Array.from(locOf(b).subarray(0, 2 * n)), cx = b.cx, cz = b.cz, g0 = b.g0, top = ctx.buildings?.topAt;
-  const E = [];
+const WOODS = [[30, 18, 11], [38, 24, 14], [44, 33, 24], [24, 14, 9]], WOOD_TOP = [16, 10, 7], SLAB_TOP = [58, 56, 54], NO_BALC = new URLSearchParams(globalThis.location?.search || '').get('balconies') === '0';
+const isTyrol = b => { const st = b.style & 63; return st === 1 || st === 4; };
+// free long walls of a building, sunniest first ({x0, z0, ax, az, nx, nz, L, i}, ring coordinates)
+function freeWalls(b, minL) {
+  const n = b.n, F = Array.from(locOf(b).subarray(0, 2 * n)), cx = b.cx, cz = b.cz, top = ctx.buildings?.topAt, E = [];
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n, x0 = F[2 * i], z0 = F[2 * i + 1], dx = F[2 * j] - x0, dz = F[2 * j + 1] - z0, L = Math.hypot(dx, dz);
-    if (L < (tyrol ? 5.5 : 7.5)) continue;
+    if (L < minL) continue;
     const ax = dx / L, az = dz / L, nx = -az, nz = ax;
     const mx = x0 + dx * 0.5 + nx * 1.5, mz = z0 + dz * 0.5 + nz * 1.5;
     if (inFoot(b, mx + cx, mz + cz) || (top && top(mx + cx, mz + cz) > -1e9)) continue;
     E.push({ x0, z0, ax, az, nx, nz, L, i, sc: nz - 0.4 * nx + 0.5 * hash(b.id * 7 + i * 13) + Math.min(L, 20) * 0.02 });
   }
-  E.sort((p, q) => q.sc - p.sc);
+  return E.sort((p, q) => q.sc - p.sc);
+}
+const NOWALL = [];
+function balcOf(b) {   // walls with a wooden balcony (houses / farms, ~3 of 4), kept per record
+  if (b.balc) return b.balc;
+  const fh = Math.max(b.fh * 0.1, 2.4);
+  if (NO_BALC || !isTyrol(b) || b.city && b.gasl !== undefined || b.area < 60 || Math.floor((b.eave - 0.35) / fh) < 2 || hash(b.id * 61 + 3) < 0.25) return b.balc = NOWALL;
+  return b.balc = freeWalls(b, 5.5).slice(0, hash(b.id * 23 + 1) < 0.35 ? 2 : 1);
+}
+function emitBalconies(b) {
+  if (NO_BALC || b.type === 2 || b.type === 4 || b.type === 5 || b.area < 45) return;
+  const st = b.style & 63, tyrol = isTyrol(b), block = st === 2 || st === 6 || st === 10 || st === 11;
+  if (!tyrol && !block) return;
+  const fh = Math.max(b.fh * 0.1, 2.4), seed = b.seed / 255, nFl = Math.floor((b.eave - 0.35) / fh);
+  if (nFl < 2 || (block && hash(b.id * 41 + 9) < (st === 10 || st === 6 ? 0.45 : 0.2))) return;
+  const cx = b.cx, cz = b.cz, g0 = b.g0;
   cur.g0 = g0; cur.eaveY = g0 + b.eave;
   if (tyrol) {
-    const walls = hash(b.id * 23 + 1) < 0.35 ? 2 : 1;
-    for (const e of E.slice(0, walls)) for (let fi = 1; fi < Math.min(nFl, b.area > 160 ? 3 : 2); fi++) {
-      const hl = e.L * 0.5 - 0.35, d = 0.5, m = e.L * 0.5, y = g0 + fi * fh;
-      emitBox(cx, cz, e.x0 + e.ax * m + e.nx * d, e.z0 + e.az * m + e.nz * d, e.ax, e.az, hl, d, y - 0.14, y + 0.95, WOOD_BALC, WOOD_TOP);
+    for (const e of balcOf(b)) for (let fi = 1; fi < Math.min(nFl, 3); fi++) {
+      const hl = e.L * 0.5 - 0.6, d = 0.55, m = e.L * 0.5, y = g0 + fi * fh;
+      emitBox(cx, cz, e.x0 + e.ax * m + e.nx * d, e.z0 + e.az * m + e.nz * d, e.ax, e.az, hl, d, y - 0.14, y + 0.95, WOODS[b.id & 3], WOOD_TOP, 1, true);
     }
     return;
   }
-  const colW = st === 2 ? 2.8 : st === 10 ? 3.2 + 0.4 * seed : st === 11 ? 3.0 + 0.9 * seed : 3.4, pCol = st === 10 || st === 6 ? 0.22 : 0.42;
+  const colW = st === 2 ? 2.8 + 0.5 * ((seed * 7) % 1) : st === 11 ? 3.0 + 0.9 * seed : 2.9 + 0.5 * seed, pCol = st === 10 || st === 6 ? 0.22 : 0.42;   // (= bWindow() in buildings_look.js)
   const side = b.wallCol.map(v => Math.round(v * 0.82 + 14));
   let left = 14;
-  for (const e of E.slice(0, 2)) {
+  for (const e of freeWalls(b, 7.5).slice(0, 2)) {
     const nCol = Math.max(1, Math.floor(e.L / colW)), cw = e.L / nCol;
     for (let ci = 0; ci < nCol && left > 0; ci++) {
       if (hash(b.id * 53 + e.i * 17 + ci * 5) > pCol) continue;
       const u = (ci + 0.5) * cw, hl = Math.min(cw * 0.42, 1.5), d = 0.55;
       for (let fi = 1; fi < nFl && left > 0; fi++, left--) {
         const y = g0 + fi * fh;
-        emitBox(cx, cz, e.x0 + e.ax * u + e.nx * d, e.z0 + e.az * u + e.nz * d, e.ax, e.az, hl, d, y - 0.12, y + 0.98, side, SLAB_TOP);
+        emitBox(cx, cz, e.x0 + e.ax * u + e.nx * d, e.z0 + e.az * u + e.nz * d, e.ax, e.az, hl, d, y - 0.12, y + 0.98, side, SLAB_TOP, 0, true);
       }
     }
   }
@@ -819,7 +862,7 @@ float bNoise(vec3 p) {
 }
 `;
 const SHADER_VERT_PARS = /* glsl */`
-attribute vec4 bAttr; attribute vec4 bCode; uniform float uSinkR;
+attribute vec4 bN, bAttr, bCol, bSty; uniform float uSinkR;
 varying vec4 vBA; varying vec4 vBC; varying vec3 vBW; varying float vBN;
 ` + NOISE_GLSL;
 // broad weathering noise (wavelength ~9 m on walls, ~14 m on roofs): per vertex, interpolated (was 2 x 8 hashes per pixel)
@@ -831,7 +874,7 @@ const SINK_VERT = /* glsl */`
 #ifdef B_SINK
   { vec3 wp = (modelMatrix * vec4(transformed, 1.0)).xyz;
     float f = smoothstep(uSinkR * 0.75, uSinkR * 0.97, length(wp.xz - cameraPosition.xz));
-    transformed.y -= f * (bAttr.z * 0.1 + 2.5); }
+    transformed.y -= f * (bAttr.z * 0.1 + 2.5) / 0.05; }   // (mesh.scale)
 #endif
 `;
 const SHADER_FRAG_PARS = /* glsl */`
@@ -1297,6 +1340,8 @@ function makeMaterial(sink = false) {
     }
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', '#include <common>\n' + SHADER_VERT_PARS)
+      .replace('#include <beginnormal_vertex>', 'vec3 objectNormal = normalize(bN.xyz);\nvec4 bCode = vec4(mod(bN.w, 64.0), bSty.x, bCol.w * 255.0, bSty.y); if (mod(bN.w, 4.0) > 2.5) { bCode.x = n3 > 0.5 ? 1.0 : 0.0; bCode.y = 0.0; }'.replace('n3', 'bN.y / 127.0'))
+      .replace('#include <color_vertex>', 'vColor = bCol.rgb;')
       .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + SINK_VERT)
       .replace('#include <project_vertex>', '#include <project_vertex>\nvBA = bAttr; vBC = bCode; vBW = (modelMatrix * vec4(transformed, 1.0)).xyz;' + NOISE_VERT);
     sh.fragmentShader = sh.fragmentShader
@@ -1304,7 +1349,7 @@ function makeMaterial(sink = false) {
       .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\nfloat bSkyOcc = 1.0;\n' + SHADER_FRAG_MAIN)
       .replace('#include <aomap_fragment>', '#include <aomap_fragment>\nreflectedLight.indirectDiffuse *= bSkyOcc; reflectedLight.indirectSpecular *= bSkyOcc;');
   };
-  m.customProgramCacheKey = () => 'tirol-buildings-v6' + (sink ? 's' : '') + (PHOTO_ROOFS && ctx.photostream?.uniforms ? 'p' : '');
+  m.customProgramCacheKey = () => 'tirol-buildings-v7' + (sink ? 's' : '') + (PHOTO_ROOFS && ctx.photostream?.uniforms ? 'p' : '');
   m.userData.atmWrapped = true;   // we inject the atmosphere uniforms ourselves
   return m;
 }
@@ -1355,26 +1400,39 @@ function* copyOut(src, n, Ctor) {
   for (let a = 0; a < n; a += COPY_SLICE) { out.set(src.subarray(a, Math.min(n, a + COPY_SLICE)), a); if (a + COPY_SLICE < n) yield; }
   return out;
 }
-function* writerMesh(variant, half, bb) {
-  const n = nv, m = ni, ox = OX, oz = OZ, g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(yield* copyOut(P, 3 * n, Float32Array), 3)); yield;
-  g.setAttribute('normal', new THREE.BufferAttribute(yield* copyOut(NR, 3 * n, Int8Array), 3, true));
-  g.setAttribute('color', new THREE.BufferAttribute(yield* copyOut(CL, 3 * n, Uint8Array), 3, true)); yield;
-  g.setAttribute('bAttr', new THREE.BufferAttribute(yield* copyOut(AT, 4 * n, Int16Array), 4, false)); yield;
-  g.setAttribute('bCode', new THREE.BufferAttribute(yield* copyOut(CD, 4 * n, Uint8Array), 4, false)); yield;
+function* writerMesh(variant, cell, at) {
+  const n = nv, m = ni, g = new THREE.BufferGeometry(), C = cell.cl, B = C.box;
+  const attr = (a, norm) => new THREE.BufferAttribute(a, 4, norm);
+  g.setAttribute('position', attr(yield* copyOut(P, 4 * n, Int16Array), false)); yield;
+  g.setAttribute('bN', attr(yield* copyOut(NR, 4 * n, Int8Array), false));
+  g.setAttribute('bCol', attr(yield* copyOut(CL, 4 * n, Uint8Array), true)); yield;
+  g.setAttribute('bAttr', attr(yield* copyOut(AT, 4 * n, Int16Array), false)); yield;
+  g.setAttribute('bSty', attr(yield* copyOut(ST4, 4 * n, Uint8Array), false)); yield;
   g.setIndex(new THREE.BufferAttribute(yield* copyOut(IX, m, n < 65536 ? Uint16Array : Uint32Array), 1));
-  g.boundingSphere = new THREE.Sphere(new THREE.Vector3((bb[0] + bb[2]) / 2 - ox, (bb[4] + bb[5]) / 2, (bb[1] + bb[3]) / 2 - oz),
-    Math.hypot(bb[2] - bb[0], bb[3] - bb[1], bb[5] - bb[4]) / 2);
+  let x0 = 1e9, y0 = 1e9, z0 = 1e9, x1 = -1e9, y1 = -1e9, z1 = -1e9;
+  for (let o = 0; o < B.length; o += 6) if (B[o] < 1e8) { x0 = Math.min(x0, B[o]); y0 = Math.min(y0, B[o + 1]); z0 = Math.min(z0, B[o + 2]); x1 = Math.max(x1, B[o + 3]); y1 = Math.max(y1, B[o + 4]); z1 = Math.max(z1, B[o + 5]); }
+  g.boundingSphere = new THREE.Sphere(new THREE.Vector3(((x0 + x1) / 2 - OX) / QS, ((y0 + y1) / 2 - OY) / QS, ((z0 + z1) / 2 - OZ) / QS), Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2 / QS);
   for (const k in g.attributes) g.attributes[k].onUpload(freeOnUpload);
   g.index.onUpload(freeOnUpload);
-  const mesh = new THREE.Mesh(g, variant === 'small' ? MAT.small : MAT.big);
-  mesh.position.set(ox, 0, oz);
-  mesh.castShadow = variant !== 'furn';   // (chimneys / units: too small to matter in the shadow maps)
-  mesh.receiveShadow = true;
-  mesh.userData.center = new THREE.Vector3(ox, 0, oz); mesh.userData.variant = variant; mesh.userData.half = half;
-  mesh.userData.tris = m / 3;
+  const mesh = clusterMesh(new THREE.Mesh(g, MAT[variant] || MAT.far));
+  mesh.position.set(OX, OY, OZ); mesh.scale.setScalar(QS);
+  mesh.castShadow = mesh.receiveShadow = true;
+  Object.assign(mesh.userData, { variant, cell, half: cell.half ?? RTILE / 4, big: n >= 65536, tris: m / 3, cl: { n: C.n, box: B, y: C.y, at, lo: 0, hi: 1e9 } });
   mesh.visible = false;   // update() decides
   return mesh;
+}
+// clusters of a cell (K x K squares of ~300 m, shared by its variants): bounds of their buildings, LOD reference height
+function clustersOf(c) {
+  if (c.cl) return c.cl;
+  const w = c.x1 - c.x0, K = Math.max(1, Math.round(w / 300)), n = K * K, box = new Float32Array(6 * n).map((_, i) => i % 6 < 3 ? 1e9 : -1e9), y = new Float32Array(n), s = K / w;
+  const of = b => Math.min(K - 1, Math.max(0, Math.floor((b.cz - c.z0) * s))) * K + Math.min(K - 1, Math.max(0, Math.floor((b.cx - c.x0) * s)));
+  for (const l of [c.big, c.small]) for (const b of l) {
+    const o = 6 * of(b);
+    if (b.x0 - 2 < box[o]) box[o] = b.x0 - 2; if (b.base - 1 < box[o + 1]) box[o + 1] = b.base - 1; if (b.z0 - 2 < box[o + 2]) box[o + 2] = b.z0 - 2;
+    if (b.x1 + 2 > box[o + 3]) box[o + 3] = b.x1 + 2; if (b.top + 3 > box[o + 4]) box[o + 4] = b.top + 3; if (b.z1 + 2 > box[o + 5]) box[o + 5] = b.z1 + 2;
+  }
+  for (let i = 0; i < n; i++) y[i] = box[6 * i + 1] < 1e8 ? box[6 * i + 1] : 0;
+  return c.cl = { K, n, box, y, of };
 }
 function addMesh(mesh) {
   ctx.scene.add(mesh); meshes.push(mesh);
@@ -1607,7 +1665,7 @@ function* prepareTileJob(t, buf) {
   for (let b = 0; b < K; b++) for (let a = 0; a < K; a++) {
     const x0 = t.x0 + a * h, z0 = t.z0 + b * h;
     cells.push({ x0, z0, x1: x0 + h, z1: z0 + h, cx: x0 + h / 2, cz: z0 + h / 2, half: h / 2, big: [], small: [], d: 1e9,
-      mesh: { near: null, mid: null, small: null, far: null, furn: null }, vars: t.fine ? FINE_VARS : VARS, fine: t.fine });
+      mesh: { near: null, mid: null, small: null, far: null }, vars: t.fine ? FINE_VARS : VARS, fine: t.fine });
   }
   for (let i = 0; i < list.length; i++) {
     const bd = list[i], c = cells[Math.min(K - 1, Math.max(0, Math.floor((bd.cz - t.z0) / h))) * K + Math.min(K - 1, Math.max(0, Math.floor((bd.cx - t.x0) / h)))];
@@ -1617,37 +1675,43 @@ function* prepareTileJob(t, buf) {
   t.cells = cells;
   t.state = 3; REG.stats.loaded++;
 }
-// variants: far = boxes (emitBuilding simple; LoD2 footprints simplified), near = full detail (LoD2 surfaces + walls),
-// small = small buildings (sink with distance), furn = chimneys / units. LoD2 tiles (c.fine): near = all buildings within
-// L2R.r1, beyond it mid = the big ones with simplified LoD2 roofs (emitLod2 simple, out to L2R.r2) + small (simplified too)
+// variants: near = every building of the cell in full detail (LoD2 surfaces, overhangs, balconies, chimneys), far = the big
+// ones as shells (simplified footprint, real roof shape, no overhang), small = the small ones as shells (they sink into the
+// ground with distance), mid (LoD2 tiles) = the big ones with simplified LoD2 roofs. Which one a cluster shows is decided per
+// cluster when drawing (buildings_look.js)
 function* cellJob(t, c, variant) {
-  const furn = variant === 'furn', bs = furn || (c.fine && variant === 'near') ? c.big.concat(c.small) : variant === 'small' ? c.small : c.big;
-  const simple = variant === 'mid' || (variant === 'small' && c.fine);
-  const bb = [Infinity, Infinity, -Infinity, -Infinity, Infinity, -Infinity];
-  nv = ni = 0; OX = c.cx; OZ = c.cz; cur = {};
+  const near = variant === 'near', simple = !near, C = clustersOf(c);
+  const bs = near ? c.big.concat(c.small) : (variant === 'small' ? c.small : c.big).slice();
+  const at = new Int32Array(C.n * SEC.N + 1);
+  nv = ni = 0; OX = c.cx; OZ = c.cz; cur = { ov: 0 };
+  const index = t.core ? ctx.buildings.core : t.index;
+  let y0 = 1e9, y1 = -1e9; for (const b of bs) { b._k = C.of(b); if (b.base < y0) y0 = b.base; if (b.top > y1) y1 = b.top; }
+  bs.sort((p, q) => p._k - q._k);
+  OY = (y0 + y1) / 2;
   sliceStart();
-  for (let i = 0; i < bs.length; i++) {
-    const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh;
-    if (furn) emitFurniture(b); else if (b.rv && variant !== 'far') emitLod2(b, simple); else emitBuilding(b, variant === 'far');
-    // bounds (+ overhang / furniture / the small set's sinking): the mesh's bounding sphere without a pass over the vertices
-    if (b.x0 < bb[0]) bb[0] = b.x0; if (b.z0 < bb[1]) bb[1] = b.z0; if (b.x1 > bb[2]) bb[2] = b.x1; if (b.z1 > bb[3]) bb[3] = b.z1;
-    if (b.base < bb[4]) bb[4] = b.base; if (b.top > bb[5]) bb[5] = b.top;
-    if (sliceOver()) { yield; sliceStart(); OX = c.cx; OZ = c.cz; }   // (LoD2 landmarks: hundreds of roof polygons)
+  for (let i = 0, k = 0, i0 = 0; k < C.n; k++) {
+    i0 = ni;
+    for (; i < bs.length && bs[i]._k === k; i++) {
+      const b = bs[i]; cur.style = b.style; cur.seed = b.seed; cur.fh = b.fh; cur.ov = 0; RISE = 0;
+      NB = b.gasl !== undefined && variant !== 'far' ? null : index;
+      if (b.rv && variant !== 'far') emitLod2(b, simple); else emitBuilding(b, simple);
+      if (near && !NO_FURNITURE) emitFurniture(b);
+      if (sliceOver()) { yield; sliceStart(); }   // (LoD2 landmarks: hundreds of roof polygons)
+    }
+    sortCluster(i0, at, k * SEC.N);
   }
-  bb[0] -= 2; bb[1] -= 2; bb[2] += 2; bb[3] += 2; bb[4] -= 4; bb[5] += 4;
+  at[C.n * SEC.N] = ni; NB = null;
   if (!ni || t.state !== 3) { c.mesh[variant] = 'empty'; return; }
-  const mesh = yield* writerMesh(variant, c.half ?? RTILE / 4, bb);
+  const mesh = yield* writerMesh(variant, c, at);
   if (t.state !== 3) return;   // (tile dropped meanwhile)
-  if (c.fine) mesh.userData.fine = true;
   addMesh(mesh); c.mesh[variant] = mesh;
-  REG.stats.cells++; REG.stats.resident++;
-  if (furn) REG.stats.furnTris += mesh.userData.tris; else REG.stats.tris += mesh.userData.tris;
+  REG.stats.cells++; REG.stats.resident++; REG.stats.tris += mesh.userData.tris;
 }
 function dropCellMesh(c, v) {
   const m = c.mesh[v]; c.mesh[v] = null;
   if (!m || m === 'empty') return;
   ctx.scene.remove(m); const i = meshes.indexOf(m); if (i >= 0) meshes.splice(i, 1);
-  if (v === 'furn') REG.stats.furnTris -= m.userData.tris; else REG.stats.tris -= m.userData.tris;
+  REG.stats.tris -= m.userData.tris;
   m.geometry.dispose(); REG.stats.cellsDropped++; REG.stats.resident--;
 }
 function dropTile(t) {
@@ -1655,13 +1719,13 @@ function dropTile(t) {
   t.cells = null; t.list = null; t.index = null; t.state = 0; REG.stats.dropped++;
   if (REG.job?.t === t) REG.job = null;
 }
-const VARS = NO_FURNITURE ? ['far', 'near', 'small'] : ['far', 'near', 'small', 'furn'];
-const FINE_VARS = NO_FURNITURE ? ['far', 'near', 'mid', 'small'] : ['far', 'near', 'mid', 'small', 'furn'];
+const VARS = ['far', 'near', 'small'], FINE_VARS = ['far', 'near', 'mid', 'small'];
 // LoD2 tiles: full detail (+ roof furniture) within L2_NEAR, simplified LoD2 roofs (mid) out to L2_MID, boxes beyond
 const L2_NEAR = { low: 300, medium: 450, high: 800 }, L2_MID = { low: 1000, medium: 1600, high: 2500 };
-const L2R = { r1: 450, r2: 1600, far: 0 };
+const L2R = { r1: 450, r2: 1600, far: 0 }, NEAR_R = { low: 500, medium: 850, high: 1700 };
 // debug / tuning: ?l2near=m&l2mid=m&l2far=m override the LoD2 ranges (l2far caps the far boxes of LoD2 tiles)
 const L2Q = (() => { const u = new URLSearchParams(globalThis.location?.search || ''), f = k => { const v = +u.get(k); return v > 0 ? v : 0; }; return { near: f('l2near'), mid: f('l2mid'), far: f('l2far') }; })();
+const NQ = +new URLSearchParams(globalThis.location?.search || '').get('bldnear') || 0;   // ?bldnear=m: near range (tuning)
 const L2_FAR = { low: 4000, medium: 5000, high: 8000 };
 const REGION_FAR = { low: 4500, medium: 6000, high: 9000 };
 const BUDGET_TRIS = { low: 1.5e6, medium: 3.5e6, high: 6e6, ultra: 9e6 };
@@ -1671,7 +1735,7 @@ function regionUpdate(dt, farR, nearR, sinkR) {
   // Bavarian tiles (Munich: 30-40 k buildings per tile): far range capped (REGION_FAR) and a triangle budget for all built
   // building geometry (BUDGET_TRIS by quality): over it, far cells beyond 4 km are neither built nor kept
   const q = ctx.quality?.name || ctx.quality?.level || 'medium', budget = BUDGET_TRIS[q] || BUDGET_TRIS.medium, over = REG.stats.tris > budget * 0.85, overDrop = REG.stats.tris > budget;   // (hysteresis)
-  const Rc = { far: farR, near: nearR, small: sinkR, furn: FURN_R }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR, furn: FURN_R };
+  const Rc = { far: farR, near: nearR, small: sinkR }, Rr = { far: Math.min(farR, REGION_FAR[q] || 6000), near: nearR, small: sinkR };
   if ((REG.scanT -= dt) <= 0 && !REG.job) {
     REG.scanT = 0.25;
     let best = null, bestP = Infinity;
@@ -1684,13 +1748,11 @@ function regionUpdate(dt, farR, nearR, sinkR) {
       for (const c of t.cells) {
         c.d = Math.min(rectDist(c, cam.x, cam.z), rectDist(c, ah.x, ah.z));
         for (const v of c.vars || VARS) {
-          // (roof furniture: built only within FURN_R + 1 km, after the buildings themselves, dropped past FURN_R + 2.5 km)
-          // LoD2 tiles (fine cells): near / furn within L2R.r1, mid out to L2R.r2, far boxes beyond
-          const furn = v === 'furn', dd = c.d;
-          const base = c.fine && v !== 'small' ? (v === 'far' ? L2R.far : v === 'mid' ? L2R.r2 : L2R.r1) : R[v], lim = v === 'far' && over ? Math.min(4000, base) : base;
-          const addM = c.fine && v !== 'far' ? 600 : furn ? 1000 : 1500, dropM = c.fine && v !== 'far' ? 1200 : furn ? 2500 : 4500;
+          // LoD2 tiles (fine cells): near within L2R.r1, mid out to L2R.r2, far shells beyond
+          const dd = c.d, base = c.fine && v !== 'small' ? (v === 'far' ? L2R.far : v === 'mid' ? L2R.r2 : L2R.r1) : R[v], lim = v === 'far' && over ? Math.min(4000, base) : base;
+          const addM = v === 'near' || (c.fine && v !== 'far') ? 900 : 1500, dropM = v === 'near' || (c.fine && v !== 'far') ? 1800 : 4500;
           if (!c.mesh[v] && dd < lim + addM && !(v === 'far' && over && dd > 4000)) {
-            const p = dd - (v === 'far' ? 0 : furn ? 1000 : 2000); if (p < bestP) { bestP = p; best = { t, c, v, kind: 'cell' }; }
+            const p = dd - (v === 'far' ? 0 : 2000); if (p < bestP) { bestP = p; best = { t, c, v, kind: 'cell' }; }
           } else if (c.mesh[v] && dd > (v === 'far' && overDrop ? 5500 : base + dropM)) dropCellMesh(c, v);
         }
       }
@@ -1726,6 +1788,18 @@ export async function init() {
   if (q) { const a = q.split(',').map(Number); if (a.length >= 4 && a.every(Number.isFinite)) bcam = a; }
   OLDCENTRES = [world.ll2world(47.2687, 11.3933), world.ll2world(47.2809, 11.5078), world.ll2world(48.1374, 11.5755)];   // Innsbruck, Hall, München
   MUC = OLDCENTRES[2];
+  if (OLD_LOOK) { MAT.near = MAT.far = makeMaterial(); MAT.small = makeMaterial(true); }
+  else {
+    const photo = PHOTO_ROOFS && ctx.photostream?.uniforms;
+    MAT.near = lookMaterial(uniforms, { near: true, photo }); MAT.far = lookMaterial(uniforms, { photo }); MAT.small = lookMaterial(uniforms, { sink: true, photo });
+  }
+  // one hidden triangle per material: main.js compiles and warms the programs (+ shadow twins) before the first cell arrives
+  for (const m of new Set(Object.values(MAT))) {
+    const g = new THREE.BufferGeometry(), a = (T, norm) => new THREE.BufferAttribute(new T(12), 4, norm);
+    g.setAttribute('position', a(Int16Array, false)); g.setAttribute('bN', a(Int8Array, false)); g.setAttribute('bCol', a(Uint8Array, true)); g.setAttribute('bAttr', a(Int16Array, false)); g.setAttribute('bSty', a(Uint8Array, false));
+    g.setIndex(new THREE.BufferAttribute(new Uint16Array([0, 1, 2]), 1)); g.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1);
+    const w = new THREE.Mesh(g, m); w.castShadow = true; w.visible = false; w.position.y = -5000; ctx.scene.add(w);
+  }
   regionInit(world);
   const ready = buildStreamed(world).catch(e => console.error('buildings', e));
   ctx.buildingsReady = ready;
@@ -1750,18 +1824,18 @@ async function buildStreamed(world) {
   styleAll(list);
   roofColours(list);
   records = list;
-  ctx.buildings = withRegion(buildIndex(list));   // queries work before the geometry is finished
+  const core = buildIndex(list);
+  ctx.buildings = withRegion(Object.assign({}, core, { core }));   // queries work before the geometry is finished
   await pause();
 
   // ---- cells (3 km; big buildings and small ones separately: the small set has a distance LOD). The geometry is NOT built
   // here any more: like the Bavarian tiles, each cell's variants are built when the camera comes within their range and
   // disposed past it (regionUpdate). The core is one always-loaded pseudo tile.
-  MAT.big = makeMaterial(); MAT.small = makeMaterial(true);
   const cells = new Map();
   for (const b of list) {
     const i = Math.floor((b.cx - world.X0) / CELL), j = Math.floor((b.cz - world.Z0) / CELL), k = i + 10000 * j;
     let c = cells.get(k);
-    if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null, furn: null }, d: 1e9, half: CELL / 2 }); }
+    if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9, half: CELL / 2 }); }
     (b.area < SMALL_AREA && b.h < 13 && b.type !== 4 ? c.small : c.big).push(b);
   }
   REG.core = { key: 'core', core: true, state: 3, cells: [...cells.values()], x0: world.X0, x1: world.X1, z0: world.CORE_Z0, z1: world.Z1, d: 0 };
@@ -1833,7 +1907,8 @@ function styleAll(list, city = false) {
     b.style = style; b.fh = Math.round(fh * 10); b.city = city;
     b.wallCol = wall.map(v => Math.round(s2l(v) * 255));
     if (city) cityWall(b.wallCol, r);
-    else { const Y = (0.2126 * b.wallCol[0] + 0.7152 * b.wallCol[1] + 0.0722 * b.wallCol[2]) / 255, cap = 0.42 + 0.14 * r;   // Tyrol: white plaster as albedo ~0.42-0.56 (0.9 clipped to paper white in the sun) (paper-white blocks that clip in the sun)
+    else { const Y = (0.2126 * b.wallCol[0] + 0.7152 * b.wallCol[1] + 0.0722 * b.wallCol[2]) / 255, cap = OLD_LOOK ? 0.42 + 0.14 * r : 0.48 + 0.19 * r, sat = OLD_LOOK ? 1 : old ? 0.62 : 0.8;   // white render: albedo ~0.5-0.65
+      for (let i = 0; i < 3; i++) b.wallCol[i] = Math.max(0, Math.round(Y * 255 + (b.wallCol[i] - Y * 255) * sat));
       if (Y > cap) for (let i = 0; i < 3; i++) b.wallCol[i] = Math.round(b.wallCol[i] * cap / Y); }
     b.overhang = b.type === 0 || b.type === 3 ? 0.9 : b.type === 1 ? 0.5 : b.type === 5 ? 0.3 : 0.4;
     if (tower || b.area < 20) b.overhang = 0;
@@ -1915,9 +1990,9 @@ export function update(dt, now) {
   const sinkR = Number.isFinite(lod) ? Math.min(4500, Math.max(1800, lod * 0.35)) : lvl === 'low' ? 1800 : lvl === 'medium' ? 3200 : 4500;
   const farR = Number.isFinite(lod) ? lod : 16000;                       // perf.js buildingLodDist 4.5 / 9 / 16 km
   const det = q?.buildingDetail ?? (lvl === 'low' ? 0 : lvl === 'medium' ? 1 : 2);
-  const nearR = [1500, 3000, 4500][Math.max(0, Math.min(2, det | 0))];   // full roofs / overhangs inside, boxes outside
+  const nearR = NQ || [NEAR_R.low, NEAR_R.medium, NEAR_R.high][Math.max(0, Math.min(2, det | 0))];   // full detail inside, shells outside (per cluster)
   uniforms.uSinkR.value = sinkR;
-  L2R.r1 = L2Q.near || (L2_NEAR[lvl] ?? L2_NEAR.medium); L2R.r2 = L2Q.mid || Math.max(L2R.r1 + 300, Math.min(nearR, L2_MID[lvl] ?? L2_MID.medium));
+  L2R.r1 = L2Q.near || (L2_NEAR[lvl] ?? L2_NEAR.medium); L2R.r2 = L2Q.mid || Math.max(L2R.r1 + 300, L2_MID[lvl] ?? L2_MID.medium);
   L2R.far = Math.min(farR, L2Q.far || (L2_FAR[lvl] ?? L2_FAR.medium));
   regionUpdate(dt, farR, nearR, sinkR);
   // blast damage circles (damage.js): newest first, near the camera only
@@ -1928,21 +2003,18 @@ export function update(dt, now) {
     uniforms.uDmg.value[nd++].set(a.x, a.z, a.r, a.t);
   }
   uniforms.uDmgN.value = nd; uniforms.uDmgNow.value = Dm?.now ?? 0;
-  const r1 = L2R.r1, r2 = L2R.r2, cx = cam.position.x, cz = cam.position.z;
+  lookFrame(dt);
+  const cx = cam.position.x, cz = cam.position.z;
   for (const m of meshes) {
-    const c = m.userData.center;
-    const hs = m.userData.half;
-    const dx = Math.max(0, Math.abs(c.x - cx) - hs), dz = Math.max(0, Math.abs(c.z - cz) - hs);
-    const d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
-    const v = m.userData.variant;
-    let R;
-    if (m.userData.fine) {   // LoD2 tile: full detail inside r1, simplified roofs (mid, small) beyond, boxes from r2 on
-      m.visible = v === 'near' || v === 'furn' ? d < r1 : v === 'mid' ? d >= r1 && d < r2 : v === 'small' ? d >= r1 && d < sinkR : d >= r2 && d < L2R.far;
-      R = v === 'near' || v === 'furn' ? r1 : v === 'mid' ? r2 : v === 'small' ? sinkR : L2R.far;
-    } else {
-      m.visible = v === 'small' ? d < sinkR : v === 'near' ? d < nearR : v === 'furn' ? d < FURN_R : d >= nearR && d < farR;
-      R = v === 'small' ? sinkR : v === 'near' ? nearR : v === 'furn' ? FURN_R : farR;
-    }
+    const ud = m.userData, c = ud.cell, M = c.mesh, v = ud.variant, hs = ud.half, C = ud.cl;
+    const ax = Math.abs(c.cx - cx), az = Math.abs(c.cz - cz), dx = Math.max(0, ax - hs), dz = Math.max(0, az - hs), d = Math.sqrt(dx * dx + dz * dz);   // (Math.hypot is ~10x slower and allocates)
+    const ex = ax + hs + 300, ez = az + hs + 300, dMax = Math.sqrt(ex * ex + ez * ez + cam.position.y * cam.position.y);
+    // distance bands per cluster: near [0, N) · mid [N, r2) · far [.., F); a band whose mesh is not there yet is taken by the next one
+    const N = M.near ? (c.fine ? L2R.r1 : nearR) : 0, X = c.fine && M.mid ? L2R.r2 : N, F = c.fine ? L2R.far : farR;
+    if (v === 'near') { C.lo = 0; C.hi = M.far || M.mid ? N : 2 * N; } else if (v === 'mid') { C.lo = N; C.hi = M.far ? X : 2 * X; }
+    else if (v === 'far') { C.lo = X; C.hi = F + 500; } else { C.lo = N; C.hi = sinkR; }
+    m.visible = d < C.hi && dMax > C.lo;
+    const R = v === 'far' ? F : v === 'mid' ? L2R.r2 : v === 'small' ? sinkR : N;
     // upload the cell's geometry one cell before it can become visible (perf.js budgets the bytes per frame), not in the
     // frame it first enters the view (turning towards a new town = 10+ MB of buffers in one frame)
     if (!m.userData.pre && d < R + CELL) { m.userData.pre = true; ctx.perf?.preupload?.(m); }

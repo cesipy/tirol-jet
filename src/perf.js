@@ -335,6 +335,39 @@ function warmDraw(scene, draw, maxBytes = 1.5e6) {
   finally { for (let i = undo.length - 3; i >= 0; i -= 3) undo[i][undo[i + 1]] = undo[i + 2]; }
 }
 
+// Modules that build their meshes while the game already runs (water, traffic, street life) put a one-triangle stand-in with the
+// final material + attribute layout into the scene in init(): precompile() then links its programs and builds its pipelines
+// behind the loading screen (these were 30-170 ms frames ~10 s after the start). The material must live on, the stand-in goes
+// after the last precompile. ?warm=0 = off. attrs / inst: name -> item size (per vertex / per instance, float32 like the real buffers).
+const stubs = [], warmOff = new URLSearchParams(location.search).get('warm') === '0';
+function stub(Cls, mat, attrs, inst = null, cast = false) {
+  if (warmOff) return;
+  const T = ctx.THREE, g = inst ? new T.InstancedBufferGeometry() : new T.BufferGeometry();
+  for (const k in attrs) g.setAttribute(k, new T.BufferAttribute(new Float32Array(3 * attrs[k]), attrs[k]));
+  for (const k in inst) g.setAttribute(k, new T.InstancedBufferAttribute(new Float32Array(inst[k]), inst[k]));
+  if (inst) g.instanceCount = 1;
+  if (Cls !== T.Points) g.setIndex([0, 1, Cls === T.LineSegments ? 1 : 2]);
+  g.boundingSphere = new T.Sphere();
+  const o = Cls === T.InstancedMesh ? new Cls(g, mat, 1) : new Cls(g, mat);
+  if (cast) { o.castShadow = true; o.receiveShadow = true; }
+  o.visible = false; o.name = 'stub'; stubs.push(o); ctx.scene.add(o);
+}
+function dropStubs() { for (const o of stubs) { ctx.scene.remove(o); o.geometry.dispose(); o.dispose?.(); } stubs.length = 0; }
+// a big data texture in slices of ~1.5 MB per frame (one 20 MB upload = one long frame), then the CPU copy goes
+async function uploadSliced(tex, bytes = 1.5e6) {
+  if (warmOff) { tex.onUpdate = () => { tex.image.data = null; }; return; }
+  const r = ctx.renderer, gl = r.getContext(), { data, width, height } = tex.image, n = data.length / (width * height), step = Math.max(1, Math.floor(bytes / (width * n * data.BYTES_PER_ELEMENT)));
+  tex.source.dataReady = false; tex.needsUpdate = true; r.initTexture(tex);   // storage only
+  const type = data instanceof Float32Array ? gl.FLOAT : gl.UNSIGNED_BYTE;   // (RGBA textures only)
+  for (let y = 0; y < height; y += step) {
+    r.state.bindTexture(gl.TEXTURE_2D, r.properties.get(tex).__webglTexture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, width, Math.min(step, height - y), gl.RGBA, type, data, y * width * n);
+    await new Promise(q => requestAnimationFrame(q));
+  }
+  tex.source.dataReady = true; tex.image.data = null;
+}
+
 // ------------------------------------------------------------------ quality changes
 function setQuality(level, { save: store = true, msg = true } = {}) {
   if (!LEVELS.includes(level)) return;
@@ -435,6 +468,6 @@ export function initPerf() {
 export const perf = {
   quality, boot, mark, time, addTime, beginFrame, endFrame, setQuality, cycleQuality, toggleOverlay, setPixelRatio: setPR,
   renderScale: 1, renderPR: () => (ctx.renderer?.getPixelRatio() ?? 1) * dyn.scale,
-  shouldYield, yield: yieldNow, preupload, pumpPreupload, warmDraw, holdDynRes: secs => { dyn.hold = Math.max(dyn.hold, secs); dyn.over = dyn.under = 0; }, stats, dyn, modAvg: () => modAvg, detectLevel, PRESETS,
+  shouldYield, yield: yieldNow, preupload, pumpPreupload, warmDraw, stub, dropStubs, uploadSliced, holdDynRes: secs => { dyn.hold = Math.max(dyn.hold, secs); dyn.over = dyn.under = 0; }, stats, dyn, modAvg: () => modAvg, detectLevel, PRESETS,
 };
 ctx.perf = perf;

@@ -27,6 +27,7 @@ import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { FAEB, nextMode, shockRadius, shockArrival, shockEffect, faebCatches } from './faeb.js';
 import { L } from './i18n.js';
+import { smokePoints } from './smoke.js';
 
 const V3 = THREE.Vector3;
 // ---- tuning
@@ -235,20 +236,6 @@ function glowTexture(stops) {
   const g = x.createRadialGradient(32, 32, 0, 32, 32, 32); stops.forEach(([o, s]) => g.addColorStop(o, s));
   x.fillStyle = g; x.fillRect(0, 0, 64, 64); return new THREE.CanvasTexture(c);
 }
-function smokeTexture() {
-  const [c, x] = canvas(128);
-  for (let i = 0; i < 16; i++) {
-    const a = Math.random() * 6.28, r = Math.random() * 26, px = 64 + Math.cos(a) * r, py = 64 + Math.sin(a) * r, rr = 22 + Math.random() * 22;
-    const g = x.createRadialGradient(px, py, 0, px, py, rr);
-    g.addColorStop(0, 'rgba(255,255,255,0.32)'); g.addColorStop(1, 'rgba(255,255,255,0)');
-    x.fillStyle = g; x.fillRect(0, 0, 128, 128);
-  }
-  x.globalCompositeOperation = 'destination-in';
-  const m = x.createRadialGradient(64, 64, 20, 64, 64, 63); m.addColorStop(0, 'rgba(0,0,0,1)'); m.addColorStop(1, 'rgba(0,0,0,0)');
-  x.fillStyle = m; x.fillRect(0, 0, 128, 128);
-  return new THREE.CanvasTexture(c);
-}
-
 // =====================================================================
 // Particles: one GPU-animated ring buffer (fireballs, dust, smoke columns, embers).
 // glow particles start white-hot (HDR → bloom) and cool into their colour over coolT seconds.
@@ -257,7 +244,7 @@ function smokeTexture() {
 const MAXP = 16000;
 const pPos = new Float32Array(MAXP * 3), pVel = new Float32Array(MAXP * 3), pData = new Float32Array(MAXP * 4),
   pCol = new Float32Array(MAXP * 4), pMisc = new Float32Array(MAXP * 4);
-let pHead = 0, pFrameStart = 0, pEmitted = 0, pMat, pAttrs;
+let pHead = 0, pFrameStart = 0, pEmitted = 0, pMat, pAttrs, pMesh, pUsed = 0, pLastT = -1e9;   // pUsed = slots in use (high-water mark), pLastT = end of the last living particle
 // particle budget 0.35..1 from ctx.quality (performance module, optional): string 'low'|'medium'|'high',
 // or an object {particles: 0..1 | 'low'.., level: 'low'..}. On low quality a share of the particles is skipped.
 let partQ = 1;
@@ -274,6 +261,7 @@ function qualityFactor() {
 function emit(x, y, z, vx, vy, vz, life, s0, s1, r, g, b, a, glow, coolT, drag, acc) {
   if (partQ < 1 && Math.random() > partQ) return;
   const i = pHead; pHead = (pHead + 1) % MAXP; pEmitted++;
+  if (i >= pUsed) pUsed = i + 1; if (simT + life > pLastT) pLastT = simT + life;
   let k = 3 * i;
   pPos[k] = x; pPos[k + 1] = y; pPos[k + 2] = z; pVel[k] = vx; pVel[k + 1] = vy; pVel[k + 2] = vz;
   k = 4 * i;
@@ -282,6 +270,8 @@ function emit(x, y, z, vx, vy, vz, life, s0, s1, r, g, b, a, glow, coolT, drag, 
   pMisc[k] = glow; pMisc[k + 1] = coolT; pMisc[k + 2] = drag; pMisc[k + 3] = acc;
 }
 function flushParticles() {
+  if (!pEmitted && pUsed && simT > pLastT) { pUsed = 0; pHead = 0; pFrameStart = 0; }   // all expired: restart the ring, an idle system draws nothing
+  if (pMesh && pMesh.geometry.instanceCount !== pUsed) { pMesh.geometry.instanceCount = pUsed; pMesh.visible = pUsed > 0; }
   if (!pEmitted) return;
   for (const at of pAttrs) {
     at.clearUpdateRanges();
@@ -294,71 +284,11 @@ function flushParticles() {
   }
   pFrameStart = pHead; pEmitted = 0;
 }
-function clearParticles() { for (let i = 0; i < MAXP; i++) pData[4 * i] = -1e6; pEmitted = MAXP; flushParticles(); pEmitted = 0; }
+function clearParticles() { for (let i = 0; i < MAXP; i++) pData[4 * i] = -1e6; pEmitted = MAXP; pUsed = 0; pHead = 0; pFrameStart = 0; flushParticles(); pEmitted = 0; pFrameStart = 0; }
 function buildParticles() {
   for (let i = 0; i < MAXP; i++) { pData[4 * i] = -1e6; pData[4 * i + 1] = 1; pMisc[4 * i + 2] = 1; }
-  const geo = new THREE.BufferGeometry();
-  const mk = (arr, n) => { const a = new THREE.BufferAttribute(arr, n); a.setUsage(THREE.DynamicDrawUsage); return a; };
-  pAttrs = [mk(pPos, 3), mk(pVel, 3), mk(pData, 4), mk(pCol, 4), mk(pMisc, 4)];
-  geo.setAttribute('position', pAttrs[0]); geo.setAttribute('aVel', pAttrs[1]); geo.setAttribute('aData', pAttrs[2]);
-  geo.setAttribute('aCol', pAttrs[3]); geo.setAttribute('aMisc', pAttrs[4]);
-  const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-    uTime: { value: 0 }, uHot: { value: HOT_HDR }, uPx: { value: 500 }, uMaxPt: { value: 256 }, uWind: { value: new V3(1, 0, 0.5) }, uTex: { value: null },
-  }]);
-  uniforms.uTex.value = smokeTexture();
-  pMat = new THREE.ShaderMaterial({
-    uniforms, fog: true, transparent: true, depthWrite: false,
-    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
-    blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-    vertexShader: /* glsl */`
-      attribute vec3 aVel; attribute vec4 aData; attribute vec4 aCol; attribute vec4 aMisc;
-      uniform float uTime, uPx, uMaxPt; uniform vec3 uWind;
-      varying vec4 vCol; varying float vGlow, vCool, vRot;
-      #include <common>
-      #include <fog_pars_vertex>
-      #include <logdepthbuf_pars_vertex>
-      void main() {
-        float age = uTime - aData.x, t = age / aData.y;
-        if (t < 0.0 || t >= 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
-        float k = max(aMisc.z, 0.001);
-        vec3 p = position + aVel * ((1.0 - exp(-k * age)) / k) + uWind * age;
-        p.y += 0.5 * aMisc.w * age * age;
-        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
-        float sz = aData.z + (aData.w - aData.z) * (1.0 - exp(-4.0 * t)) / 0.98168;
-        gl_PointSize = min(sz * uPx / max(-mvPosition.z, 0.5), uMaxPt);
-        float cool = aMisc.y > 0.0 ? smoothstep(0.0, aMisc.y, age) : 1.0;
-        vGlow = aMisc.x * (1.0 - cool); vCool = cool;
-        vCol = vec4(aCol.rgb, aCol.a * smoothstep(0.0, 0.05, t) * pow(1.0 - t, 1.4));
-        vRot = fract(sin(dot(position.xz + aData.xx, vec2(12.9898, 78.233))) * 43758.5453) * 6.2832;
-        #include <logdepthbuf_vertex>
-        #include <fog_vertex>
-      }`,
-    fragmentShader: /* glsl */`
-      uniform sampler2D uTex; uniform float uHot;
-      varying vec4 vCol; varying float vGlow, vCool, vRot;
-      #include <common>
-      #include <fog_pars_fragment>
-      #include <logdepthbuf_pars_fragment>
-      void main() {
-        #include <logdepthbuf_fragment>
-        vec2 uv = gl_PointCoord - 0.5; float c = cos(vRot), s = sin(vRot);
-        uv = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y) + 0.5;
-        float a = vCol.a * texture2D(uTex, uv).a;
-        if (a < 0.004) discard;
-        vec3 hot = mix(vec3(1.0, 0.9, 0.65), vec3(1.0, 0.36, 0.06), clamp(vCool * 1.8, 0.0, 1.0)) * uHot;
-        vec3 col = mix(hot, vCol.rgb, smoothstep(0.25, 1.0, vCool));
-        gl_FragColor = vec4(col, a);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-        gl_FragColor = vec4(gl_FragColor.rgb * a, a * (1.0 - vGlow));
-      }`,
-  });
-  const pts = new THREE.Points(geo, pMat); pts.frustumCulled = false; pts.renderOrder = 6;
-  fxGroup.add(pts);
-  try { const gl = ctx.renderer.getContext(), r = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE); uniforms.uMaxPt.value = Math.min(r[1], 512); } catch (e) { /* keep default */ }
+  const P = smokePoints({ pos: pPos, vel: pVel, data: pData, col: pCol, misc: pMisc }, { acc: 1, hot: HOT_HDR, wind: new V3(1, 0, 0.5), order: 6 });   // smoke.js: lit billows
+  pMat = P.mat; pAttrs = P.attrs; pMesh = P.mesh; pMesh.visible = false; fxGroup.add(pMesh);
 }
 
 // ---- pooled flash / shock-ring sprites
@@ -1101,9 +1031,9 @@ function buildSite(def, idx) {
   site.group.position.set(def.x, 0, def.z); site.group.rotation.y = site.yaw;
   // pad decal
   site.pad = new THREE.Mesh(decalGeometry(20), new THREE.MeshBasicMaterial({ map: padTexture(def.kind), transparent: true, depthWrite: false }));
-  site.pad.renderOrder = 1; fxGroup.add(site.pad);
+  site.pad.renderOrder = -7.9; fxGroup.add(site.pad);   // ground decals: after water (-8), before lights and clouds (-7 .. -5)
   drape(site.pad, def.x, def.z, 36, -site.yaw, 0.3);
-  site.scorch = new THREE.Mesh(decalGeometry(20), scorchMat); site.scorch.renderOrder = 2; site.scorch.visible = false; fxGroup.add(site.scorch);
+  site.scorch = new THREE.Mesh(decalGeometry(20), scorchMat); site.scorch.renderOrder = -7.8; site.scorch.visible = false; fxGroup.add(site.scorch);
 
   const P = (g, m, x, z, r, o) => put(site, g, m, x, z, r, o);
   if (def.kind === 'fuel') {
@@ -1503,7 +1433,7 @@ export async function init() {
   for (let i = 0; i < MAX_CRATERS; i++) {
     const cg = decalGeometry(CR_N); cg.setAttribute('aPull', new THREE.BufferAttribute(new Float32Array((CR_N + 1) ** 2), 1).setUsage(THREE.DynamicDrawUsage));
     cg.setAttribute('normal', new THREE.BufferAttribute(new Float32Array((CR_N + 1) ** 2 * 3), 3).setUsage(THREE.DynamicDrawUsage));
-    const m = new THREE.Mesh(cg, craterMat); m.visible = false; m.renderOrder = 3; m.matrixAutoUpdate = false;
+    const m = new THREE.Mesh(cg, craterMat); m.visible = false; m.renderOrder = -7.7; m.matrixAutoUpdate = false;
     fxGroup.add(m); craters.push({ mesh: m, x: 0, z: 0, t: 0, used: false });
   }
   const debGeo = new THREE.BoxGeometry(1, 1, 1);
@@ -1580,7 +1510,6 @@ export function update(dt, now) {
   railFaeb.visible = faebStock > 0;
   updateShake(game.paused ? 0 : dt);
   if (!game.mode) return;
-  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   if (game.paused) return;
   const sdt = dt * FAST;
   simT += sdt; pMat.uniforms.uTime.value = simT;

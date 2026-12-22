@@ -18,7 +18,10 @@
 import { ctx, THREE } from './ctx.js';
 import { setView } from './flight.js';
 import { makeBoomDetector } from './audio/mix.js';
+import { ATM_UNIFORMS } from './sky.js';
+import { PREMULT } from './smoke.js';
 
+const NEW = new URLSearchParams(globalThis.location?.search || '').get('jetfx') !== '0';   // ?jetfx=0: the old white vapour, no heat haze (A-B)
 const N = 90, LIFE = 1.3;
 // wing tips, then canard tips (jet-local: right, up, back)
 const TIPS = [new THREE.Vector3(-5.5, -0.22, 4.7), new THREE.Vector3(5.5, -0.22, 4.7), new THREE.Vector3(-2.12, -0.2, -4.25), new THREE.Vector3(2.12, -0.2, -4.25)];
@@ -28,6 +31,91 @@ const trails = [];
 const _p = new THREE.Vector3(), _d = new THREE.Vector3(), _c = new THREE.Vector3(), _s = new THREE.Vector3(), _f = new THREE.Vector3();
 let sheets = [], cone, light, glowSprite, emitAcc = 0;
 
+// Vapour lit by the sun and the sky (it was constant white, also at dusk) with a soft edge and torn by noise. One program,
+// uMode: 0 = tip vortex ribbon (uv.x -1..1 across), 1 = condensation over the wing (uv = span, chord), 2 = transonic cone.
+const VAP_VS = /* glsl */`
+attribute vec4 color; varying vec2 vUv; varying vec3 vP; varying float vA;
+#include <common>
+#include <fog_pars_vertex>
+#include <logdepthbuf_pars_vertex>
+void main() {
+  vUv = uv; vP = position; vA = color.a;
+  vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * mvPosition;
+  #include <logdepthbuf_vertex>
+  #include <fog_vertex>
+}`;
+const VAP_FS = /* glsl */`
+uniform float uMode, uA, uT; varying vec2 vUv; varying vec3 vP; varying float vA;
+#include <common>
+#include <fog_pars_fragment>
+#include <logdepthbuf_pars_fragment>
+void main() {
+  #include <logdepthbuf_fragment>
+  float a = uA, n = 0.5;
+#ifdef USE_FOG
+  #define VN(q) dot(texture2D(atmNoise, q).gba, vec3(0.45, 0.33, 0.22))
+#else
+  #define VN(q) 0.5
+#endif
+  if (uMode < 0.5) { n = VN(vP.xz * 0.035 + vP.y * 0.021); float e = 1.0 - vUv.x * vUv.x; a *= vA * e * e * smoothstep(0.18, 0.62, n + 0.5 * vA); }
+  else if (uMode < 1.5) {   // born just behind the leading edge, torn into streaks towards the trailing edge, thin at root and tip
+    n = VN(vec2(vUv.x * 1.3, vUv.y * 0.35 - uT * 1.7)) * 0.6 + VN(vec2(vUv.x * 3.1 + 0.3, vUv.y * 0.5 - uT * 2.6)) * 0.4;
+    a *= smoothstep(0.0, 0.10, vUv.y) * pow(max(1.0 - vUv.y, 0.0), 1.3) * smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.82, vUv.x) * smoothstep(0.22, 0.78, n + 0.25 * (1.0 - vUv.y) * uA) * 1.5;
+  } else { n = VN(vec2(vUv.x * 2.0, vUv.y * 0.3 + uT * 1.1)); a *= smoothstep(1.0, 0.86, vUv.y) * vUv.y * vUv.y * smoothstep(0.2, 0.7, n + 0.2); }
+  if (a < 0.003) discard;
+#ifdef USE_FOG
+  vec3 c = min(atmAmbSky * 1.25 + atmSunCol * atmSunVis(cameraPosition) * (0.35 + 0.5 * n), vec3(1.2));   // (below the bloom threshold: vapour, not a light)
+#else
+  vec3 c = vec3(1.0);
+#endif
+  gl_FragColor = vec4(c, a);
+  #include <fog_fragment>
+  gl_FragColor = vec4(gl_FragColor.rgb * a, a);
+}`;
+const vapourMat = mode => new THREE.ShaderMaterial({ ...PREMULT, side: THREE.DoubleSide, vertexShader: VAP_VS, fragmentShader: VAP_FS,
+  uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uMode: { value: mode }, uA: { value: mode ? 0 : 1 }, uT: { value: 0 } }]) });
+function white(g) { const n = g.attributes.position.count; g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(4 * n).fill(1), 4)); return g; }
+
+// Heat haze: the final pass (postfx.js FINAL_FS) reads the picture through a flickering lens in a screen-space capsule behind
+// the nozzles. Only pixels farther away than the jet stream move, and only towards such pixels: the jet itself stays sharp.
+// Costs one branch per pixel outside the capsule. The hook replaces one line of FINAL_FS before it is compiled; if that line
+// changes, there is simply no haze.
+const HZ_LINE = 'vec2 sUv = min(vUv * uUV, uUVMax);', HZ = { uHzA: { value: new THREE.Vector4() }, uHzB: { value: new THREE.Vector4() }, uHzS: { value: 0 }, uHzT: { value: 0 } };
+let hazeOn = false;
+function initHaze() {
+  const F = ctx.post?.final; if (!NEW || !F?.fragmentShader?.includes(HZ_LINE)) return;
+  F.fragmentShader = F.fragmentShader.replace('void main() {', `uniform vec4 uHzA, uHzB; uniform float uHzS, uHzT; uniform sampler2D atmNoise;   // xy = screen position, z = radius, w = distance
+vec2 heatHaze(vec2 uv) {
+  vec2 as = vec2(uAspect, 1.0), a = (uv - uHzA.xy) * as, ba = (uHzB.xy - uHzA.xy) * as;
+  float k = clamp(dot(a, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0), r = mix(uHzA.z, uHzB.z, k), m = length(a - ba * k) / r;
+  if (m >= 1.0) return uv;
+  float zp = mix(uHzA.w, uHzB.w, k), z0 = tjW(textureLod(tDepth, min(uv * uUV, uUVMax), 0.0).x);
+  if (z0 < zp + 1.0) return uv;
+  float w = (1.0 - m * m); w *= w * (1.0 - 0.75 * k) * uHzS;
+  vec2 q = (uv - uHzA.xy) * as / uHzA.z * 0.05;
+  vec2 n = textureLod(atmNoise, q + vec2(uHzT * 0.9, uHzT * 1.3), 0.0).gb + textureLod(atmNoise, q * 2.1 - vec2(uHzT * 1.7, uHzT * 0.8), 0.0).ba - 1.0;
+  vec2 t = clamp(uv + n * w * r / as, 0.0, 1.0);
+  return tjW(textureLod(tDepth, min(t * uUV, uUVMax), 0.0).x) < zp + 1.0 ? uv : t;
+}
+void main() {`).replace(HZ_LINE, 'vec2 sUv = min((uHzS > 0.0 ? heatHaze(vUv) : vUv) * uUV, uUVMax);');
+  Object.assign(F.uniforms, HZ, { atmNoise: ATM_UNIFORMS.atmNoise }); F.needsUpdate = true; hazeOn = true;
+}
+function updateHaze(live, eng, ab) {
+  if (!hazeOn) return;
+  const p = ctx.plane, cam = ctx.camera, lvl = ctx.quality?.level ?? ctx.quality;
+  HZ.uHzS.value = 0;
+  if (!live || lvl === 'low' || ctx.jet?.visible === false || eng < 0.3) return;
+  cam.updateMatrixWorld();
+  const f = 0.5 / Math.tan(cam.fov * Math.PI / 360), at = (o, z, r) => {
+    _p.set(0, -0.1, z).applyQuaternion(p.q).add(p.pos).applyMatrix4(cam.matrixWorldInverse); const d = -_p.z; if (d < 4) return 0;
+    _p.applyMatrix4(cam.projectionMatrix); o.set(_p.x * 0.5 + 0.5, _p.y * 0.5 + 0.5, r / d * f, d); return d; };
+  const da = at(HZ.uHzA.value, 8.4, 1.1); if (!da || da > 160) return;
+  let L = 11 + 7 * ab; while (L > 1 && !at(HZ.uHzB.value, 8.4 + L, 1.1 + 0.09 * L)) L -= 1.5;   // (the chase camera sits in the jet stream: end it in front of the lens)
+  if (L <= 1) return;
+  HZ.uHzS.value = (0.045 * Math.min(1, eng) + 0.05 * ab) * (1 - THREE.MathUtils.smoothstep(da, 70, 160));
+}
+
 function makeTrail() {
   const pos = new Float32Array(N * 2 * 3), col = new Float32Array(N * 2 * 4);
   const idx = [];
@@ -36,7 +124,8 @@ function makeTrail() {
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
   g.setAttribute('color', new THREE.BufferAttribute(col, 4).setUsage(THREE.DynamicDrawUsage));
   g.setIndex(idx);
-  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: true }));
+  g.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(N * 4).map((_, i) => i % 4 === 0 ? -1 : i % 4 === 2 ? 1 : 0), 2));
+  const m = new THREE.Mesh(g, NEW ? (trails[0]?.m.material ?? vapourMat(0)) : new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, side: THREE.DoubleSide, fog: true }));
   m.frustumCulled = false; m.visible = false; m.renderOrder = 5;
   ctx.scene.add(m);
   return { m, pos, col, pts: new Float32Array(N * 3), age: new Float32Array(N).fill(99), inten: new Float32Array(N), n: 0 };
@@ -73,11 +162,12 @@ export async function init() {
   ctx.fx.shockCone = triggerShock;
   warmExplodeProgram();
   initEject();
+  initHaze();
   const jet = ctx.jet; if (!jet) return;
   initShock(jet);
   // over-wing condensation sheets (leading edge opaque → trailing edge clear)
   const tex = softTex();
-  const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, color: 0xf4f8ff });
+  const mat = NEW ? vapourMat(1) : new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, color: 0xf4f8ff });
   for (const sx of [-1, 1]) {
     const g = new THREE.BufferGeometry();
     // root LE, tip LE, tip TE, root TE (slightly above the upper skin)
@@ -85,12 +175,12 @@ export async function init() {
     g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
     g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2));
     g.setIndex([0, 1, 2, 0, 2, 3]);
-    const m = new THREE.Mesh(g, mat); m.renderOrder = 4; jet.add(m); sheets.push(m);
+    const m = new THREE.Mesh(white(g), mat); m.renderOrder = 4; jet.add(m); sheets.push(m);
   }
   // transonic vapour cone around the fuselage
   const cg = new THREE.CylinderGeometry(1.3, 4.2, 6, 24, 1, true).rotateX(Math.PI / 2);
-  const cm = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, map: softTex() });
-  cone = new THREE.Mesh(cg, cm); cone.position.set(0, 0, 0.5); cone.visible = false; cone.renderOrder = 4; jet.add(cone);
+  const cm = NEW ? vapourMat(2) : new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, depthWrite: false, side: THREE.DoubleSide, map: softTex() });
+  cone = new THREE.Mesh(white(cg), cm); cone.position.set(0, 0, 0.5); cone.visible = false; cone.renderOrder = 4; jet.add(cone);
   // afterburner glow: sprite halo + a warm point light.
   // Halo: HDR colour (see update) with a peaked, roughly gaussian falloff = a hot core that blooms, without the hard-edged disc a linear falloff shows at gain > 1.
   const glowMap = radialTex([[0, 'rgba(255,190,110,1)'], [0.25, 'rgba(255,170,95,0.62)'], [0.5, 'rgba(255,145,65,0.2)'], [0.75, 'rgba(255,125,45,0.04)'], [1, 'rgba(255,120,40,0)']]);
@@ -141,7 +231,7 @@ function updateTrail(tr, tipLocal, inten, dt, emit, plane, cam) {
     _c.set(cp.x - tr.pts[k], cp.y - tr.pts[k + 1], cp.z - tr.pts[k + 2]);
     const camD = _c.length();
     _s.crossVectors(_d, _c); const l = _s.length();
-    const t = tr.age[i] / LIFE, half = Math.min(0.25 + t * 1.4, camD * 0.012);   // width cap: <= ~1.4 deg on screen
+    const t = tr.age[i] / LIFE, half = Math.min(NEW ? 0.14 + Math.sqrt(t) * 0.75 : 0.25 + t * 1.4, camD * 0.012);   // width cap: <= ~1.4 deg on screen
     if (l > 1e-6) _s.multiplyScalar(half / l); else _s.set(0, half, 0);
     tr.pos[j] = tr.pts[k] + _s.x; tr.pos[j + 1] = tr.pts[k + 1] + _s.y; tr.pos[j + 2] = tr.pts[k + 2] + _s.z;
     tr.pos[j + 3] = tr.pts[k] - _s.x; tr.pos[j + 4] = tr.pts[k + 1] - _s.y; tr.pos[j + 5] = tr.pts[k + 2] - _s.z;
@@ -161,7 +251,9 @@ export function update(dt, now) {
   const p = ctx.plane, g = ctx.game, live = !!(g.mode && p.alive);
   if (!trails.length) return;
   updateShock(dt);   // also while paused: a cone triggered in photo mode still plays / holds
+  updateHaze(live, p.engine ?? 0, Math.max(0, Math.min(1, ((p.engine ?? 0) - 1.02) / 0.48)));   // (paused too: the photo camera moves)
   if (g.paused && g.mode) return;
+  HZ.uHzT.value = now % 100;
   if (shockWatch.step(p, g, dt)) triggerShock(shockStrength(p));
   updateEject(dt);
   const agl = live ? p.pos.y - ctx.world.heightAt(p.pos.x, p.pos.z) : 1e9;
@@ -180,18 +272,25 @@ export function update(dt, now) {
   if (!sheets.length) return;
   // over-wing condensation flickers with G
   const sv = live && !p.onGround ? THREE.MathUtils.smoothstep(p.gLoad, 5, 8.5) * humid : 0;
-  sheets[0].material.opacity = sv * (0.28 + 0.08 * Math.sin(now * 40));
+  if (NEW) { const U = sheets[0].material.uniforms; U.uA.value = sv * 0.75; U.uT.value = now % 100; }
+  else sheets[0].material.opacity = sv * (0.28 + 0.08 * Math.sin(now * 40));
   for (const s of sheets) s.visible = sv > 0.01;
   // transonic cone: M 0.96..1.04 at low/mid altitude
   const m = p.mach || 0, cv = live ? Math.max(0, 1 - Math.abs(m - 1.0) / 0.045) * (1 - THREE.MathUtils.smoothstep(p.pos.y, 2500, 8000)) : 0;
-  cone.visible = cv > 0.01; cone.material.opacity = cv * (0.22 + 0.05 * Math.sin(now * 33));
+  cone.visible = cv > 0.01; 
+  if (NEW) { cone.material.uniforms.uA.value = cv * 0.5; cone.material.uniforms.uT.value = now % 100; } else cone.material.opacity = cv * (0.22 + 0.05 * Math.sin(now * 33));
   // afterburner glow (brighter in dim light / close to the ground). The halo colour is HDR (linear, before tone mapping): the bloom
   // pass only picks up luminance above ~1.4, so the gain ramps with the afterburner level (x1 at dry thrust = no bloom, AB_GLOW at full AB).
   const ab = live ? Math.max(0, Math.min(1, ((p.engine ?? 0) - 1.02) / 0.48)) : 0;
   const flick = 0.85 + 0.15 * Math.sin(now * 53) * Math.sin(now * 31);
-  glowSprite.material.opacity = ab * 0.85 * flick + (live ? Math.min(1, p.engine || 0) * 0.08 : 0);
-  glowSprite.material.color.setScalar(1 + (AB_GLOW - 1) * ab);
-  glowSprite.scale.setScalar(3 + ab * 3);
+  if (NEW) {   // (the plume itself is bright now: the halo only stands for the light scattered in the air, strong in the dark)
+    const nf = Math.max(0, Math.min(1, ctx.timeOfDay?.nightFactor || 0));
+    glowSprite.material.opacity = ab * (0.10 + 0.5 * nf) * flick; glowSprite.material.color.setScalar(1 + ab * nf); glowSprite.scale.setScalar(3 + ab * 3);
+  } else {
+    glowSprite.material.opacity = ab * 0.85 * flick + (live ? Math.min(1, p.engine || 0) * 0.08 : 0);
+    glowSprite.material.color.setScalar(1 + (AB_GLOW - 1) * ab);
+    glowSprite.scale.setScalar(3 + ab * 3);
+  }
   // point light: always in the scene (see init), so "off" means intensity 0 - afterburner off, jet hidden (cockpit view / crash) or low
   // quality (ctx.quality from the perf module). It follows the nozzle in world space (plane pose = jet pose this frame).
   const q = ctx.quality, lvl = typeof q === 'string' ? q : q?.level;

@@ -221,10 +221,13 @@ function carColor() {
   return srgb(0.5, 0.5, 0.5);
 }
 
-function decode(buf) {
+// (the build runs while the game is already flying: every long loop gives the frame back after 4 ms)
+const breathe = () => (ctx.perf?.shouldYield?.(4) ? ctx.perf.yield() : null);
+async function decode(buf) {
   const dv = new DataView(buf), n = dv.getUint32(4, true), chains = [], v2 = dv.getUint8(3) === 50;   // "TJR2": i32 coordinates
   let o = 8;
   for (let i = 0; i < n; i++) {
+    if (!(i & 63)) await breathe();
     const cls = dv.getUint8(o), flags = dv.getUint8(o + 1), lanes = dv.getUint8(o + 2), speed = dv.getUint8(o + 3) * 5;
     const np = dv.getUint16(o + 4, true), name = dv.getUint16(o + 6, true); o += 8;
     const x = new Float32Array(np), z = new Float32Array(np), sf = new Uint8Array(np), layer = new Int8Array(np);
@@ -323,16 +326,17 @@ function ropeChain(c) {
 
 // ------------------------------------------------------------------------------------------------ module state
 const traffic = { ready: false, stats: {}, ropes: [], timeOffset: 0 };   // timeOffset (s): debug/tests shift of the traffic clock
-let paths = [], pathTex = null, lightMat = null, bodyMat = null, lights = null, bodies = null, ropes = null;
+let paths = [], pathTex = null, lightMat = null, bodyMat = null, ropeMat = null, lights = null, bodies = null, ropes = null;
 let cars = null, stat = null, nStatic = 0, boxCap = 0, selT = 0, chainsCache = null;
 const U = {
   uPath: { value: null }, uTime: { value: 0 }, uScale: { value: 600 }, uMinPx: { value: 1.6 }, uI: { value: 0 },
   uNight: { value: 0 }, uBoxR: { value: 2000 }, uParkR: { value: 600 },
 };
 
-function buildPaths(chains) {
+async function buildPaths(chains) {
   const deck = makeDeckLookup(), out = [];
   for (const c of chains) {
+    await breathe();
     const air = c.cls >= 20;
     const src = air ? ropeChain(c) : c;
     const p = resample(src);
@@ -346,19 +350,22 @@ function buildPaths(chains) {
   let total = 0;
   for (const p of out) { p.p0 = total; total += p.n; }
   const H = Math.ceil(total / TW), data = new Float32Array(TW * H * 4);
-  for (const p of out) for (let i = 0; i < p.n; i++) {
-    const o = (p.p0 + i) * 4;
-    data[o] = p.x[i]; data[o + 1] = p.y[i]; data[o + 2] = p.z[i]; data[o + 3] = p.sf[i] & 2 ? 1 : 0;
+  for (const p of out) {
+    await breathe();
+    for (let i = 0; i < p.n; i++) {
+      const o = (p.p0 + i) * 4;
+      data[o] = p.x[i]; data[o + 1] = p.y[i]; data[o + 2] = p.z[i]; data[o + 3] = p.sf[i] & 2 ? 1 : 0;
+    }
   }
   const tex = new THREE.DataTexture(data, TW, H, THREE.RGBAFormat, THREE.FloatType);
   tex.minFilter = tex.magFilter = THREE.NearestFilter; tex.generateMipmaps = false; tex.needsUpdate = true;
-  tex.onUpdate = () => { tex.image.data = null; };   // static: no CPU copy once uploaded (~20 MB)
   return { paths: out, tex, total };
 }
 
 // rail direction: right-hand running relative to the nearest parallel track of the same class (else alternate)
-function railDirections(rails) {
-  rails.forEach((p, idx) => {
+async function railDirections(rails) {
+  for (let idx = 0; idx < rails.length; idx++) {
+    const p = rails[idx]; await breathe();
     p.dir = idx % 2 ? -1 : 1;
     const i = p.n >> 1, x = p.x[i], z = p.z[i];
     const tx = p.x[Math.min(p.n - 1, i + 1)] - p.x[Math.max(0, i - 1)], tz = p.z[Math.min(p.n - 1, i + 1)] - p.z[Math.max(0, i - 1)];
@@ -369,10 +376,10 @@ function railDirections(rails) {
       for (let k = 0; k < q.n; k++) { const d = (q.x[k] - x) ** 2 + (q.z[k] - z) ** 2; if (d < best) { best = d; bx = q.x[k] - x; bz = q.z[k] - z; } }
     }
     if (best < 30 * 30) p.dir = (-tz * bx + tx * bz) < 0 ? 1 : -1;   // twin on my left -> I run along the path direction
-  });
+  }
 }
 
-function buildVehicles() {
+async function buildVehicles(id) {   // null: a newer build has started meanwhile
   const q = ctx.quality || {}, lv = LEVEL[q.level] || LEVEL.medium;
   const roadPaths = paths.filter(p => p.c.cls < 10);
   // raw demand -> scale to the budget
@@ -380,6 +387,7 @@ function buildVehicles() {
   // region: 2 Munich (main streets busier, Mittlerer Ring = trunk), 1 rural Bavaria (country roads quieter), 0 Tyrol
   const muc = ctx.world.ll2world(...MUNICH), coreZ = ctx.world.CORE_Z0 ?? -1e9;
   for (const p of paths) {
+    await breathe();
     let inM = 0, cnt = 0;
     for (let i = 0; i < p.n; i += 8, cnt++) if ((p.x[i] - muc.x) ** 2 + (p.z[i] - muc.z) ** 2 < MUNICH_R * MUNICH_R) inM++;
     p.region = inM > 0.35 * cnt ? 2 : p.z[p.n >> 1] < coreZ ? 1 : 0;
@@ -393,6 +401,7 @@ function buildVehicles() {
   const A = [], B = [], S = [], C = [];
   const pathCars = new Map();
   for (const p of roadPaths) {
+    await breathe();
     const r = ROAD[p.c.cls], dirs = p.c.oneway ? [1] : [1, -1], nl = lanesOf(p);
     const v0 = p.c.speed ? p.c.speed / 3.6 : (p.c.link ? r.vl ?? r.v * 0.7 : r.v);
     const start = A.length / 4;
@@ -420,7 +429,7 @@ function buildVehicles() {
   const LA = [], LB = [];
   const addVeh = (a, lat, kind, along, dims, col) => { SA.push(...a); SB.push(lat, rnd(), kind, along); SS.push(...dims); SC.push(col[0], col[1], col[2]); };
   const rails = paths.filter(p => p.c.cls >= 10 && p.c.cls < 20 && p.c.cls !== 13);
-  railDirections(rails);
+  await railDirections(rails);
   let nTrains = 0, nTrams = 0, nCab = 0;
   const regRail = { trains: 0, trams: 0 };
   for (const p of rails) {
@@ -449,6 +458,8 @@ function buildVehicles() {
     addVeh([p.p0, p.n, 0, v], 1.6, 5, 0, [11, 2.6, 3.4, 0.4], [rnd(), 0, 0]);
     addVeh([p.p0, p.n, P / 2, v], -1.6, 5, 0, [11, 2.6, 3.4, 0.4], [rnd(), 0, 0]);
   }
+  await ctx.perf?.yield?.();   // (the rest in one go: nothing half-built is ever visible)
+  if (id !== rebuilds) return null;
   // aerialways
   traffic.ropes = [];
   const ropeVerts = [];
@@ -552,6 +563,7 @@ function makeMaterials() {
   };
   bodyMat.customProgramCacheKey = () => 'traffic-bodies';
   bodyMat.userData.atmWrapped = true;
+  ropeMat = ropeMaterial();
 }
 
 // ropes + pylons: a 1 px line is metres wide from afar (a black stroke up the Nordkette) -> alpha fades with the distance
@@ -572,16 +584,18 @@ function ropeMaterial() {
   return m;
 }
 
-function rebuild() {
-  const { lg, bg, rg } = buildVehicles();
+let rebuilds = 0;
+async function rebuild() {
+  const built = await buildVehicles(++rebuilds);
+  if (!built) return;   // (the quality changed again meanwhile)
+  const { lg, bg, rg } = built;
   const scene = ctx.scene;
   for (const o of [lights, bodies, ropes]) if (o) { scene.remove(o); o.geometry.dispose(); }
-  ropes?.material.dispose();
   lights = new THREE.Points(lg, lightMat); lights.frustumCulled = false; lights.name = 'trafficLights'; lights.renderOrder = -6;   // ground lights before the cumulus sprites (-5, depthWrite off): a cloud between camera and street covers them
   bodies = new THREE.Mesh(bg, bodyMat); bodies.frustumCulled = false; bodies.name = 'trafficBodies'; bodies.castShadow = true; bodies.userData.shadowLayer = 'trees';   // small casters: near cascades only (shadows.js treeCascades)
   bodies.onBeforeRender = bodiesPassStart; bodies.onAfterRender = bodiesPassEnd;
   _sel.m = 0;
-  ropes = new THREE.LineSegments(rg, ropeMaterial()); ropes.name = 'aerialwayRopes';
+  ropes = new THREE.LineSegments(rg, ropeMat); ropes.name = 'aerialwayRopes';
   scene.add(lights, bodies, ropes);
   selT = 0;
 }
@@ -704,14 +718,15 @@ async function build() {
   ]);
   // wait (briefly) for water.js bridges so roads over the Inn sit on the decks
   for (let i = 0; i < 80 && ctx.water && !ctx.water.ready; i++) await new Promise(r => setTimeout(r, 100));
-  const chains = decode(buf);
+  const chains = await decode(buf);
   chainsCache = meta;
-  const r = buildPaths(chains);
-  paths = r.paths; pathTex = r.tex; U.uPath.value = pathTex;
-  makeMaterials();
-  rebuild();
+  const r = await buildPaths(chains);
+  paths = r.paths; pathTex = r.tex;
+  if (ctx.perf?.uploadSliced) await ctx.perf.uploadSliced(pathTex);   // static, ~20 MB: no CPU copy once uploaded
+  U.uPath.value = pathTex;
+  await rebuild();
   Object.assign(traffic, { paths, bodyMat, uniforms: U, shadowPass });   // streetlife.js: parked cars = static instances of the same body shader
-  ctx.onQualityChange?.push((q, prev) => { if (q.level !== prev?.level) rebuild(); });
+  ctx.onQualityChange?.push((q, prev) => { if (q.level !== prev?.level) rebuild().catch(e => console.error('traffic', e)); });
   traffic.ready = true;
   traffic.stats.ms = Math.round(performance.now() - t0);
   if (/[?&]cam=/.test(location.search) || Q.has('trafficlog')) console.log('traffic', JSON.stringify(traffic.stats));
@@ -720,6 +735,9 @@ async function build() {
 export async function init() {
   if (!ctx.world || Q.get('traffic') === '0') return;
   ctx.traffic = traffic;
+  makeMaterials(); traffic.bodyMat = bodyMat; traffic.uniforms = U;
+  const S = ctx.perf?.stub;   // compiled behind the loading screen, the vehicles come seconds later
+  if (S) { S(THREE.Points, lightMat, { position: 3, aA: 4, aB: 4 }); S(THREE.LineSegments, ropeMat, { position: 3 }); S(THREE.Mesh, bodyMat, { position: 3, normal: 3 }, { aA: 4, aB: 4, aS: 4, aC: 3 }, true); }
   build().catch(e => console.error('traffic', e));
 }
 

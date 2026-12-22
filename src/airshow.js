@@ -232,7 +232,7 @@ void main() {
   if (w <= 0.0) discard;
   float dx = (s < 0.0 ? s : max(s - Lp, 0.0)) / r;     // signed: < 0 behind end a, > 0 past end b (lighting normal only)
   float d2 = min(dx * dx + y * y, 1.0);
-  float prof = 1.0 - y * y; prof *= sqrt(prof);
+  float prof = max(1.0 - y * y, 0.0); prof *= sqrt(prof);
   float nz = texture2D(uTex, vec2(s / (2.2 * r) + vNz.x, y * 0.35 + vNz.y)).r;
   float dens = clamp(vCol.a * prof * mix(0.45, 1.35, nz), 0.0, 0.98);
   float al = 1.0 - pow(1.0 - dens, w);

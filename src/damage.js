@@ -305,7 +305,7 @@ export async function init() {
   const geoN = DECAL_N;
   for (let i = 0; i < MAX_AREAS; i++) {
     const m = new THREE.Mesh(decalGeometry(geoN), mats[i % mats.length]);
-    m.visible = false; m.matrixAutoUpdate = false; m.userData.free = true; m.frustumCulled = true; m.renderOrder = 0.5;   // before water (1), pads (1), craters (3)
+    m.visible = false; m.matrixAutoUpdate = false; m.userData.free = true; m.frustumCulled = true; m.renderOrder = -8.5;   // before water (-8), pads, craters (-7.9 .. -7.7) and the clouds (-5)
     group.add(m); decals.push(m);
   }
   for (let i = 0; i < MAX_FIRES; i++) fires.push({ on: false, x: 0, y: 0, z: 0, t: 0, burnT: 0, smoulderT: 0, size: 1, accF: 0, accS: 0, kind: '', seed: 0 });

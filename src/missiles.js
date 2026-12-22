@@ -4,6 +4,7 @@
 // previous target, Y = target nearest the gun cross.
 import { ctx, THREE, DEG } from './ctx.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { smokePoints } from './smoke.js';
 
 const V3 = THREE.Vector3;
 // ---- tuning
@@ -110,7 +111,7 @@ function flushParticles() {
 }
 function setDrawN(n) {   // draw slots 0..n-1 only; nothing to draw -> hide the Points object
   if (n === pDrawN || !pGeo) return;
-  pDrawN = n; pGeo.setDrawRange(0, n); pPts.visible = n > 0;
+  pDrawN = n; pGeo.instanceCount = n; pPts.visible = n > 0;
 }
 function updateDrawRange() {   // once per frame, right after flushParticles()
   if (pUsed && !pEmitted && simT - pLastT > pMaxLife) { pUsed = 0; pHead = 0; pFrameStart = 0; }   // all expired: restart the ring
@@ -125,83 +126,11 @@ function applyQuality() {
   const q = particleQ(); if (q === partQ) return;
   partQ = q; pCap = Math.round(MAXP * q); clearParticles();
 }
-function smokeTexture() {
-  const c = document.createElement('canvas'); c.width = c.height = 128; const x = c.getContext('2d');
-  for (let i = 0; i < 14; i++) {
-    const a = Math.random() * 6.28, r = Math.random() * 26, px = 64 + Math.cos(a) * r, py = 64 + Math.sin(a) * r, rr = 22 + Math.random() * 22;
-    const g = x.createRadialGradient(px, py, 0, px, py, rr);
-    g.addColorStop(0, 'rgba(255,255,255,0.32)'); g.addColorStop(1, 'rgba(255,255,255,0)');
-    x.fillStyle = g; x.fillRect(0, 0, 128, 128);
-  }
-  x.globalCompositeOperation = 'destination-in';
-  const m = x.createRadialGradient(64, 64, 20, 64, 64, 63); m.addColorStop(0, 'rgba(0,0,0,1)'); m.addColorStop(1, 'rgba(0,0,0,0)');
-  x.fillStyle = m; x.fillRect(0, 0, 128, 128);
-  const t = new THREE.CanvasTexture(c); t.needsUpdate = true; return t;
-}
 function buildParticles() {
-  pGeo = new THREE.BufferGeometry();
-  const mk = (arr, n) => { const a = new THREE.BufferAttribute(arr, n); a.setUsage(THREE.DynamicDrawUsage); return a; };
-  pAttrs = [mk(pPos, 3), mk(pVel, 3), mk(pData, 4), mk(pCol, 4), mk(pMisc, 3)];
-  pGeo.setAttribute('position', pAttrs[0]); pGeo.setAttribute('aVel', pAttrs[1]); pGeo.setAttribute('aData', pAttrs[2]);
-  pGeo.setAttribute('aCol', pAttrs[3]); pGeo.setAttribute('aMisc', pAttrs[4]);
-  const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {
-    uTime: { value: 0 }, uHot: { value: HOT }, uPx: { value: 500 }, uMaxPt: { value: 256 }, uWind: { value: new V3(1.2, 0.6, 0.6) }, uTex: { value: null },
-  }]);
-  uniforms.uTex.value = smokeTexture();
-  pMat = new THREE.ShaderMaterial({
-    uniforms, fog: true, transparent: true, depthWrite: false,
-    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation,
-    blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-    vertexShader: /* glsl */`
-      attribute vec3 aVel; attribute vec4 aData; attribute vec4 aCol; attribute vec3 aMisc;
-      uniform float uTime, uPx, uMaxPt; uniform vec3 uWind;
-      varying vec4 vCol; varying float vGlow, vCool, vRot;
-      #include <common>
-      #include <fog_pars_vertex>
-      #include <logdepthbuf_pars_vertex>
-      void main() {
-        float age = uTime - aData.x, t = age / aData.y;
-        if (t < 0.0 || t >= 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
-        float k = aMisc.z;
-        vec3 p = position + aVel * ((1.0 - exp(-k * age)) / k) + uWind * age;
-        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
-        float sz = aData.z + (aData.w - aData.z) * (1.0 - exp(-4.0 * t)) / 0.98168;
-        gl_PointSize = min(sz * uPx / max(-mvPosition.z, 0.5), uMaxPt);
-        float cool = aMisc.y > 0.0 ? smoothstep(0.0, aMisc.y, age) : 1.0;
-        vGlow = aMisc.x * (1.0 - cool); vCool = cool;
-        vCol = vec4(aCol.rgb, aCol.a * pow(1.0 - t, 1.4));
-        vRot = fract(sin(dot(position.xz, vec2(12.9898, 78.233))) * 43758.5453) * 6.2832;
-        #include <logdepthbuf_vertex>
-        #include <fog_vertex>
-      }`,
-    fragmentShader: /* glsl */`
-      uniform sampler2D uTex; uniform float uHot;
-      varying vec4 vCol; varying float vGlow, vCool, vRot;
-      #include <common>
-      #include <fog_pars_fragment>
-      #include <logdepthbuf_pars_fragment>
-      void main() {
-        #include <logdepthbuf_fragment>
-        vec2 uv = gl_PointCoord - 0.5; float c = cos(vRot), s = sin(vRot);
-        uv = vec2(c * uv.x - s * uv.y, s * uv.x + c * uv.y) + 0.5;
-        float a = vCol.a * texture2D(uTex, uv).a;
-        if (a < 0.004) discard;
-        vec3 hot = mix(vec3(1.0, 0.92, 0.7), vec3(1.0, 0.38, 0.07), clamp(vCool * 1.8, 0.0, 1.0)) * uHot;
-        vec3 col = mix(hot, vCol.rgb, smoothstep(0.25, 1.0, vCool));
-        gl_FragColor = vec4(col, a);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-        gl_FragColor = vec4(gl_FragColor.rgb * a, a * (1.0 - vGlow));
-      }`,
-  });
-  const pts = new THREE.Points(pGeo, pMat); pts.frustumCulled = false; pts.renderOrder = 5;
-  ctx.scene.add(pts); pPts = pts; setDrawN(0);   // nothing emitted yet: draw nothing until the first puff
-  try { const r = ctx.renderer.getContext().getParameter(ctx.renderer.getContext().ALIASED_POINT_SIZE_RANGE); uniforms.uMaxPt.value = Math.min(r[1], 512); } catch (e) { /* keep default */ }
+  const P = smokePoints({ pos: pPos, vel: pVel, data: pData, col: pCol, misc: pMisc }, { hot: HOT, wind: new V3(1.2, 0.6, 0.6) });   // smoke.js: lit billows
+  pGeo = P.geo; pMat = P.mat; pAttrs = P.attrs; pPts = P.mesh;
+  ctx.scene.add(pPts); setDrawN(0);   // nothing emitted yet: draw nothing until the first puff
 }
-
 // ---- sprite textures
 function glowTexture(stops) {
   const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
@@ -215,7 +144,7 @@ const ringTex = glowTexture([[0, 'rgba(255,255,255,0)'], [0.72, 'rgba(255,255,25
 const hdr = (r, g, b, k) => new THREE.Color().setRGB(r, g, b).multiplyScalar(k);
 const HOT = 5;   // white-hot -> orange fire in the particle shader (motor flame, decoy flares, fireball); a little more at night, see sim()
 const glowMat = color => new THREE.SpriteMaterial({ map: glowTex, color, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false });
-const flareMat = glowMat(hdr(1.0, 0.68, 0.34, 5));         // missile exhaust flare (sprite at the tail)
+const flareMat = glowMat(hdr(1.0, 0.68, 0.34, 5)); flareMat.map = glowTexture([[0, 'rgba(255,255,255,1)'], [0.1, 'rgba(255,240,205,0.8)'], [0.22, 'rgba(255,190,110,0.22)'], [0.45, 'rgba(255,150,60,0.05)'], [0.8, 'rgba(255,120,30,0.008)'], [1, 'rgba(255,90,0,0)']]);        // missile exhaust flare (sprite at the tail)
 const droneGlowMat = glowMat(hdr(1.0, 0.69, 0.35, 2.2));   // drone engine glow: unchanged, stays dim
 
 // ---- explosion flashes + shock rings (pooled sprites)
@@ -257,17 +186,18 @@ export function boom(pos, scale = 1, ground = false) {
   const nf = night();
   fxSprite(pos, 'flash', 70 * scale * (1 + 0.4 * nf)); fxSprite(pos, 'ring', 260 * scale);
   flashLight(pos, scale);
-  const n = Math.round(22 * scale * partQ);
+  // many middle-sized billows instead of a few huge ones (a 100 m sprite is a blurred disc cut by the terrain); the smoke starts as fire too
+  const n = Math.round(26 * scale * partQ), k = scale ** 0.6, y0 = pos.y + (ground ? 3 * k : 0);
   for (let i = 0; i < n; i++) {
-    _e.set(rnd(-1, 1), rnd(-0.6, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(15, 70) * scale);
-    emit(simT, pos.x, pos.y, pos.z, _e.x, _e.y, _e.z, rnd(1.6, 3), 7 * scale, rnd(26, 40) * scale,
-      0.09, 0.085, 0.08, 0.95, 1, rnd(0.35, 0.8), 2.4);
+    _e.set(rnd(-1, 1), rnd(-0.6, 1), rnd(-1, 1)).normalize().multiplyScalar(rnd(12, 75) * k);
+    emit(simT, pos.x, y0, pos.z, _e.x, _e.y + 6, _e.z, rnd(1.8, 3.4), 5 * k, rnd(15, 26) * k,
+      0.09, 0.085, 0.08, 0.95, 1, rnd(0.45, 1.1), 2.4);
   }
-  for (let i = 0; i < 10 * scale * partQ; i++) {
-    _e.set(rnd(-1, 1), rnd(0, 1), rnd(-1, 1)).multiplyScalar(18 * scale);
-    const g = ground ? 0.42 : 0.2;
-    emit(simT, pos.x, pos.y, pos.z, _e.x, _e.y + 6, _e.z, rnd(5, 8), 14 * scale, rnd(45, 70) * scale,
-      g, g * 0.95, g * 0.88, 0.55, 0, 0, 1.2);
+  for (let i = 0; i < 14 * scale * partQ; i++) {
+    _e.set(rnd(-1, 1), rnd(0, 1), rnd(-1, 1)).multiplyScalar(30 * k);
+    const g = ground ? rnd(0.22, 0.4) : 0.16;
+    emit(simT, pos.x, y0, pos.z, _e.x, _e.y + 9, _e.z, rnd(5, 8), 5 * k, rnd(24, 38) * k,
+      g, g * 0.95, g * 0.88, 0.7, 0.9, rnd(0.3, 0.7), 1.2);
   }
   ctx.fx.explode(pos, Math.round(50 * scale), 6, 0xffcc77, 130 * scale);
   if (ctx.audio.at) { ctx.audio.at(pos, 'explosion', scale); return; }   // positional, distance-delayed (audio.js)
@@ -1457,7 +1387,7 @@ export async function init() {
 }
 
 export function update(dt, now) {
-  const { game, plane, camera, renderer } = ctx;
+  const { game } = ctx;
   attachRails();
   // rail missiles under the wings (visible while loaded)
   for (let i = 0; i < 2; i++) {
@@ -1466,7 +1396,6 @@ export function update(dt, now) {
   }
   if (!game.mode) return;
   applyQuality();
-  pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   updateFxSprites(game.paused ? 0 : dt);
   if (game.paused) return;
   const sub = TEST_SUB * (dt > 0.05 ? 2 : 1), sdt = dt / (sub / TEST_SUB);   // (below 20 fps: two half steps, fuses and guidance need them)

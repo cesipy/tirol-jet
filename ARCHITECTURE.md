@@ -353,6 +353,45 @@ main.js dynamically imports, if present, `graphics.js, buildings.js, trees.js, m
 is on screen (the loading screen does not wait for them); they join the update loop when ready (`ctx.deferredReady` = all done).
 Other modules must not assume `ctx.buildings` / trees exist during their own `init()`.
 
+## Graphics package 2026-12-22 (light, depth, clouds, city, ground, jet, forest)
+
+Seven parts, tuned to each other. Each has a URL switch that brings the old look back for comparison: `?look=0` `?skyvis=0` `?revz=0`
+`?warm=0` `?cumulus=0` `?bld=0` `?ground=0` `?water=0` `?pave=0` `?smoke=0` `?jetfx=0` `?canopy=0`. Where older notes in this file
+disagree (log depth, cumulus sprites, facade material, flame cones, tree satellites), this section wins.
+
+- **Light** (`sky.js` `LOOK`, `skyvis.js`): clearer air, stronger sun against the sky light. `photoAlbedo()` takes the haze and part of the
+  baked light out of every aerial photo colour (terrain, roofs, photo mesh): photo colours must go through it exactly once.
+  `skyvis.js` bakes sky visibility in a worker (~3 s in the background) into G of the `waterMap` sampler; R = smoothed terrain height.
+- **Depth** (`main.js`): reversed depth, 32-bit float, needs `EXT_clip_control`; otherwise the logarithmic depth of before. No material writes
+  `gl_FragDepth` in the reversed mode. Rules for new shaders: vertex `#include <logdepthbuf_vertex>`, on the far plane
+  `#include <tj_far_vertex>`; reading depth `#include <tj_depth>` -> `tjW(d)` metres (sky 1e6), `tjD(w)` back, `uLogF = ctx.depthK(camera)`;
+  `polygonOffset` flips its sign with `ctx.revZ`. `ctx.revZ` is set in main.js' body: modules it imports statically must not read it at load.
+- **Boot** (`perf.js`): `perf.stub()` puts a one-triangle stand-in into the scene so that late materials compile behind the loading screen;
+  `perf.uploadSliced()` uploads big data textures over several frames.
+- **Clouds** (`clouds.js`, drawn by graphics.js `VolClouds`): a cloud = pseudo distance field in metres (coverage excess minus the parabola of
+  the height above a flat base), displaced by round Worley caps. `CloudMap` bakes coverage, gradient and cloud-on-cloud shade into a 1024^2
+  map over 112 km around the camera (rebuilt over 8 frames after 3 km, 8 s or a sun change); the march reads one texel per step.
+- **City** (`buildings_look.js`): own material; everything constant or smooth over a facade is computed per vertex, a pixel does the window
+  pattern, the roof photo and the shadow lookup. Windows are pulse trains filtered over the pixel footprint. Values that are constant per
+  building arrive through interpolated varyings: round them before hashing. Cells are sorted into ~300 m clusters, drawn by multi-draw.
+- **Ground** (`grounddetail.js`): grass, soil, rock, snow and tree crowns as layers of ONE texture array `detT` (made in a worker). `detQ` is a define:
+  1.0 = material layers (medium and up), 0.0 = the older detail (low). **The terrain shader uses 16 of 16 texture units: the next map has to
+  become a layer of an existing array.**
+- **Water / runway** (`water.js`, `airport.js`): flow map in two phases, mirrored mountains and banks, foam; low keeps the older shader. Runway:
+  tyre marks, joints, patches, worn paint.
+- **Forest** (`canopy.js`, `trees.js`): beyond the full-density range of the instanced trees the terrain inside the forest mask is lifted to the crowns
+  and ray-marched through the crown layer; from ~1.3 to 2.7 km it returns to the photo. `forestMap` = coverage from `data/forest.bin`.
+  `setSurface()` in trees.js thins the instances where the surface is on; on low it is off and the trees keep their old density.
+  `data/forest.bin` (Tyrol rows) comes from `tools/encode_forest_core.py`: OSM forest polygons + photo + garden trees near buildings, water
+  cut out. It needs the forest.bin of `encode_forest_region.py` as input, so never run it twice in a row.
+- **Smoke, fire, exhaust** (`smoke.js`, `plume.js`, `effects.js`): one lighting model for all sprite systems, `data/img/smoke.webp`
+  (`tools/build_smoke.mjs`) holds the light from right-left / top-below + opacity of four billows. Both afterburners are one ray-marched box.
+  Heat haze replaces one line of postfx.js `FINAL_FS` before it is compiled. Such exact-text patches are guarded by
+  tests/unit/smoke.test.mjs and shader_hooks.test.mjs.
+- **Draw order of the transparents**: burn marks -8.5, water -8 (writes depth), pads / scorch / craters -7.9 .. -7.7, lamp pools -7, light points -6,
+  storm deck -5.5, clouds -5, everything else from 0 up. Whatever lies on the ground has to come before the clouds, otherwise it shines through them.
+- **NaN**: one bad pixel becomes a white bloom star. Clamp the base of every `pow`, `sqrt`, `acos` whose input is interpolated or a dot product.
+
 ## Performance / ctx.quality (`perf.js`)
 `perf.js` is imported by main.js before the renderer and all modules, so `ctx.quality` is ready in every `init()`.
 Levels `low | medium | high`: auto-detected by `detectLevel(gpu, {cores, pixels})` from the unmasked GPU name (WEBGL_debug_renderer_info;

@@ -11,6 +11,9 @@ export const SUN_DIR = new THREE.Vector3(0, 1, 0);    // direction TOWARDS the s
 export const SUN_COLOR = new THREE.Color(1, 1, 1);    // direct-sun colour × relative intensity (1 ≈ midday sun; ~0 when set)
 export const FOG = new THREE.Color(0xc4d8ea);         // legacy export: current horizon haze colour (sRGB, used as scene.fog.color)
 
+// ?look=0 = the light / haze / tone of before 2026-12c (LOOK_PRESETS below, photoAlbedo(), skyvis.js; ?skyvis=0 = only that off)
+export const LOOK = new URLSearchParams(location.search).get('look') !== '0';
+
 // ---- time-of-day presets (linear colours). `T` cycles them; the first one is the default.
 // el/az: sun elevation / azimuth in degrees (azimuth from north, clockwise). The Inn valley runs WSW–ENE, so a sun at
 // ~250° sets straight down the valley behind Innsbruck and the airport.
@@ -47,7 +50,22 @@ export const PRESETS = [
     mie: [0.45, 0.78, 0.3, 0.4], beta: [2.6e-5, 3.0e-5, 3.8e-5], base: 540, scale: 1000, ray: 0.8,
     ambSky: [0.20, 0.24, 0.33], ambGround: [0.07, 0.06, 0.045], light: [0.3, 1.45, 0.45, 0.5],
     alpen: [0.30, 0.12, 0.10], cloud: [0.40, 2950, 1800, 0.45, 0], cirrus: [0.45, 8800], night: 0.06, exposure: 1.05, env: 1.0 },
-].map(p => ({ glow: 1, band: 1, ray: 0, ...p }));
+].map(p => ({ glow: 1, band: 1, ray: 0, hemi: 1.4, side: 0, greyK: 1, ...p }));
+// Clear-air light, in units of a white surface in full midday sun = 1 (~32,000 cd/m2): horizon sky ~0.25-0.35, zenith ~0.1, sky light
+// ~1/5 of the sun. Before, horizon and haze were 0.55-0.7 (paler than sunlit ground: a veil over everything) and shade got 1/3.
+// hemi / side = gain of the sky light / of the sunset-side horizon light on built-in materials (buildings, jets); their diffuse
+// env-map light is off with LOOK (it doubled the sky light).
+const LOOK_PRESETS = {
+  // Dusk / Blue hour keep their design; the terrain albedo is darker now (photoAlbedo), so light on it goes up by the same share
+  'Dusk': { ambSky: [0.23, 0.265, 0.38], ambGround: [0.075, 0.068, 0.06], light: [0.25, 3.9, 1.1, 0.5], hemi: 1.25, side: 0.75 },
+  'Blue hour': { ambSky: [0.092, 0.116, 0.19], ambGround: [0.030, 0.029, 0.030], hemi: 1.0, side: 0.7 },
+  'Midday': { sun: [1.0, 0.94, 0.85], zenith: [0.030, 0.098, 0.32], horSun: [0.27, 0.37, 0.50], horAnti: [0.22, 0.32, 0.46],
+    mie: [0.2, 0.75, 0.2, 0.25], beta: [1.5e-5, 2.0e-5, 2.8e-5], ray: 0.85, ambSky: [0.20, 0.25, 0.335], ambGround: [0.10, 0.092, 0.07],
+    light: [0.3, 1.0, 0.0, 0.45], exposure: 1.15, hemi: 1.1, side: 0.1, greyK: 1.5 },
+  'Golden hour': { horSun: [0.60, 0.40, 0.23], horAnti: [0.22, 0.26, 0.35], beta: [2.2e-5, 2.6e-5, 3.3e-5], ambSky: [0.21, 0.25, 0.345],
+    light: [0.3, 1.9, 0.6, 0.5], exposure: 1.1, hemi: 1.1, side: 0.4, greyK: 1.2 },
+};
+if (LOOK) for (const p of PRESETS) Object.assign(p, LOOK_PRESETS[p.name]);
 
 // ---- shared atmosphere uniforms (the same objects are referenced by every material -> one update reaches all)
 const v3 = () => ({ value: new THREE.Vector3() });
@@ -60,9 +78,9 @@ export const ATM_UNIFORMS = {
   atmLight: { value: new THREE.Vector4() },    // terrain: wrap, direct-sun gain, alpenglow gain, object shadow floor
   atmCloud: { value: new THREE.Vector4() },    // cumulus coverage, base height, thickness, darkness
   atmCirrus: { value: new THREE.Vector4() },   // cirrus coverage, height, time (s), cumulus ground-shadow strength (0 = off)
-  atmShape: { value: new THREE.Vector4(1, 1, 0, 0) },   // haze glow sharpness towards the sun, horizon band exponent, Rayleigh strength, unused
+  atmShape: { value: new THREE.Vector4(1, 1, 0, 1) },   // haze glow sharpness towards the sun, horizon band exponent, Rayleigh strength, air above the camera
   // weather (weather.js through WX below; all zero = clear, every weather branch in the shaders is skipped)
-  atmFogSea: { value: new THREE.Vector4(1100, 0, 0, 0) },  // inversion fog sea: top (m), amount 0..1, extinction below the fog base (1/m), unused
+  atmFogSea: { value: new THREE.Vector4(1100, 0, 0, 0) },  // inversion fog sea: top (m), amount 0..1, extinction below the fog base (1/m); w: light of the sunset-side horizon on built-in materials (LOOK)
   atmDeck: { value: new THREE.Vector4(2000, 2600, 0, 0) }, // overcast deck: base, top (m), fog amount inside, direct-sun loss below it (0..1)
   atmWx: { value: new THREE.Vector4(1300, 0, 0, 0) },      // snow line (m), snow amount 0..1, lightning flash, overcast cloud sheet 0..1
   // blast light (blast.js FAEB): warm flash on the terrain / buildings without a scene light (no light count change = no
@@ -74,6 +92,53 @@ export const ATM_UNIFORMS = {
 
 const fv = a => `vec3(${a.map(x => (+x).toFixed(6)).join(',')})`;
 const P0 = PRESETS[0], dir0 = sunDirFrom(P0.el, P0.az);
+// second generation cumulus (clouds.js; `?cumulus=0` = the first): the coverage field of both, as GLSL for ATMOS_GLSL below
+export const CU2 = !/[?&]cumulus=0/.test(globalThis.location?.search || '');
+const CU1_GLSL = /* glsl */`float atmCuCov(vec2 xz, float lod) {
+  vec2 q = (xz + atmCirrus.z * vec2(4.5, -1.5)) * (1.0 / 21000.0);
+  q = vec2(q.x * 0.891 - q.y * 0.454, q.x * 0.454 + q.y * 0.891);                    // off the axes of the noise lattice
+  vec4 b = textureLod(atmNoise, q * 0.19 + vec2(0.61, 0.17), 0.0);                   // regional: cloud streets / clear areas, + warp
+  vec4 a = textureLod(atmNoise, q + (b.ba - 0.5) * 0.06, lod);
+  return dot(a.rgb, vec3(0.42, 0.40, 0.18)) * 0.76 + dot(b.rg, vec2(0.6, 0.4)) * 0.24;
+}
+float atmCuThr() { return mix(0.74, 0.54, clamp(atmCloud.x / 0.42, 0.0, 1.0)); }
+// shadow of the cumulus field at p (1 = lit): the coverage where the sun ray leaves the cloud layer
+float atmCloudShadow(vec3 p) {
+  if (atmCirrus.w <= 0.0) return 1.0;
+  float t = (atmCloud.y + atmCloud.z * 0.25 - p.y) / max(atmSun.y, 0.06);
+  if (t <= 0.0) return 1.0;
+  float e = atmCuCov(p.xz + atmSun.xz * t, 0.0) - atmCuThr();
+  return 1.0 - atmCirrus.w * smoothstep(0.04, 0.12, e);
+}
+`;
+// Wide regional term: clouds stand in groups with clear sky between; ridge term: they grow over the mountains, the valleys
+// stay open (needs the smoothed terrain height; the terrain shader has no free unit and reads it elsewhere: RIDGE_DEF)
+const CU2_GLSL = /* glsl */`float atmCuCov(vec2 xz, float lod) {
+  vec2 q = (xz + atmCirrus.z * vec2(4.5, -1.5)) * (1.0 / 21000.0);
+  q = vec2(q.x * 0.891 - q.y * 0.454, q.x * 0.454 + q.y * 0.891);
+  vec4 b = textureLod(atmNoise, q * 0.19 + vec2(0.61, 0.17), 0.0);
+  vec4 a = textureLod(atmNoise, q + (b.ba - 0.5) * 0.04, lod);
+  return dot(a, vec4(0.36, 0.34, 0.20, 0.10)) * 0.70 + dot(b.rg, vec2(0.6, 0.4)) * 0.30;
+}
+#ifndef ATM_HLO
+#define ATM_HLO atmHeightTex
+#endif
+float atmCuRidge(vec2 xz) {   // more cloud over the mountains, none where the summits would stick into a low base (storm deck)
+  float h = textureLod(ATM_HLO, xz * atmShadowXf.xy + atmShadowXf.zw, 0.0).r * 3000.0 + 400.0;
+  return 0.075 * smoothstep(1000.0, 2100.0, h) - 0.3 * smoothstep(atmCloud.y - 600.0, atmCloud.y - 250.0, h);
+}
+// overcast weather: a broken storm deck (coverage < ~0.8) is the same field with a lower threshold, a closed one (snowfall)
+// fades the cumulus out for the flat sheet of graphics.js CloudPass. x = share of the volumetric clouds, y = storm deck 0..1
+vec2 atmCuMix() { float s = 1.0 - smoothstep(0.65, 0.9, atmCloud.x); return vec2(clamp(atmCloud.x / 0.42, 0.0, 1.0) * (1.0 - atmWx.w * (1.0 - s)), s * atmWx.w); }
+float atmCuThr() { return mix(0.79, 0.625, clamp(atmCloud.x / 0.42, 0.0, 1.0)) - 0.115 * atmCuMix().y; }
+float atmCloudShadow(vec3 p) {
+  if (atmCirrus.w <= 0.0) return 1.0;
+  float t = (atmCloud.y + 150.0 - p.y) / max(atmSun.y, 0.06);
+  if (t <= 0.0) return 1.0;
+  vec2 q = p.xz + atmSun.xz * t;
+  return 1.0 - atmCirrus.w * smoothstep(0.003, 0.03, atmCuCov(q, 0.0) + atmCuRidge(q) - atmCuThr());
+}
+`;
 export const ATMOS_GLSL = /* glsl */`
 #ifndef ATMOS_DEFINED
 #define ATMOS_DEFINED
@@ -103,11 +168,23 @@ vec3 atmBlastLight(vec3 p, vec3 n) { return vec3(0.0); }
 #define atmAmbGround ${fv(P0.ambGround)}
 #define atmMie vec4(${P0.mie.map(x => x.toFixed(4)).join(',')})
 #define atmParams vec4(${P0.base.toFixed(1)}, ${P0.scale.toFixed(1)}, ${P0.night.toFixed(3)}, 0.0)
-#define atmShape vec4(${P0.glow.toFixed(3)}, ${P0.band.toFixed(3)}, 0.0, 0.0)
+#define atmShape vec4(${P0.glow.toFixed(3)}, ${P0.band.toFixed(3)}, 0.0, 1.0)
 #define atmFogSea vec4(0.0)
 #define atmDeck vec4(0.0)
 #define atmWx vec4(0.0)
 #endif
+#define atmAir atmShape.w   // air left above the camera (1 in the valley, ~0.65 at 4,300 m): deeper blue, narrower horizon band
+// aerial photo (sRGB, processed to look bright) -> albedo: minus the light scattered on the way up to the camera plane, mid tones
+// down (sunlit meadow 0.24 -> ~0.13, roofs / asphalt 0.35 -> ~0.23; snow stays), greens get back the yellow the haze took
+vec3 photoAlbedo(vec3 c) {
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = max(c - vec3(0.006, 0.010, 0.018) * min(l * 14.0, 1.0), 0.0);
+  l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float veg = smoothstep(0.0, 0.16, (c.g - max(c.r * 0.96, c.b)) / (l + 0.01)) * (1.0 - min(1.7 * atmParams.z, 0.92));   // (colours fade at dusk)
+  c = max(mix(vec3(l), c, 1.17 + 0.16 * veg), 0.0) * mix(vec3(1.0), vec3(1.12, 1.0, 0.80), veg);
+  c.r += 0.6 * veg * max(0.72 * c.g - c.r, 0.0);   // (no emerald lawns)
+  return c * mix(0.6, 1.0, smoothstep(0.12, 0.62, l)) * mix(1.55, 1.0, smoothstep(0.015, 0.11, l));   // (forest: dark enough already)
+}
 float atmAz(vec3 rd) {   // 1 = towards the sun's azimuth, 0 = opposite
   float la = length(rd.xz), lb = length(atmSun.xz);
   return (la < 1e-4 || lb < 1e-4) ? 0.5 : 0.5 + 0.5 * dot(rd.xz, atmSun.xz) / (la * lb);
@@ -125,10 +202,11 @@ vec3 atmHaze(vec3 rd) {
 vec3 atmSky(vec3 rd, float disc) {
   float y = rd.y, h = max(y, 0.0), mu = dot(rd, atmSun), m = max(mu, 0.0), az = atmAz(rd);
   // relative air mass along the view ray (Kasten-Young) -> optical thickness -> horizon brightening, no hard band
-  float am = 1.0 / (h + 0.15 * pow(93.885 - degrees(acos(h)), -1.253));
-  float hor = 1.0 - exp(-(am - 1.0) * 0.125);
+  float am = 1.0 / (h + 0.15 * pow(93.885 - degrees(acos(min(h, 1.0))), -1.253));
+  float hor = 1.0 - exp(-(am - 1.0) * 0.125 * atmAir);
   if (atmShape.y != 1.0) hor = pow(max(hor, 0.0), atmShape.y);   // >1: tighter horizon band
   vec3 zen = atmZenith * (0.85 + 0.15 * (1.0 + mu * mu)) + atmSunCol * atmMie.w * 0.04 * atmHG(mu, 0.6);
+  zen *= atmAir;
   zen *= 1.0 - 0.22 * smoothstep(0.25, 0.95, y);                       // deeper towards the zenith (less air, less scattering)
   vec3 hz = atmHaze(rd);
   // low sun: the red only survives along the long horizon paths; higher up the scattered light turns blue again
@@ -161,22 +239,7 @@ float atmWxSun(float y) {
 // fair-weather cumulus: 2D coverage field (~0.2..0.8; a cloud stands where it exceeds atmCuThr()). Shared by the volumetric
 // clouds (graphics.js VOL_FS), their shadow on the ground (below) and the CPU twin cuCovAt(). Only atmNoise: the terrain
 // shader has no free texture unit. Drifts with a light westerly (atmCirrus.z = time).
-float atmCuCov(vec2 xz, float lod) {
-  vec2 q = (xz + atmCirrus.z * vec2(4.5, -1.5)) * (1.0 / 21000.0);
-  q = vec2(q.x * 0.891 - q.y * 0.454, q.x * 0.454 + q.y * 0.891);                    // off the axes of the noise lattice
-  vec4 b = textureLod(atmNoise, q * 0.19 + vec2(0.61, 0.17), 0.0);                   // regional: cloud streets / clear areas, + warp
-  vec4 a = textureLod(atmNoise, q + (b.ba - 0.5) * 0.06, lod);
-  return dot(a.rgb, vec3(0.42, 0.40, 0.18)) * 0.76 + dot(b.rg, vec2(0.6, 0.4)) * 0.24;
-}
-float atmCuThr() { return mix(0.74, 0.54, clamp(atmCloud.x / 0.42, 0.0, 1.0)); }
-// shadow of the cumulus field at p (1 = lit): the coverage where the sun ray leaves the cloud layer
-float atmCloudShadow(vec3 p) {
-  if (atmCirrus.w <= 0.0) return 1.0;
-  float t = (atmCloud.y + atmCloud.z * 0.25 - p.y) / max(atmSun.y, 0.06);
-  if (t <= 0.0) return 1.0;
-  float e = atmCuCov(p.xz + atmSun.xz * t, 0.0) - atmCuThr();
-  return 1.0 - atmCirrus.w * smoothstep(0.04, 0.12, e);
-}
+${CU2 ? CU2_GLSL : CU1_GLSL}
 // direct-sun visibility at world position p from the terrain shadow map (1 = lit), without / with the cloud shadows
 float atmSunVisNC(vec3 p) {
   float S = texture2D(atmShadowTex, p.xz * atmShadowXf.xy + atmShadowXf.zw).r;
@@ -284,6 +347,12 @@ vec3 atmApply(vec3 col, vec3 camPos, vec3 off) {
     gl_FragColor.rgb = atmApply( gl_FragColor.rgb, cameraPosition, atmOff ); }
 #endif`;
 }
+// the sky light on built-in materials is the hemisphere light (same model as the terrain); the env map's diffuse part came on top of
+// it and lifted every facade and roof by another ~0.35: off, only its reflections stay (one texture read less per pixel)
+// (the warm light of the horizon on walls facing a low sun is kept as a small analytic term: atmFogSea.w)
+if (LOOK) THREE.ShaderChunk.lights_fragment_maps = THREE.ShaderChunk.lights_fragment_maps.replace('#if defined( USE_ENVMAP ) && defined( STANDARD )', `#if defined( ATM_U ) && defined( STANDARD ) && defined( USE_FOG )
+    if ( atmFogSea.w > 0.0 ) irradiance += atmHorSun * ( PI * atmFogSea.w * ( 0.2 + 0.8 * max( dot( inverseTransformDirection( geometryNormal, viewMatrix ).xz, normalize( atmSun.xz + 1e-5 ) ), 0.0 ) ) );
+  #elif defined( USE_ENVMAP ) && defined( STANDARD )`);
 // Inject the shared uniforms into every program that uses the fog chunks. Materials that bring their own
 // onBeforeCompile are wrapped later by wrapForeignMaterials() (until then they use the static fallback constants).
 function atmInject(shader) {
@@ -351,17 +420,20 @@ export function noiseChan(u, v, c) {
 export const cpuFbm = (u, v) => noiseAt(u, v) * 0.72 + noiseAt(u * 3.17 + 0.37, v * 3.17 + 0.71) * 0.28;
 // CPU twins of atmCuCov / atmCuThr (cumulus coverage field: sun-glare occlusion in graphics.js)
 export function cuCovAt(x, z) {
-  const t = ATM_UNIFORMS.atmCirrus.value.z, qx = (x + t * 4.5) / 21000, qz = (z - t * 1.5) / 21000;
+  const t = ATM_UNIFORMS.atmCirrus.value.z, qx = (x + t * 4.5) / 21000, qz = (z - t * 1.5) / 21000, W = CU2 ? 0.04 : 0.06;
   const u = qx * 0.891 - qz * 0.454, v = qx * 0.454 + qz * 0.891, bu = u * 0.19 + 0.61, bv = v * 0.19 + 0.17;
-  const au = u + (noiseChan(bu, bv, 2) - 0.5) * 0.06, av = v + (noiseChan(bu, bv, 3) - 0.5) * 0.06;
-  return (noiseChan(au, av, 0) * 0.42 + noiseChan(au, av, 1) * 0.40 + noiseChan(au, av, 2) * 0.18) * 0.76
-    + (noiseChan(bu, bv, 0) * 0.6 + noiseChan(bu, bv, 1) * 0.4) * 0.24;
+  const au = u + (noiseChan(bu, bv, 2) - 0.5) * W, av = v + (noiseChan(bu, bv, 3) - 0.5) * W, n = c => noiseChan(au, av, c), r = noiseChan(bu, bv, 0) * 0.6 + noiseChan(bu, bv, 1) * 0.4;
+  return CU2 ? (n(0) * 0.36 + n(1) * 0.34 + n(2) * 0.20 + n(3) * 0.10) * 0.70 + r * 0.30 : (n(0) * 0.42 + n(1) * 0.40 + n(2) * 0.18) * 0.76 + r * 0.24;
 }
-export const cuThr = () => 0.74 - 0.20 * Math.max(0, Math.min(1, ATM_UNIFORMS.atmCloud.value.x / 0.42));
+export function cuMix() {   // [share of the volumetric clouds, storm deck 0..1]
+  const x = ATM_UNIFORMS.atmCloud.value.x, w = ATM_UNIFORMS.atmWx.value.w, t = Math.max(0, Math.min(1, (x - 0.65) / 0.25)), s = CU2 ? 1 - t * t * (3 - 2 * t) : 0;
+  return [Math.max(0, Math.min(1, x / 0.42)) * (1 - w * (1 - s)), s * w];
+}
+export const cuThr = () => (CU2 ? 0.79 : 0.74) - (CU2 ? 0.165 : 0.20) * Math.max(0, Math.min(1, ATM_UNIFORMS.atmCloud.value.x / 0.42)) - 0.115 * cuMix()[1];
 // cumulus ground shadows: graphics.js switches them on when the volumetric clouds are drawn (the sprite fallback has none)
 export const cloudShadow = { on: false, strength: 0.82 };
 
-// The dome sits on the far plane (gl_Position.z = w -> depth 1.0, any radius, never far-clipped) and is depth-TESTED but
+// The dome sits on the far plane (main.js tj_far_vertex: z = w -> depth 1.0, reversed depth 0.0, any radius, never far-clipped) and is depth-TESTED but
 // writes no depth: drawn after the opaque geometry (renderOrder SKY_ORDER), early-z skips every sky pixel behind terrain /
 // buildings. It has no logdepthbuf chunks: its depth is exactly 1.0, the log-depth geometry writes gl_FragDepth < 1 and the
 // cleared buffer holds 1.0, so LessEqual passes exactly where nothing opaque was drawn. (Still fine drawn first: hangar.js.)
@@ -371,7 +443,7 @@ export function makeSkyMaterial(disc = 1, clouds = true) {
     side: THREE.BackSide, depthWrite: false, depthTest: true, fog: false,
     defines: { ATM_U: '' },
     uniforms: { disc: { value: disc }, deck: { value: clouds ? 1 : 0 }, wxFog: { value: disc }, ...ATM_UNIFORMS },
-    vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position.z = gl_Position.w; }`,
+    vertexShader: `varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); \n#include <tj_far_vertex>\n }`,
     fragmentShader: `uniform float disc, deck, wxFog; varying vec3 vP;
       ${ATMOS_GLSL}
       void main(){
@@ -559,14 +631,14 @@ const greyOf = (c, g, k = 1) => {
   return [c[0] + (l * 0.97 - c[0]) * g, c[1] + (l - c[1]) * g, c[2] + (l * 1.04 - c[2]) * g];
 };
 function wxModify(p) {
-  const W = WX, e = { ...p }, g = W.grey;
+  const W = WX, e = { ...p }, g = W.grey, k = p.greyK ?? 1;   // greyK: an overcast sky is brighter than the clear one (LOOK presets)
   e.sunI = p.sunI * W.sunMul;
   e.zenith = greyOf(p.zenith.map((v, i) => v * W.zenTint[i]), g, 1.6);
-  e.horSun = greyOf(p.horSun, g); e.horAnti = greyOf(p.horAnti, g); e.belt = p.belt.map(v => v * (1 - g));
+  e.horSun = greyOf(p.horSun, g, k); e.horAnti = greyOf(p.horAnti, g, k); e.belt = p.belt.map(v => v * (1 - g));
   e.hiSun = greyOf(p.hiSun, g);
-  e.beta = p.beta.map(v => v * W.betaMul); e.scale = p.scale * W.scaleMul;
+  e.hemi = p.hemi * (1 + (k - 1) * 0.6 * g); e.beta = p.beta.map(v => v * W.betaMul * (1 + (k - 1) * g)); e.scale = p.scale * W.scaleMul;
   e.mie = [p.mie[0] * (1 - 0.6 * g), p.mie[1], p.mie[2] * (1 - g), p.mie[3]];
-  e.ambSky = greyOf(p.ambSky, g * 0.7).map(v => v * W.ambMul + W.flash * 1.6);
+  e.ambSky = greyOf(p.ambSky, g * 0.7).map(v => v * W.ambMul * (1 + (k - 1) * g) + W.flash * 1.6);
   e.ambGround = p.ambGround.map(v => v * W.ambMul + W.flash * 0.5);
   e.alpen = p.alpen.map(v => v * W.sunMul);
   e.cloud = p.cloud.map((v, i) => v + (W.cloud[i] - v) * W.cloudW);
@@ -594,8 +666,8 @@ function applyPreset(p0) {
   // near the horizon (the shadows of clouds 50+ km away would land here)
   U.atmCirrus.value.w = cloudShadow.on ? cloudShadow.strength * (1 - Math.min(1, p.cloud[4] ?? 0)) * Math.max(0, Math.min(1, p.cloud[0] / 0.1))
     * Math.max(0, Math.min(1, (SUN_DIR.y - 0.035) / 0.09)) : 0;
-  U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, (p.ray ?? 0) * (1 - 0.5 * WX.grey), 0);
-  U.atmFogSea.value.set(WX.fogTop, WX.fog, WX.fogLow, 0);
+  U.atmShape.value.set(p.glow ?? 1, p.band ?? 1, (p.ray ?? 0) * (1 - 0.5 * WX.grey), U.atmShape.value.w);
+  U.atmFogSea.value.set(WX.fogTop, WX.fog, WX.fogLow, (p.side ?? 0) * (1 - WX.grey));
   U.atmDeck.value.set(WX.deckBase, WX.deckTop, WX.deckFog, WX.deckSun);
   U.atmWx.value.set(WX.snowLine, WX.snow, WX.flash, p.cloud[4] ?? 0);
   timeOfDay.name = p.name; timeOfDay.nightFactor = p.night; timeOfDay.exposure = p.exposure; timeOfDay.envIntensity = p.env;
@@ -635,7 +707,7 @@ function updateLights() {
   sunLight.target.position.copy(cam.position);
   hemi.color.setRGB(p.ambSky[0], p.ambSky[1], p.ambSky[2]).multiplyScalar(1 / Math.max(p.ambSky[2], 1e-3));
   hemi.groundColor.setRGB(p.ambGround[0], p.ambGround[1], p.ambGround[2]).multiplyScalar(1 / Math.max(p.ambSky[2], 1e-3));
-  hemi.intensity = Math.PI * p.ambSky[2] * 1.4;
+  hemi.intensity = Math.PI * p.ambSky[2] * (p.hemi ?? 1.4);
 }
 const _ld = new THREE.Vector3();
 
@@ -651,6 +723,7 @@ export function updateSky() {
   }
   shadowUpdate(blend >= 1);
   ATM_UNIFORMS.atmCirrus.value.z += dt;
+  if (LOOK) ATM_UNIFORMS.atmShape.value.w = Math.exp(-Math.max(0, cam.position.y - 600) / 9000);
   sky.position.copy(cam.position);
   updateLights();
   if ((scanT -= dt) <= 0) { scanT = 1; wrapForeignMaterials(ctx.scene); }

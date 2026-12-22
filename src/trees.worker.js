@@ -30,7 +30,7 @@ export function createCore(post) {
   // canopy (meadow, path, water, roof) are dropped. Fetched + decoded here on demand (LRU of PT_MAX tiles).
   let photoBase = null, ptx0 = 0, pty0 = 0, coreJ = Infinity;
   const ptiles = new Map(), PT_MAX = 10;
-  let useT = 0;
+  let useT = 0, KP = KEEP_P, K2 = 0.9, leaf = false;   // leaf: colours by the rule of canopy.js leafAlbedo
   let bld = null;            // { pts Float64Array, off Int32Array (n+1), box Float64Array 4n, grid Map }
   const bldR = new Map();    // Bavarian building tiles: key -> { pts, ro (ring starts), bo (first ring per building), box, grid, x0, z0, x1, z1 }
   let city = null;           // { x, z, r }: urban trees from the photo canopy within r of the centre (Bavarian rows)
@@ -139,11 +139,11 @@ export function createCore(post) {
   // a candidate is included iff r < keep(max(0, |tree - C| - HY)) (keep2 for slot 1). trees.js re-requests a tile before
   // the camera gets HY away from C, so every tree the shader can show is included. Already included candidates are
   // only re-sent when the tile is rebuilt (replace: many of them no longer needed, or forced).
-  const keepF = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, KEEP_P)) * Math.min(1, Math.max(0, (R - d) / 500));
-  const keep2F = (d, D0) => Math.min(1, Math.max(0, (D0 * 0.9 - d) / 200));
+  const keepF = (d, D0, R) => (d < D0 ? 1 : Math.pow(D0 / d, KP)) * Math.min(1, Math.max(0, (R - d) / 500));
+  const keep2F = (d, D0) => Math.min(1, Math.max(0, (D0 * K2 - d) / 200));
   let kupKey = '', KUP = null;
   function keepUpper(D0, R) {   // keep() at integer distances (keep decreases with d -> upper bound for [d, d+1))
-    const key = D0 + '/' + R;
+    const key = D0 + '/' + R + '/' + KP;
     if (key !== kupKey) { kupKey = key; KUP = new Float64Array(Math.ceil(R) + 2); for (let i = 0; i < KUP.length; i++) KUP[i] = keepF(i, D0, R); }
     return KUP;
   }
@@ -157,6 +157,7 @@ export function createCore(post) {
   const NC = TP * TP * 2;
   const PSX = new Float64Array(6);
   const TONE = [[1.08, 1.08, 0.86], [0.88, 0.93, 0.95], [1.04, 1.04, 1.1], [1.0, 1.0, 1.0], [0.92, 0.97, 1.08]];
+  const LEAF_C = [0.026, 0.044, 0.02], LEAF_B = [0.044, 0.068, 0.018], TONEC = [[1.05, 1.02, 0.9], [0.92, 0.98, 1.02], [1.0, 1.0, 0.95], [1.55, 1.4, 0.9]];   // spruce / broadleaf; TONEC[3]: larch
   const ptKey = (i, j) => Math.floor(j / 768) * 64 + Math.floor(i / 768);
   function photoOf(i, j) {   // decoded photo of the z12 tile holding forest pixel (i, j), or null
     const e = ptiles.get(ptKey(i, j)); if (!e || !e.px) return null;
@@ -186,6 +187,7 @@ export function createCore(post) {
     return e.p;
   }
   const canPhoto = () => photoBase && typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap !== 'undefined';
+  const isF = (i, j) => { const k = j * FW + i; return i >= 0 && j >= 0 && i < FW && j < FH && (FM[k >> 3] >> (k & 7)) & 1; };
   function evalTile(m, cfg, out) {
     const { key, ti, tj, cx, cy, cz } = m, { R, D0, HY } = cfg;
     const i0 = ti * TP, j0 = tj * TP, i1 = Math.min(FW, i0 + TP), j1 = Math.min(FH, j0 + TP);
@@ -212,7 +214,7 @@ export function createCore(post) {
     const PT = photoOf(i0, j0), PTW = PT ? PT.w : 0, PTH = PT ? PT.h : 0, PI0 = PT ? Math.floor(i0 / 768) * 768 : 0, PJ0 = PT ? Math.floor(j0 / 768) * 768 : 0;
     const PS = PT ? PTW / 768 : 1;
     const UT = PT && urbanTile(i0, j0, i1, j1);
-    const KU = keepUpper(D0, R), KN = KU.length - 1, D2 = D0 * 0.9, Rr = R + HY;
+    const KU = keepUpper(D0, R), KN = KU.length - 1, D2 = D0 * K2, Rr = R + HY;
     ensure(NC);
     tmp[0].n = tmp[1].n = 0;
     for (let j = j0; j < j1; j++) {
@@ -228,10 +230,12 @@ export function createCore(post) {
           urb = true;
         }
         const x0 = (i + 0.5) * PX + X0;
+        // edges and small woods keep their trees ~1.8 x further out: there the silhouette shows, inside the canopy surface does
+        const ew = leaf && !urb && !(isF(i - 3, j) && isF(i + 3, j) && isF(i, j - 3) && isF(i, j + 3)) ? 0.3 : 1;
         for (let slot = 0; slot < (urb ? 1 : 2); slot++) {
           const cid = ((j - j0) * TP + (i - i0)) * 2 + slot, was = inc[cid];
           if (was && !replace) continue;
-          const r = hash2(i, j, 11 + slot * 7);
+          const r = hash2(i, j, 11 + slot * 7) * (slot ? 1 : ew);
           const x = x0 + (hash2(i, j, 3 + slot * 5) - 0.5) * PX * 0.95, z = z0 + (hash2(i, j, 5 + slot * 3) - 0.5) * PZ * 0.95;
           const ddx = x - cx, ddz = z - cz, dh = Math.sqrt(ddx * ddx + ddz * ddz), dl = dh - HY;
           if (dl > 0 && (slot ? dl >= D2 : (dl >= R || r >= KU[Math.min(KN, dl | 0)]))) continue;   // cheap reject (horizontal <= 3D)
@@ -274,6 +278,11 @@ export function createCore(post) {
           // broadleaf, and a dark blue-green photo pixel hints at spruce / pine
           let conP = urb ? 0.06 : bav ? Math.min(0.97, Math.max(0.2, 0.22 + (y - 600) / 500 + sl * 0.25)) : Math.min(0.97, Math.max(0.35, 0.5 + (y - 650) / 600 + sl * 0.25));
           if (bav && ps) conP = Math.min(0.97, conP + 0.4 * Math.min(1, Math.max(0, (0.25 - (0.3 * ps[0] + 0.59 * ps[1] + 0.11 * ps[2])) / 0.1)) * Math.min(1, Math.max(0, (ps[2] - ps[0] + 0.01) / 0.04)));
+          if (leaf && !urb) {   // species grow in groups (~70-150 m), not salted tree by tree
+            const u = x / 95, v = z / 95, a = Math.floor(u), b = Math.floor(v), fu = u - a, fv = v - b, su = fu * fu * (3 - 2 * fu), sv = fv * fv * (3 - 2 * fv);
+            const q = (hash2(a, b, 77) * (1 - su) + hash2(a + 1, b, 77) * su) * (1 - sv) + (hash2(a, b + 1, 77) * (1 - su) + hash2(a + 1, b + 1, 77) * su) * sv;
+            conP = Math.min(0.99, Math.max(0.04, conP + (q - 0.5) * 2.6 * Math.min(1, 4 * conP * (1 - conP) + 0.15)));
+          }
           const kind = hash2(i, j, 21 + slot) < conP ? 0 : 1;
           const tl = 1 - 0.55 * Math.min(1, Math.max(0, (y - 1450) / 450));   // smaller towards the tree line
           const hh = hash2(i, j, 31 + slot), hw = hash2(i, j, 41);
@@ -286,7 +295,14 @@ export function createCore(post) {
           const v = hash2(i, j, 51 + slot);
           let c0, c1, c2;
           if (kind) { c0 = 0.032 + 0.02 * v; c1 = 0.05 + 0.02 * v; c2 = 0.014; } else { c0 = 0.014 + 0.008 * v; c1 = 0.03 + 0.01 * v; c2 = 0.018 + 0.006 * v; }
-          if (ps) {
+          if (ps && leaf) {   // = leafAlbedo (canopy.js), + species tone and +-15 % per tree
+            const l = 0.2126 * ps[3] + 0.7152 * ps[4] + 0.0722 * ps[5], q = Math.min(0.15, Math.max(0.036, l * 2.3)) / Math.max(l, 1e-4), S = kind ? LEAF_B : LEAF_C;
+            c0 = 0.38 * S[0] + 0.62 * Math.max(0, l + (ps[3] - l) * 1.15) * q * 1.1; c1 = 0.38 * S[1] + 0.62 * Math.max(0, l + (ps[4] - l) * 1.15) * q * 1.05; c2 = 0.38 * S[2] + 0.62 * Math.max(0, l + (ps[5] - l) * 1.15) * q * 0.72;
+            c1 = Math.max(c1, Math.max(c0, c2) * 1.08);
+            const sv = hash2(i, j, 71 + slot), br = 0.82 + 0.36 * hash2(i, j, 81 + slot);
+            const T = kind ? (sv < 0.35 ? TONE[0] : sv < 0.75 ? TONE[1] : sv < 0.9 ? TONE[2] : TONE[3]) : TONEC[sv < 0.04 + 0.2 * Math.min(1, Math.max(0, (y - 900) / 700)) ? 3 : sv * 3 | 0];
+            c0 *= T[0] * br; c1 *= T[1] * br; c2 *= T[2] * br;
+          } else if (ps) {
             // crown colour from the photo canopy (the photo is the terrain albedo; a crown is a little brighter than the
             // canopy average it makes with its own shade), kept in a plausible foliage range, + the species tone
             // (photo canopy ~ albedo x its mean shading ~0.6 of the flat-ground light), saturation x 1.15
@@ -460,7 +476,7 @@ export function createCore(post) {
       case 'init':
         ({ FM, FW, FH, hts, W, H, cell, WM, DM, rw, photo, photoW, photoH } = m); X0 = m.X0 ?? -WM / 2; Z0 = m.Z0 ?? -DM / 2;
         photoBase = m.photoBase || null; ptx0 = m.ptx0 || 0; pty0 = m.pty0 || 0; coreJ = m.coreJ ?? Infinity; city = m.city || null;
-        PX = WM / FW; PZ = DM / FH;
+        PX = WM / FW; PZ = DM / FH; leaf = !!m.leaf;
         S2L = new Float64Array(256); for (let c = 0; c < 256; c++) S2L[c] = s2l(c);
         era = m.era || 0;
         post(meta());
@@ -469,7 +485,7 @@ export function createCore(post) {
       case 'bldR': setRegion(m); break;
       case 'bldRdrop': bldR.delete(m.key); break;
       case 'dmg': setDamage(m); break;
-      case 'gen': return gen(m);
+      case 'gen': KP = m.KP ?? KP; K2 = m.K2 ?? K2; return gen(m);
       case 'drop': tiles.delete(m.key); break;
       case 'buf': if (pool.length < 6) pool.push(m.buf); break;
       case 'reset': tiles.clear(); era = m.era; break;

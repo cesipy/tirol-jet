@@ -60,6 +60,7 @@ const toRw = (x, z) => { const rx = x - R.a.x, rz = z - R.a.z; return [rx * dir.
 const smooth = (a, b, x) => { const t = Math.max(0, Math.min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 // ------------------------------------------------------------------------------------------------ textures
+const PAVE_OLD = /[?&]pave=0/.test(location.search);   // the look before, to compare
 function makeAsphalt(N = 1024) {
   const c = document.createElement('canvas'); c.width = c.height = N;
   const g = c.getContext('2d'), img = g.createImageData(N, N), d = img.data;
@@ -91,7 +92,7 @@ function makeAsphalt(N = 1024) {
     g.strokeStyle = 'rgba(15,15,15,0.14)'; g.lineWidth = 1.5; g.strokeRect(x, y, w, h);
   }
   g.lineCap = 'round';
-  for (let k = 0; k < 7; k++) {
+  for (let k = 0; k < (PAVE_OLD ? 7 : 2); k++) {   // (joints and seals come from the shader)
     let x = 60 + rnd() * (N - 120), y = 60 + rnd() * (N - 120), a = rnd() * Math.PI * 2;
     g.strokeStyle = 'rgba(12,12,12,0.3)'; g.lineWidth = 1.5 + rnd() * 1.5; g.beginPath(); g.moveTo(x, y);
     for (let s = 0; s < 22; s++) {
@@ -137,6 +138,7 @@ uniform vec2 uCl;
 varying vec4 vMk;
 float aCov(float x, float a, float b, float w) { return clamp((min(x + 0.5 * w, b) - max(x - 0.5 * w, a)) / w, 0.0, 1.0); }
 float aStrF(float x, float P, float D) { float k = floor(x / P); return k * D + min(x - k * P, D); }
+float aH(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
 float aStr(float x, float P, float D, float w) { return (aStrF(x + 0.5 * w, P, D) - aStrF(x - 0.5 * w, P, D)) / w; }
 `;
 const PAVE_MAIN = /* glsl */`
@@ -145,6 +147,7 @@ float apRough = 0.9;
   vec2 rw = vMapUv * ${TEX_M.toFixed(1)};
   float nMid = dot(texture2D(uNoiseA, rw / 61.0), vec4(0.5, 0.25, 0.15, 0.1));
   float nLo = dot(texture2D(uNoiseA, rw / 347.0 + 0.31), vec4(0.5, 0.25, 0.15, 0.1));
+  float nFin = dot(texture2D(uNoiseA, rw / 5.3 + 0.13), vec4(0.1, 0.2, 0.3, 0.4));
   vec2 q = vMk.xy;
   vec2 fw = max(fwidth(q), vec2(1e-3));
   float kind = vMk.z;
@@ -160,8 +163,27 @@ float apRough = 0.9;
     float s = q.x, at = abs(q.y), d = dd;
     float inRw = aCov(s, 0.0, uLen, fw.x);
     col *= mix(1.0, 1.25, aCov(at, 22.5, 30.5, fw.y));                          // weathered shoulders
+    #ifdef PAVE_OLD
     rubber = smoothstep(11.0, 3.5, at) * smoothstep(80.0, 260.0, d) * (1.0 - smoothstep(600.0, 1050.0, d)) * (0.45 + 0.55 * nMid) * inRw;
     col *= (1.0 - 0.62 * rubber) * (1.0 - 0.1 * smoothstep(9.0, 2.0, at) * inRw);
+    #else
+    // paver lanes (3.75 m) laid in sections, each with its own tone; bitumen along the joints, day joints across
+    float wob = (nFin - 0.5) * 0.25, ly = q.y + 30.0 + wob * 0.4, lane = floor(ly / 3.75), sec = floor((s + lane * 37.0) / 190.0);
+    float lf = 1.0 - smoothstep(0.4, 2.5, fw.y);
+    col *= 1.0 + (aH(vec2(lane, sec)) - 0.5) * 0.22 * lf;
+    float seal = aStr(ly + 0.05, 3.75, 0.1, fw.y) * (0.45 + 0.55 * step(0.35, aH(vec2(lane, sec + 9.0)))) + aStr(s + lane * 37.0 + wob, 190.0, 0.12, fw.x);
+    // repairs: darker rectangles with a sealed rim
+    vec2 pc = vec2(floor(s / 17.0), lane); float ph = aH(pc + 3.7);
+    if (ph > 0.945) { vec2 pq = vec2(s - pc.x * 17.0, ly - lane * 3.75); float x1 = 5.0 + 11.0 * aH(pc), y1 = 1.4 + 2.2 * aH(pc + 1.3);
+      float ins = aCov(pq.x, 1.0, x1, fw.x) * aCov(pq.y, 0.1, y1, fw.y), core = aCov(pq.x, 1.08, x1 - 0.08, fw.x) * aCov(pq.y, 0.18, y1 - 0.08, fw.y); col *= 1.0 - ins * (ph > 0.972 ? 0.3 : -0.14); seal += ins - core; }
+    seal = clamp(seal, 0.0, 1.0); col *= 1.0 - 0.5 * seal;
+    // rubber: hundreds of single strokes, 20-90 m long, on the wheel tracks of the touchdown zones; darkest at 250-500 m
+    vec4 st1 = texture2D(uNoiseA, vec2(s / 900.0, q.y / 11.0)), st2 = texture2D(uNoiseA, vec2(s / 2100.0 + 0.4, q.y / 23.0 + 0.3));
+    float tdz = smoothstep(60.0, 300.0, d) * (1.0 - smoothstep(520.0, 1100.0, d)), trk = exp(-pow((at - 3.6) / 2.4, 2.0)) + 0.45 * exp(-pow(at / 1.2, 2.0));
+    float strk = smoothstep(0.42, 0.72, dot(st1, vec4(0.1, 0.2, 0.3, 0.4))) , wide = smoothstep(0.4, 0.75, st2.a * 0.6 + st2.b * 0.4);
+    rubber = clamp(tdz * trk * (0.42 + 0.5 * strk + 0.35 * wide * (nMid + 0.3)) + tdz * strk * wide * 0.55 * smoothstep(13.0, 6.0, at), 0.0, 1.0) * inRw;
+    col *= (1.0 - 0.72 * rubber) * (1.0 - 0.13 * exp(-pow((at - 3.6) / 2.6, 2.0)) * inRw);
+    #endif
     white += aCov(at, 21.6, 22.5, fw.y) * inRw;                                   // edge lines 0.9 m
     white += aCov(d, 6.0, 36.0, fw.x) * aStr(at - 1.8, 3.4, 1.7, fw.y) * aCov(at, 1.8, 22.2, fw.y);   // 12 piano keys
     white += glyph * aCov(d, 47.5, 57.5, fw.x) * aCov(tt, -5.0, 5.0, fw.y);      // designator
@@ -171,7 +193,12 @@ float apRough = 0.9;
     white += tz * aCov(at, 10.0, 19.9, fw.y) * aCov(d, 150.0, 172.5, fw.x);
     white += tz * aCov(at, 10.0, 16.6, fw.y) * (aCov(d, 450.0, 472.5, fw.x) + aCov(d, 600.0, 622.5, fw.x));
     white += tz * aCov(at, 10.0, 13.3, fw.y) * (aCov(d, 750.0, 772.5, fw.x) + aCov(d, 900.0, 922.5, fw.x));
+    #ifdef PAVE_OLD
     apRough = mix(0.92, 0.6, rubber);
+    #else
+    if (at > 29.0 && fw.y < 0.6 && at > 29.9 - 0.75 * nFin) discard;            // grass grows into the edge
+    apRough = mix(0.84 + (nFin - 0.5) * 0.12, 0.52, max(rubber, seal * 0.8));
+    #endif
   } else if (kind < 1.5) {                            // ---- taxiway (s - s_hold, t), w = half width
     float s = q.x;
     col *= mix(1.0, 1.15, smoothstep(vMk.w - 2.5, vMk.w - 0.5, abs(q.y)));
@@ -180,9 +207,17 @@ float apRough = 0.9;
     yellow += span * (aCov(s, 0.3, 0.6, fw.x) + aCov(s, 0.9, 1.2, fw.x));                                        // solid
     yellow += span * (aCov(s, -0.9, -0.6, fw.x) + aCov(s, -0.3, 0.0, fw.x)) * aStr(q.y + 100.0, 2.0, 1.0, fw.y);  // dashed
     apRough = 0.9;
+    #ifndef PAVE_OLD
+    if (fw.y < 0.6 && abs(q.y) > vMk.w - 0.65 * nFin) discard;
+    { vec4 st = texture2D(uNoiseA, vec2(s / 700.0, q.y / 9.0 + 0.2)); float tr = exp(-pow((abs(q.y) - 2.9) / 0.9, 2.0)) + 0.6 * exp(-q.y * q.y * 3.0);   // tyre tracks
+      col *= 1.0 - tr * (0.1 + 0.28 * smoothstep(0.4, 0.7, st.a * 0.6 + st.b * 0.4)); float sl = aStr(q.y + 0.04 + (nFin - 0.5) * 0.12, 4.5, 0.08, fw.y); col *= 1.0 - 0.42 * sl; apRough = 0.84 - 0.2 * tr; }
+    #endif
   } else {                                            // ---- apron (x, y), w = length (stands) or 0
     float x = q.x, y = q.y;
     col = vec3(0.30, 0.295, 0.28) * mix(1.0, lum / 0.13, 0.3) * (0.88 + 0.24 * nMid);
+    #ifndef PAVE_OLD
+    { vec2 sb = floor(vec2(x, y) / 5.0); col *= 1.0 + (aH(sb) - 0.5) * 0.2 * (1.0 - smoothstep(0.6, 3.0, max(fw.x, fw.y))); }   // each slab its own tone
+    #endif
     float joint = max(aStr(x + 0.04, 5.0, 0.08, fw.x), aStr(y + 0.04, 5.0, 0.08, fw.y));
     col *= 1.0 - 0.3 * joint;
     col *= 1.0 - 0.25 * smoothstep(0.62, 0.8, dot(texture2D(uNoiseA, rw / 23.0 + 0.7), vec4(0.5, 0.25, 0.15, 0.1)));   // oil stains
@@ -195,9 +230,13 @@ float apRough = 0.9;
     }
     apRough = 0.8;
   }
+  #ifdef PAVE_OLD
   float wear = 0.78 + 0.22 * smoothstep(0.3, 0.7, nMid);
+  #else
+  float wear = (0.72 + 0.28 * smoothstep(0.3, 0.7, nMid)) * mix(1.0, 0.7 + 0.3 * smoothstep(0.3, 0.5, nFin) * (0.6 + 0.8 * lum / 0.16), 1.0 - smoothstep(0.03, 0.3, fw.y)) * (1.0 - 0.25 * smoothstep(0.1, 0.02, lum));   // chipped paint
+  #endif
   white = clamp(white, 0.0, 1.0) * wear; yellow = clamp(yellow, 0.0, 1.0) * wear;
-  col = mix(col, vec3(0.62) * (1.0 - 0.55 * rubber), white);
+  col = mix(col, vec3(0.62) * (1.0 - 0.6 * rubber), white);
   col = mix(col, vec3(0.60, 0.40, 0.035), yellow);
   apRough = mix(apRough, 0.6, max(white, yellow));
   float wet = smoothstep(0.6, 0.76, nLo) * 0.7;                                  // wet-look patches
@@ -208,7 +247,7 @@ float apRough = 0.9;
 `;
 function makePaveMaterial(uni) {
   const m = new THREE.MeshStandardMaterial({ map: makeAsphalt(), roughness: 0.9, metalness: 0, envMapIntensity: 0.55 });
-  m.color.setRGB(1.24, 1.04, 0.82);   // warm the asphalt against the blue sky ambient
+  if (PAVE_OLD) m.color.setRGB(1.24, 1.04, 0.82); else m.color.setRGB(1.06, 0.99, 0.9);   // warm the asphalt against the blue sky ambient
   const atm = THREE.Material.prototype.onBeforeCompile;   // sky.js atmosphere injection (fog chunks -> aerial perspective)
   m.onBeforeCompile = function (sh, r) {
     atm.call(this, sh, r);
@@ -221,6 +260,7 @@ function makePaveMaterial(uni) {
       .replace('#include <map_fragment>', '#include <map_fragment>\n' + PAVE_MAIN)
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = apRough;');
   };
+  if (PAVE_OLD) m.defines = { ...m.defines, PAVE_OLD: '' };
   m.customProgramCacheKey = () => 'airport-pavement';
   m.userData.atmWrapped = true;
   return m;

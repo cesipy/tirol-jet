@@ -23,6 +23,7 @@
 // All objects are pooled and created in init() (hidden): main.js precompile / perf.warmDraw build their programs at boot.
 import { ctx, THREE } from './ctx.js';
 import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
+import { SMOKE_VS, SMOKE_FS, SMOKE_DEFINES, PREMULT, smokeUniforms } from './smoke.js';
 import { FAEB, shockRadius, shockArrival, whiteout, flashPeak } from './faeb.js';
 
 const V3 = THREE.Vector3;
@@ -68,29 +69,6 @@ function waterAt(x, z, y) {
 // Textures (canvas, built once)
 // =====================================================================
 function canvas(w, h = w) { const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d')]; }
-// 2x2 atlas of billowy puffs: alpha = density, red = "inner light" (brighter where dense lobes bulge towards the viewer)
-function puffAtlas() {
-  const N = 256, H = N / 2, [c, x] = canvas(N);
-  for (let q = 0; q < 4; q++) {
-    const ox = (q & 1) * H, oy = (q >> 1) * H, m = H / 2;
-    x.save(); x.beginPath(); x.rect(ox, oy, H, H); x.clip();
-    for (let i = 0; i < 26; i++) {
-      const a = Math.random() * 6.283, r = Math.pow(Math.random(), 0.7) * H * 0.24, px = ox + m + Math.cos(a) * r, py = oy + m + Math.sin(a) * r;
-      const rr = rnd(0.12, 0.24) * H, l = Math.round(rnd(150, 255));
-      const g = x.createRadialGradient(px - rr * 0.25, py - rr * 0.25, 0, px, py, rr);
-      g.addColorStop(0, `rgba(${l},${l},${l},0.42)`); g.addColorStop(0.6, `rgba(${l - 60},${l - 60},${l - 60},0.22)`); g.addColorStop(1, 'rgba(90,90,90,0)');
-      x.fillStyle = g; x.fillRect(ox, oy, H, H);
-    }
-    // soft round mask (no hard quad edges; transparent border = no atlas bleeding)
-    x.globalCompositeOperation = 'destination-in';
-    const e = x.createRadialGradient(ox + m, oy + m, H * 0.12, ox + m, oy + m, H * 0.47);
-    e.addColorStop(0, 'rgba(0,0,0,1)'); e.addColorStop(1, 'rgba(0,0,0,0)');
-    x.fillStyle = e; x.fillRect(ox, oy, H, H);
-    x.restore();
-  }
-  const t = new THREE.CanvasTexture(c); t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter;
-  return t;
-}
 function glowTex(stops) {
   const [c, x] = canvas(128);
   const g = x.createRadialGradient(64, 64, 0, 64, 64, 64); stops.forEach(([o, s]) => g.addColorStop(o, s));
@@ -119,10 +97,8 @@ function dirtTex() {
 // =====================================================================
 // Puffs: GPU-animated instanced billboards in two ring buffers (fast / slow), one shared program.
 // p(t) = p0 + v0·(1-e^(-k t))/k + wind·wf·t + ½·acc·t²·ŷ ; size s0 -> s1 (ease-out); heat cools white -> orange -> red -> smoke
-// sparks (stretch > 0) are velocity-aligned streaks. Lighting: sun (wrap) + sky / ground ambient on a pseudo-sphere normal.
+// sparks (stretch > 0) are velocity-aligned streaks. Shading (lit billows, glowing creases, wisps with age): smoke.js.
 // =====================================================================
-// Lighting and aerial perspective are evaluated per vertex (4 per puff; corner normals of a pseudo-sphere) and interpolated:
-// the fragment shader is 2 texture taps + a few MADs, so a screen full of smoke stays cheap.
 const ATM_VS = `
 #ifdef USE_FOG
 #define ATM_U
@@ -130,82 +106,31 @@ ${ATMOS_GLSL}
 #endif`;
 const PUFF_VS = /* glsl */`
 attribute vec3 iPos, iVel; attribute vec4 iT, iCol, iPhy, iExt;
-uniform float uTime, uHot; uniform vec3 uWind;
-varying vec2 vUv; varying vec4 vCol; varying float vRot, vSpark; varying vec2 vCell, vCell2;
-varying vec3 vAmb, vSun, vHot, vFogT, vFogS; varying float vHeat;
-#include <common>
-${ATM_VS}
-#include <logdepthbuf_pars_vertex>
+uniform float uTime; uniform vec3 uWind;
+${SMOKE_VS}
 void main() {
   float age = uTime - iT.x, t = age / iT.y;
   if (t < 0.0 || t >= 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
   float k = max(iPhy.x, 0.001), e = exp(-k * age);
   vec3 p = iPos + iVel * ((1.0 - e) / k) + uWind * (iExt.y * age);
   p.y += 0.5 * iPhy.y * age * age;
-  float sz = iT.z + (iT.w - iT.z) * (1.0 - exp(-3.0 * t)) / 0.9502;
-  vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-  vec2 c = position.xy;
-  if (iExt.x > 0.0) {   // spark / dirt streak: stretched along the screen-space velocity
+  float sz = iT.z + (iT.w - iT.z) * (1.0 - exp(-3.0 * t)) / 0.9502, rot = iExt.w * 6.2832 + age * iExt.z, len = 0.0;
+  bool streak = iExt.x > 0.0, spark = streak && iPhy.z > 0.0;
+  vec2 dir = vec2(1.0, 0.0);
+  if (streak) {   // spark / dirt streak: stretched along the screen-space velocity
     vec3 v = iVel * e + uWind * iExt.y; v.y += iPhy.y * age;
-    vec2 d = (mat3(modelViewMatrix) * v).xy; float L = length(d);
-    vec2 dir = L > 1e-3 ? d / L : vec2(1.0, 0.0);
-    mvPosition.xy += dir * c.x * (sz + L * iExt.x) + vec2(-dir.y, dir.x) * c.y * sz;
-    vRot = 0.0; vSpark = 1.0;
-  } else {
-    float r = iExt.w * 6.2832 + age * iExt.z, cr = cos(r), sr = sin(r);
-    mvPosition.xy += vec2(cr * c.x - sr * c.y, sr * c.x + cr * c.y) * sz;
-    vRot = r; vSpark = 0.0;
+    vec2 d = (mat3(viewMatrix) * v).xy; float L = length(d);
+    if (L > 1e-3) dir = d / L;
+    len = max(L * iExt.x, 1e-4); rot = atan(dir.y, dir.x);
   }
-  gl_Position = projectionMatrix * mvPosition;
-  vUv = c;
-  float cool = iPhy.w > 0.0 ? clamp(age / iPhy.w, 0.0, 1.0) : 1.0;
-  vHeat = iPhy.z * pow(1.0 - cool, 1.6);
-  // heat: white-hot -> orange -> deep red (the fragment weights it by density: lit from inside)
-  vec3 hot = mix(vec3(1.0, 0.86, 0.62), vec3(1.0, 0.42, 0.09), clamp(cool * 2.2, 0.0, 1.0));
-  vHot = mix(hot, vec3(0.55, 0.09, 0.015), smoothstep(0.45, 1.0, cool)) * uHot * vHeat;
-  float fin = clamp(age / max(0.05, iT.y * 0.03), 0.0, 1.0);
-  vCol = vec4(iCol.rgb, iCol.a * fin * (1.0 - smoothstep(0.45, 1.0, t)) * mix(1.0, 0.7, t));
-  float s = fract(iExt.w * 7.31);
-  vCell = vec2(step(0.5, s), step(0.25, fract(s * 2.0))) * 0.5;
-  vCell2 = vec2(0.5) - vCell;
-  // corner normal of a pseudo-sphere facing the camera (view space) -> world
-  vec2 nq = c * 1.4;
-  vec3 nw = normalize(vec3(nq * 0.85, 0.35 + sqrt(max(0.0, 1.0 - dot(nq, nq))))) * mat3(viewMatrix);
-#ifdef USE_FOG
-  vec3 wp = (modelMatrix * vec4(p, 1.0)).xyz;
-  vAmb = mix(atmAmbGround * 1.6, atmAmbSky, 0.55 + 0.45 * nw.y);
-  float wrap = clamp(dot(nw, atmSun) * 0.65 + 0.35, 0.0, 1.0) * smoothstep(-0.12, 0.05, atmSun.y + 0.05);
-  vSun = atmSunCol * wrap * mix(0.15, 1.0, atmSunVis(wp));   // terrain shadow (low sun): smoke in a shaded valley stays dark
-  vec3 off = wp - cameraPosition;
-  vFogS = atmApply(vec3(0.0), cameraPosition, off); vFogT = atmApply(vec3(1.0), cameraPosition, off) - vFogS;
-#else
-  vAmb = vec3(0.35); vSun = vec3(clamp(nw.y * 0.65 + 0.35, 0.0, 1.0)); vFogS = vec3(0.0); vFogT = vec3(1.0);
-#endif
-  #include <logdepthbuf_vertex>
+  smokeQuad(viewMatrix * vec4(p, 1.0), position.xy, streak ? sz : sz * 1.12, rot, dir, len);
+  float cool = iPhy.w > 0.0 ? clamp(age / iPhy.w, 0.0, 1.0) : 1.0, fin = clamp(age / max(0.05, iT.y * 0.03), 0.0, 1.0);
+  float near = smoothstep(0.25, 1.1, gl_Position.w / max(sz, 1.0));   // (flying through a puff does not fill the screen)
+  vCol = vec4(iCol.rgb, iCol.a * fin * (1.0 - smoothstep(0.5, 1.0, t)) * mix(1.0, 0.75, t) * near);
+  smokeLight(p, rot, spark ? -1.0 : fract(iExt.w * 7.31), vec3(smoothstep(0.05, 0.95, t) * 0.8, cool, iPhy.z));
 }`;
-const PUFF_FS = /* glsl */`
-uniform sampler2D uTex;
-varying vec2 vUv; varying vec4 vCol; varying float vRot, vSpark; varying vec2 vCell, vCell2;
-varying vec3 vAmb, vSun, vHot, vFogT, vFogS; varying float vHeat;
-#include <logdepthbuf_pars_fragment>
-void main() {
-  #include <logdepthbuf_fragment>
-  float d, inner = 1.0;
-  if (vSpark > 0.5) { d = exp(-dot(vUv, vUv) * 14.0); }
-  else {
-    float cr = cos(vRot), sr = sin(vRot);
-    vec2 ru = vec2(cr * vUv.x - sr * vUv.y, sr * vUv.x + cr * vUv.y);
-    vec4 a = texture2D(uTex, vCell + clamp(ru + 0.5, 0.0, 1.0) * 0.5);
-    vec4 b = texture2D(uTex, vCell2 + clamp(vec2(-ru.y, ru.x) * 0.8 + 0.5, 0.0, 1.0) * 0.5);   // second lobe set: billowing
-    d = smoothstep(0.04, 0.7, a.a * (0.45 + 1.1 * b.a)); inner = a.r;
-  }
-  float al = vCol.a * d;
-  if (al < 0.003) discard;
-  vec3 col = vCol.rgb * (vAmb * (0.7 + 0.6 * inner) + vSun * (0.25 + inner)) + vHot * (0.3 + 0.9 * d * inner);
-  col = col * vFogT + vFogS;
-  gl_FragColor = vec4(col * al, al * (1.0 - 0.75 * clamp(vHeat, 0.0, 1.0)));
-}`;
-let puffMat, puffTex;
+const PUFF_FS = `${SMOKE_FS}\nvoid main() { gl_FragColor = smokeShade(); }`;
+let puffMat;
 const ATTRS = [['iPos', 3], ['iVel', 3], ['iT', 4], ['iCol', 4], ['iPhy', 4], ['iExt', 4]];
 function makePool(cap, order) {
   const geo = new THREE.InstancedBufferGeometry();
@@ -1158,15 +1083,8 @@ function stats() {
 export async function init() {
   group = new THREE.Group(); group.name = 'blast';
   ctx.scene.add(group);
-  puffTex = puffAtlas();
-  puffMat = new THREE.ShaderMaterial({
-    uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uTime: { value: 0 }, uWind: { value: new V3(1, 0, 0.5) }, uTex: { value: null }, uHot: { value: HOT_HDR } }]),
-    vertexShader: PUFF_VS, fragmentShader: PUFF_FS, fog: true, transparent: true, depthWrite: false,
-    blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
-    blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
-  });
-  puffMat.uniforms.uTex.value = puffTex;
-  Object.assign(puffMat.uniforms, ATM_UNIFORMS);   // shared objects (sky.js updates them); no fog chunks -> sky.js does not inject
+  puffMat = new THREE.ShaderMaterial({ ...PREMULT, defines: SMOKE_DEFINES, uniforms: smokeUniforms({}), vertexShader: PUFF_VS, fragmentShader: PUFF_FS });
+  puffMat.uniforms.uWind.value.set(1, 0, 0.5); puffMat.uniforms.uHot.value = HOT_HDR;
   SLOW = makePool(SLOW_CAP, 5); FAST = makePool(FAST_CAP, 6);
   // ground discs
   const discBase = new THREE.ShaderMaterial({

@@ -1,7 +1,7 @@
 // Eurofighter-style canard-delta jet. Faces -Z, up +Y, ~16 m long, origin ≈ centre of gravity.
 // Returns a Group; group.userData holds animated parts (see animateJet).
 // Wheels touch the ground 2.5 m below the origin (FM.gearH in flight.js).
-import { THREE } from './ctx.js';
+import { ctx, THREE } from './ctx.js';
 
 const C_TOP = new THREE.Color(0x6f7880), C_BOT = new THREE.Color(0xaab2b9);   // two-tone air-superiority grey
 
@@ -111,7 +111,7 @@ export function buildJet() {
   const rudPiv = new THREE.Group(); rudPiv.position.set(0, 1.15, 6.05); g.add(rudPiv);
   const rudder = add(tone(new THREE.BoxGeometry(0.12, 2.0, 0.62).translate(0, 1.0, 0.31)), body, null, rudPiv);
   const flagTex = decalTexture((x, s) => { x.fillStyle = '#c8102e'; x.fillRect(0, 0, s, s); x.fillStyle = '#fff'; x.fillRect(0, s / 3, s, s / 3); });
-  for (const sx of [-1, 1]) add(new THREE.PlaneGeometry(1.1, 0.75), new THREE.MeshStandardMaterial({ map: flagTex, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: -2 }),
+  for (const sx of [-1, 1]) add(new THREE.PlaneGeometry(1.1, 0.75), new THREE.MeshStandardMaterial({ map: flagTex, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: ctx.revZ ? 2 : -2 }),
     m => { m.rotation.y = sx * Math.PI / 2; m.position.set(sx * 0.125, 3.15, 5.9); });
   const abPiv = new THREE.Group(); abPiv.position.set(0, 1.12, -1.1); g.add(abPiv);
   const airbrake = add(tone(new THREE.BoxGeometry(0.75, 0.06, 1.5).translate(0, 0, 0.75)), body, null, abPiv);
@@ -123,7 +123,7 @@ export function buildJet() {
     for (let k = 0; k < 3; k++) { const a = Math.PI / 2 + k * 2 * Math.PI / 3; x.lineTo(s / 2 + Math.cos(a) * r, s / 2 + Math.sin(a) * r); }
     x.fill();
   });
-  const roundMat = new THREE.MeshStandardMaterial({ map: roundTex, transparent: true, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: -2, depthWrite: false });
+  const roundMat = new THREE.MeshStandardMaterial({ map: roundTex, transparent: true, roughness: 0.6, polygonOffset: true, polygonOffsetFactor: ctx.revZ ? 2 : -2, depthWrite: false });
   for (const sx of [-1, 1]) {
     add(new THREE.PlaneGeometry(1.3, 1.3), roundMat, m => { m.rotation.x = -Math.PI / 2; m.rotation.z = Math.PI; m.position.set(sx * 3.7, -0.1, 3.6); });  // top, triangle tip toward tail
     add(new THREE.PlaneGeometry(1.3, 1.3), roundMat, m => { m.rotation.x = Math.PI / 2; m.position.set(sx * 3.7, -0.4, 3.6); });                         // underside

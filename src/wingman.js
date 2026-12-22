@@ -22,6 +22,7 @@
 // missilePk) are exported for tests/unit/wingman.test.mjs.
 import { ctx, THREE } from './ctx.js';
 import { L } from './i18n.js';
+import { smokePoints } from './smoke.js';
 
 const V3 = THREE.Vector3;
 const G = 9.81, N_MAX = 7.5, MIN_AGL = 150;
@@ -346,7 +347,7 @@ function trail(last, p, step, a, c, dt) {
   }
   last.x += dx * n * step / sl; last.y += dy * n * step / sl; last.z += dz * n * step / sl;
 }
-const P_ATTR = ['position', 'aData', 'aCol'];
+const P_ATTR = ['aPos', 'aData', 'aCol'];
 function flushParticles() {
   if (!pGeo) return;
   if (pHi >= pLo) {
@@ -357,11 +358,9 @@ function flushParticles() {
   }
   const live = W.simT < pLast;
   if (!live && pUsed) { pUsed = 0; pHead = 0; }
-  pGeo.setDrawRange(0, pUsed); pPts.visible = live && pUsed > 0;
+  pGeo.instanceCount = pUsed; pPts.visible = live && pUsed > 0;
   pMat.uniforms.uTime.value = W.simT;
-  const r = ctx.renderer;
-  if (r) pMat.uniforms.uPx.value = ctx.camera.projectionMatrix.elements[5] * r.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
-  if (ctx.wind) pMat.uniforms.uWind.value.copy(ctx.wind).multiplyScalar(0.8);
+  const uw = pMat.uniforms.uWind.value; if (ctx.wind) uw.copy(ctx.wind).multiplyScalar(0.8); else uw.set(0, 0, 0); uw.y += 1.2;   // (+ the smoke rises)
 }
 function softTexture() {
   const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d');
@@ -370,51 +369,9 @@ function softTexture() {
   x.fillStyle = g; x.fillRect(0, 0, 64, 64);
   return new THREE.CanvasTexture(c);
 }
-function buildParticles(tex) {
-  pGeo = new THREE.BufferGeometry();
-  const mk = (arr, n) => { const a = new THREE.BufferAttribute(arr, n); a.setUsage(THREE.DynamicDrawUsage); return a; };
-  pGeo.setAttribute('position', mk(pPos, 3)); pGeo.setAttribute('aData', mk(pData, 4)); pGeo.setAttribute('aCol', mk(pCol, 4));
-  pGeo.boundingSphere = new THREE.Sphere(new V3(), 1e7);
-  const uniforms = THREE.UniformsUtils.merge([THREE.UniformsLib.fog, { uTime: { value: 0 }, uPx: { value: 500 }, uWind: { value: new V3() }, uTex: { value: null } }]);
-  uniforms.uTex.value = tex;
-  pMat = new THREE.ShaderMaterial({
-    uniforms, fog: true, transparent: true, depthWrite: false,
-    vertexShader: /* glsl */`
-      attribute vec4 aData; attribute vec4 aCol;
-      uniform float uTime, uPx; uniform vec3 uWind;
-      varying vec4 vCol;
-      #include <common>
-      #include <fog_pars_vertex>
-      #include <logdepthbuf_pars_vertex>
-      void main() {
-        float age = uTime - aData.x, t = age / aData.y;
-        if (t < 0.0 || t >= 1.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; return; }
-        vec3 p = position + uWind * age + vec3(0.0, 1.2 * age, 0.0);
-        vec4 mvPosition = modelViewMatrix * vec4(p, 1.0);
-        gl_Position = projectionMatrix * mvPosition;
-        float sz = aData.z + (aData.w - aData.z) * (1.0 - exp(-4.0 * t));
-        gl_PointSize = min(sz * uPx / max(-mvPosition.z, 0.5), 256.0);
-        vCol = vec4(aCol.rgb, aCol.a * pow(1.0 - t, 1.5));
-        #include <logdepthbuf_vertex>
-        #include <fog_vertex>
-      }`,
-    fragmentShader: /* glsl */`
-      uniform sampler2D uTex;
-      varying vec4 vCol;
-      #include <common>
-      #include <fog_pars_fragment>
-      #include <logdepthbuf_pars_fragment>
-      void main() {
-        #include <logdepthbuf_fragment>
-        float a = vCol.a * texture2D(uTex, gl_PointCoord).a;
-        if (a < 0.004) discard;
-        gl_FragColor = vec4(vCol.rgb, a);
-        #include <tonemapping_fragment>
-        #include <colorspace_fragment>
-        #include <fog_fragment>
-      }`,
-  });
-  pPts = new THREE.Points(pGeo, pMat); pPts.frustumCulled = false; pPts.renderOrder = 5; pPts.visible = false; pPts.name = 'wingman-smoke';
+function buildParticles() {
+  const P = smokePoints({ pos: pPos, vel: new Float32Array(NP * 3), data: pData, col: pCol, misc: new Float32Array(NP * 3) }, { order: 5 });   // smoke.js: lit billows
+  pGeo = P.geo; pMat = P.mat; pPts = P.mesh; pPts.visible = false; pPts.name = 'wingman-smoke';
   root.add(pPts);
 }
 
@@ -679,7 +636,7 @@ export async function init() {
     const flare = new THREE.Sprite(flareMat); flare.visible = false; root.add(flare);
     msls.push({ mesh, flare, pos: new V3(), prev: new V3(), vel: new V3(), off: new V3(), lastEmit: new V3(), on: false, t: 0, sp: 0, tgt: null, willHit: false, passT: 0 });
   }
-  buildParticles(tex);
+  buildParticles();
   ctx.wingman = {
     pos: W.pos, vel: W.vel, callsign: CALLSIGN, hit,
     get alive() { return W.alive; }, get hp() { return Math.max(0, W.hp); }, get state() { return W.state; }, get active() { return W.active; },

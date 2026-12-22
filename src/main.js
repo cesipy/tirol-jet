@@ -31,9 +31,34 @@ renderer.setPixelRatio(quality.pixelRatio);
   wrap('logdepthbuf_vertex', '#ifdef USE_LOGDEPTHBUF\n\tif ( projectionMatrix[ 2 ][ 3 ] == - 1.0 ) gl_Position.z = ( log2( max( 1e-6, 1.0 + gl_Position.w ) ) * logDepthBufFC - 1.0 ) * gl_Position.w;\n#endif');
   wrap('logdepthbuf_pars_fragment', '');
   wrap('logdepthbuf_fragment', '');
+  // Reversed depth (?revz=0 = off): clip space 0..1 (EXT_clip_control: Chrome 122, Safari 17.4, Firefox 159) + a 32-bit float
+  // depth buffer with depth = near / w. The hardware interpolates that exactly (it is linear on the screen), so NO material writes
+  // gl_FragDepth any more: hidden surfaces are rejected before shading, and it is finer than the 24-bit logarithm (6 mm at
+  // 100 km). Every perspective material goes through these chunks. Only perspective renders are reversed (wrapper below): the
+  // shadow cascades and full-screen quads keep the usual -1..1 clip space. Without the extension: logarithmic depth as before.
+  const gl = renderer.getContext(), cc = new URLSearchParams(location.search).get('revz') === '0' ? null : gl.getExtension('EXT_clip_control'), rev = !!cc;
+  // for shaders that read / write the scene depth: tjW(d) = view depth in m (sky 1e6), tjD(w) = its inverse; uLogF = ctx.depthK(camera)
+  SC.tj_depth = rev ? 'uniform float uLogF; float tjW(float d) { return d > 5e-7 ? uLogF / d : 1e6; } float tjD(float w) { return min(uLogF / w, 1.0); }'
+    : 'uniform float uLogF; float tjW(float d) { return d >= 0.99999 ? 1e6 : exp2(d * uLogF) - 1.0; } float tjD(float w) { return clamp(log2(1.0 + w) / uLogF, 0.0, 0.99999); }';
+  SC.tj_far_vertex = rev ? 'gl_Position.z = 0.0;' : 'gl_Position.z = gl_Position.w;';   // on the far plane (sky dome)
+  ctx.revZ = rev; ctx.depthK = cam => rev ? cam.near : Math.log2(cam.far + 1);
+  if (rev) {
+    SC.logdepthbuf_pars_vertex = SC.logdepthbuf_pars_fragment = SC.logdepthbuf_fragment = '';
+    SC.logdepthbuf_vertex = 'if ( projectionMatrix[ 2 ][ 3 ] == - 1.0 ) gl_Position.z = projectionMatrix[ 3 ][ 2 ] / ( projectionMatrix[ 2 ][ 2 ] - 1.0 );';   // = near
+    const D = renderer.state.buffers.depth, setFunc = D.setFunc, render = renderer.render;
+    const FLIP = { [THREE.LessDepth]: THREE.GreaterDepth, [THREE.LessEqualDepth]: THREE.GreaterEqualDepth, [THREE.GreaterDepth]: THREE.LessDepth, [THREE.GreaterEqualDepth]: THREE.LessEqualDepth };
+    let on = false;
+    D.setFunc = f => setFunc(on ? FLIP[f] ?? f : f);
+    const set = v => { on = v; cc.clipControlEXT(cc.LOWER_LEFT_EXT, v ? cc.ZERO_TO_ONE_EXT : cc.NEGATIVE_ONE_TO_ONE_EXT); D.setClear(v ? 0 : 1); };
+    renderer.render = function (s, c) {
+      if (!c.isPerspectiveCamera || on) return render.call(this, s, c);
+      set(true);
+      try { if (!renderer.autoClear) { D.setMask(true); renderer.clearDepth(); } render.call(this, s, c); } finally { set(false); }   // (caller cleared to 1: RenderPass, PMREM)
+    };
+  }
   const vd = new URLSearchParams(location.search).get('vd'), VD_DEFAULT = ['bld'];
   const on = new Set(vd === null ? VD_DEFAULT : vd.split(','));
-  ctx.vdepthOn = cls => on.has(cls);
+  ctx.vdepthOn = cls => !rev && on.has(cls);
 }
 renderer.setSize(innerWidth, innerHeight);
 renderer.domElement.id = 'gl';
@@ -364,6 +389,7 @@ requestAnimationFrame(frame);
   }
   noteBroken();
   await precompile();
+  perf.dropStubs();
   perf.mark('deferred ready');
   perf.holdDynRes(3);   // let the hitches of the deferred builds pass before judging the frame rate
   ctx.deferredReady = true;

@@ -82,7 +82,7 @@ const eMat = new THREE.ShaderMaterial({
 const ePts = new THREE.Points(eGeo, eMat);
 ePts.frustumCulled = false; ePts.visible = false; ePts.name = 'fx-explode';
 const _eSize = new THREE.Vector2(), _eCol = new THREE.Color();
-ePts.onBeforeRender = r => { eUni.uScale.value = r.getPixelRatio() * r.getSize(_eSize).y * 0.5; };   // = PointsMaterial size attenuation
+ePts.onBeforeRender = r => { eUni.uScale.value = r.getPixelRatio() * (ctx.perf?.renderScale ?? 1) * r.getSize(_eSize).y * 0.5; };   // = PointsMaterial size attenuation
 const eColors = new Map();   // hex -> linear rgb (Color.set converts sRGB -> linear, as PointsMaterial.color did)
 let eHead = 0;
 const eClk = { t: 0, until: -1 };   // object fields hold doubles in place (a module-level `let` double is re-boxed on every write)

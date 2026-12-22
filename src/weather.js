@@ -393,7 +393,7 @@ function makeCb() {
     const m = bodyMaterial({ BUMPY: '' }, {}); m.uniforms.uDark.value = anvil ? 0.45 : 0.85; m.uniforms.uExt.value = 500; m.uniforms.uRim.value = anvil ? 1 : 0; m.uniforms.uDisp.value = anvil ? 0 : 0.35; m.uniforms.uSeed.value = i * 0.173; m.uniforms.uBump.value = i * 1.37;
     cbMats.push(m);
     const mesh = new THREE.Mesh(geo, m);
-    mesh.position.set(x, y, z); mesh.scale.set(sx, sy, sz); mesh.frustumCulled = false; mesh.renderOrder = 3;
+    mesh.position.set(x, y, z); mesh.scale.set(sx, sy, sz); mesh.frustumCulled = false; mesh.renderOrder = -5.5;   // before the cumulus composite (-5): the storm deck lies in front
     cbGroup.add(mesh);
   });
   ctx.scene.add(cbGroup);
@@ -562,7 +562,7 @@ export function update(dt, now) {
     precip.visible = a > 0.01;
     if (precip.visible) {
       U.uAmt.value = a; U.uRain.value = rain ? 1 : 0; U.uCam.value.copy(cam); U.uTime.value = now;
-      U.uFall.value = rain ? 8 : 1.3; U.uSize.value = rain ? 0.3 : 0.06; U.uBox.value = rain ? 70 : 90;
+      U.uFall.value = rain ? 8 : 1.3; U.uSize.value = (rain ? 0.3 : 0.06) * (ctx.perf?.renderScale ?? 1); U.uBox.value = rain ? 70 : 90;
       const w = ctx.wind; if (w) U.uWind.value.set(w.x, 0, w.z); else U.uWind.value.set(0, 0, 0);
       const A = ATM_UNIFORMS.atmAmbSky.value, l = (A.x * 0.2126 + A.y * 0.7152 + A.z * 0.0722) * (rain ? 2.4 : 4.5) + flash;
       U.uCol.value.set(l, l, l * 1.03);

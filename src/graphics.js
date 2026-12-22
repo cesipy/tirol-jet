@@ -10,19 +10,25 @@ import { ctx, THREE, DEG } from './ctx.js';
 import { PostPipeline } from './postfx.js';
 import { SHADOW_GLSL, initShadows, updateShadows, renderShadows } from './shadows.js';
 import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
-import { ATMOS_GLSL, ATM_UNIFORMS, SUN_DIR, SUN_COLOR, makeSkyMaterial, cycleTimeOfDay, consumeEnvDirty, timeOfDay, noiseChan, HEIGHT_LO, wxSunFactor, cuCovAt, cuThr, cloudShadow, refreshAtmosphere } from './sky.js';
+import { ATMOS_GLSL, ATM_UNIFORMS, SUN_DIR, SUN_COLOR, makeSkyMaterial, cycleTimeOfDay, consumeEnvDirty, timeOfDay, noiseChan, HEIGHT_LO, wxSunFactor, cuCovAt, cuThr, cloudShadow, refreshAtmosphere, LOOK, CU2, cuMix } from './sky.js';
+import { bakeSkyVis } from './skyvis.js';
+import { CloudMap, CUMULUS_FS, CUMULUS_ACC_FS, cumulusTransmit, makeCloudNoise } from './clouds.js';
+import { GN, GLAYERS, groundLayers, GROUND_PARS, GROUND_PRE, GROUND_MAIN } from './grounddetail.js';
+import { CANOPY, CANOPY_VS, CANOPY_FS, LEAF_GLSL, canopyUniform, canopyMarch, buildForestMap } from './canopy.js';
 
 const Q = new URLSearchParams(location.search);
 
 // ------------------------------------------------------------------------------------------------ terrain material
 const TERRAIN_VS = /* glsl */`
+uniform sampler2D forestMap; uniform vec4 cnp;   // forest canopy (canopy.js)
 uniform vec4 hiXf;   // chunk uv from the whole-map uv: (NCX, cx, NCY, NCY - 1 - cy) - no per-vertex uvHi attribute (memory)
 varying vec2 vUv, vUvHi; varying vec3 vW, vN;
 #include <common>
 #include <logdepthbuf_pars_vertex>
 void main() {
   vUv = uv; vUvHi = vec2(uv.x * hiXf.x - hiXf.y, uv.y * hiXf.z - hiXf.w); vN = normal;
-  vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz;
+  vec4 w = modelMatrix * vec4(position, 1.0);${CANOPY_VS}
+  vW = w.xyz;
   gl_Position = projectionMatrix * viewMatrix * w;
   #include <logdepthbuf_vertex>
 }`;
@@ -32,8 +38,11 @@ void main() {
 // screen derivatives of the world position (dWx, dWy), so they are valid inside the per-pixel class branches.
 const RAYS_ON = new URLSearchParams(location.search).get('rays') !== '0';
 const DETAIL_GLSL = /* glsl */`
-  float sparkle = 0.0;
-  float dfade = (1.0 - smoothstep(150.0, 1500.0, dist)) * detOn;
+  float sparkle = 0.0, gSnow = 0.0, gRock = 0.0, gGrass = 0.0;
+  if (detQ > 0.5 && canC < 0.98) {   // medium and up: material layers (grounddetail.js), not under the forest canopy; low: the block below
+${GROUND_MAIN}
+  }
+  float dfade = (1.0 - smoothstep(150.0, 1500.0, dist)) * detOn * (1.0 - detQ);
   if (dfade > 0.0) {
     vec3 s = sqrt(max(alb, 0.0));                                    // ~ perceptual (sRGB-ish) photo colour
     float mxc = max(s.r, max(s.g, s.b)), mnc = min(s.r, min(s.g, s.b));
@@ -56,48 +65,48 @@ const DETAIL_GLSL = /* glsl */`
       // triplanar rock: zy / xz / xy projections weighted by the (vertex) normal^4; R = height, GB = slope
       vec3 an = nGeo * nGeo; an *= an; an /= an.x + an.y + an.z;
       const float K = 1.0 / 23.0;
-      vec4 tx = textureGrad(detA, vW.zy * K, dWx.zy * K, dWy.zy * K);
-      vec4 ty = textureGrad(detA, vW.xz * K + 0.37, dWx.xz * K, dWy.xz * K);
-      vec4 tz = textureGrad(detA, vW.xy * K + 0.71, dWx.xy * K, dWy.xy * K);
+      vec4 tx = detA(vW.zy * K, dWx.zy * K, dWy.zy * K);
+      vec4 ty = detA(vW.xz * K + 0.37, dWx.xz * K, dWy.xz * K);
+      vec4 tz = detA(vW.xy * K + 0.71, dWx.xy * K, dWy.xy * K);
       vec2 sx = tx.gb * 2.0 - 1.0, sy = ty.gb * 2.0 - 1.0, sz = tz.gb * 2.0 - 1.0;
       pert += wRock * 0.9 * (an.x * vec3(0.0, sx.y, sx.x) + an.y * vec3(sy.x, 0.0, sy.y) + an.z * vec3(sz.x, sz.y, 0.0));
       float h = tx.r * an.x + ty.r * an.y + tz.r * an.z;
       am += wRock * (h - 0.5) * 0.55;
       // scree / pebbles on the flatter parts of the rock class
-      float pb = textureGrad(detA, vW.xz / 3.1, dWx.xz / 3.1, dWy.xz / 3.1).a;
+      float pb = detA(vW.xz / 3.1, dWx.xz / 3.1, dWy.xz / 3.1).a;
       am += wRock * (1.0 - smoothstep(0.3, 0.7, slope)) * (pb - 0.35) * 0.35;
     }
     if (wForest > 0.02) {
       // sub-crown clumps (~2 m): darker gaps, domed clumps that catch the sun
       const float KF = 1.0 / 83.0;
       vec2 p = vW.xz * KF; vec2 gx = dWx.xz * KF, gy = dWy.xz * KF;
-      float dome = textureGrad(detA, p, gx, gy).a;
-      vec2 dn = textureGrad(detB, p, gx, gy).rg * 2.0 - 1.0;
+      float dome = detA(p, gx, gy).a;
+      vec2 dn = detB(p, gx, gy).rg * 2.0 - 1.0;
       am += wForest * (dome - 0.45) * 0.7;
       pert += wForest * 0.55 * vec3(dn.x, 0.0, dn.y);
     }
     if (wGrass > 0.02) {
       // meadow: two rotated scales of fine noise + small tufts
       vec2 p1 = vW.xz / 17.0, p2 = mat2(0.8, 0.6, -0.6, 0.8) * vW.xz / 4.3;
-      float g1 = textureGrad(detB, p1, dWx.xz / 17.0, dWy.xz / 17.0).b;
+      float g1 = detB(p1, dWx.xz / 17.0, dWy.xz / 17.0).b;
       vec2 g2x = mat2(0.8, 0.6, -0.6, 0.8) * dWx.xz / 4.3, g2y = mat2(0.8, 0.6, -0.6, 0.8) * dWy.xz / 4.3;
-      vec4 t2 = textureGrad(detB, p2, g2x, g2y);
+      vec4 t2 = detB(p2, g2x, g2y);
       am += wGrass * ((g1 - 0.5) * 0.22 + (t2.b - 0.5) * 0.16);
       pert += wGrass * 0.18 * vec3(t2.r * 2.0 - 1.0, 0.0, t2.g * 2.0 - 1.0);
     }
     if (wSnow > 0.02) {
       // wind crust + sparkle (view-dependent: two layers parallax-shifted by the view ray)
-      vec4 c = textureGrad(detA, vW.xz / 31.0 + 0.5, dWx.xz / 31.0, dWy.xz / 31.0);
+      vec4 c = detA(vW.xz / 31.0 + 0.5, dWx.xz / 31.0, dWy.xz / 31.0);
       pert += wSnow * 0.25 * vec3(c.g * 2.0 - 1.0, 0.0, c.b * 2.0 - 1.0);
       am += wSnow * (c.r - 0.5) * 0.08;
       const float KS = 1.0 / 61.0;
-      float s1 = textureGrad(detB, vW.xz * KS, dWx.xz * KS, dWy.xz * KS).a;
-      float s2 = textureGrad(detB, (vW.xz + rd.xz * 1.7) * KS * 1.31 + 0.3, dWx.xz * KS * 1.31, dWy.xz * KS * 1.31).a;
+      float s1 = detB(vW.xz * KS, dWx.xz * KS, dWy.xz * KS).a;
+      float s2 = detB((vW.xz + rd.xz * 1.7) * KS * 1.31 + 0.3, dWx.xz * KS * 1.31, dWy.xz * KS * 1.31).a;
       sparkle = wSnow * pow(s1 * s2, 10.0) * 6.0 * (1.0 - smoothstep(40.0, 450.0, dist));
     }
     if (wBare > 0.02) {
       // fields, gravel, built-up: fine grain
-      float g = textureGrad(detB, vW.xz / 7.3 + 0.21, dWx.xz / 7.3, dWy.xz / 7.3).b;
+      float g = detB(vW.xz / 7.3 + 0.21, dWx.xz / 7.3, dWy.xz / 7.3).b;
       am += wBare * (g - 0.5) * 0.12;
     }
     // close to the ground the 30 cm photo is magnified into mush: the procedural fine structure carries the image there
@@ -113,7 +122,7 @@ const DETAIL_GLSL = /* glsl */`
   // its strata then lie roughly horizontal) as albedo + normal. Vegetation and snow (by photo colour) keep out.
   {
     float mSl = 1.0 - nGeo.y;
-    float mf = smoothstep(0.3, 0.55, mSl) * (1.0 - smoothstep(5000.0, 9000.0, dist)) * detOn;
+    float mf = smoothstep(0.3, 0.55, mSl) * (1.0 - smoothstep(5000.0, 9000.0, dist)) * detOn * (1.0 - detQ);
     if (mf > 0.0) {
       vec3 ms = sqrt(max(alb, 0.0));
       float ml = dot(ms, vec3(0.3, 0.59, 0.11)), mg = ms.g - 0.5 * (ms.r + ms.b);
@@ -121,8 +130,8 @@ const DETAIL_GLSL = /* glsl */`
       if (mf > 0.01) {
         vec2 an = nGeo.xz * nGeo.xz; an /= max(an.x + an.y, 1e-4);
         const vec2 KM = vec2(1.0 / 210.0, 1.0 / 95.0);
-        vec4 tx = textureGrad(detA, vW.zy * KM, dWx.zy * KM, dWy.zy * KM);
-        vec4 tz = textureGrad(detA, vW.xy * KM + 0.43, dWx.xy * KM, dWy.xy * KM);
+        vec4 tx = detA(vW.zy * KM, dWx.zy * KM, dWy.zy * KM);
+        vec4 tz = detA(vW.xy * KM + 0.43, dWx.xy * KM, dWy.xy * KM);
         vec2 sx = tx.gb * 2.0 - 1.0, sz = tz.gb * 2.0 - 1.0;
         alb *= 1.0 + (tx.r * an.x + tz.r * an.y - 0.5) * 0.55 * mf;
         n = normalize(n + mf * 0.75 * (an.x * vec3(0.0, sx.y, sx.x) + an.y * vec3(sz.x, sz.y, 0.0)));
@@ -145,8 +154,8 @@ const DETAIL_GLSL = /* glsl */`
 // parts are concatenated in insertion order.
 function terrainFS(ext = {}) {
   return /* glsl */`
-uniform sampler2D map, mapHi, waterMap, detA, detB;
-uniform float hiOn, uTime, detOn;
+uniform sampler2D map, mapHi, waterMap, forestMap;
+uniform float hiOn, uTime, detOn, cnpM; uniform vec4 cnp;   // forestMap / cnp: canopy.js
 uniform vec3 hiGain;
 uniform vec4 uCity;    // Munich ground tone: centre x, z, full-strength radius, fade-out radius (m)
 uniform vec4 hiEdge;   // fade hi-res photo out towards edges whose neighbour has none: left, right, north, south
@@ -156,18 +165,22 @@ varying vec2 vUv, vUvHi; varying vec3 vW, vN;
 #include <logdepthbuf_pars_fragment>
 ${ATMOS_GLSL}
 ${SHADOW_GLSL}
+${CANOPY ? LEAF_GLSL : ''}
+${GROUND_PARS}
 ${ext.pars || ''}
 void main() {
   #include <logdepthbuf_fragment>
   vec3 off = vW - cameraPosition; float dist = length(off); vec3 rd = off / dist;
   vec3 dWx = dFdx(vW), dWy = dFdy(vW);
   vec3 nGeo = normalize(vN), n = nGeo;
+  ${CANOPY ? 'if (cnp.x < 0.5 || dist < cnp.z * 1.5 || dist > cnpM || texture2D(forestMap, vec2(vUv.x, 1.0 - vUv.y)).r < 0.97) {   // (closed canopy brings its own normal)' : '{'}
   ${ext.normal || ''}
+  }
   vec3 extAcc = vec3(0.0); float extRem = 1.0;
   vec2 pXZ = vW.xz; float pBlur = 1.0;
   float skyOcc = 1.0;   // share of the sky the ground sees (extensions: groundmask.js building AO), scales the ambient light
   ${ext.pre || ''}
-  ${ext.cover || ''}
+${GROUND_PRE}  ${ext.cover || ''}
   vec3 alb = vec3(0.0);
   vec2 uvDx = dFdx(vUv), uvDy = dFdy(vUv), hiDx = dFdx(vUvHi), hiDy = dFdy(vUvHi);   // (outside the non-uniform branch)
   if (extRem > 0.002) {
@@ -197,11 +210,13 @@ void main() {
     }
   }
   // soft mid-scale variation (breaks up the blur of the coarse photo; weak where the streamed photo is sharp)
-  float fade = 1.0 - smoothstep(250.0, 2600.0, dist);
+  float fade = (1.0 - smoothstep(250.0, 2600.0, dist)) * smoothstep(900.0, 1400.0, dist + 1400.0 * (1.0 - detQ));   // (near: the material layers do it)
   if (fade > 0.0) {
     float d1 = dot(textureGrad(atmNoise, vW.xz / 61.0, dWx.xz / 61.0, dWy.xz / 61.0), vec4(0.5, 0.25, 0.15, 0.1));
     alb *= 1.0 + (d1 - 0.5) * 0.14 * fade;
   }
+${CANOPY_FS}
+  float canC = ${CANOPY ? 'max(canW, smoothstep(0.5, 0.95, canF))' : '0.0'};   // covered by the forest canopy: no ground detail there
 ${DETAIL_GLSL}
   // fresh snow (weather.js: atmWx.x = snow line, .y = amount): above a noisy snow line, on flat-ish ground; forest
   // (dark / green photo pixels) keeps most of its colour (snow under and on the trees only shows as a light dusting)
@@ -216,26 +231,39 @@ ${DETAIL_GLSL}
     float cover = smoothstep(line - 40.0, line + 140.0, vW.y) * flatS * mix(1.0, 0.3, forest) * atmWx.y;
     alb = mix(alb, vec3(0.78, 0.82, 0.88) * (0.93 + 0.14 * sF), cover);
   }
+  ${LOOK ? 'alb = photoAlbedo(alb);' : ''}
   float l = dot(alb, vec3(0.2126, 0.7152, 0.0722));
   alb = max(mix(vec3(l), alb, 1.06), 0.0);
   // snow and bare rock high up: brighter, cleaner
   float high = smoothstep(1850.0, 2500.0, vW.y);
-  alb = mix(alb, vec3(l) * vec3(1.0, 1.02, 1.05) * 1.3, high * smoothstep(0.22, 0.5, l) * 0.75);
+  ${LOOK ? `// alpine turf between the snow patches: straw brown, not lawn green
+  alb = mix(alb, l * vec3(1.10, 0.99, 0.80), 0.6 * high * smoothstep(0.08, 0.35, (alb.g - alb.b) / (l + 0.01)));` : ''}
+  // (material layers: only snow is brightened, bare rock keeps its grey)
+  float hiG = mix(1.3, mix(0.72, 1.3, gSnow), detQ);
+  alb = mix(alb, vec3(l) * vec3(1.0, 1.02, 1.05) * hiG, high * smoothstep(0.22, 0.5, l) * 0.75);
   // relight: the photo has midday light baked in -> scale by (ambient + direct sun) for the current time of day
   float ndl = dot(n, atmSun);
   float lam = clamp((ndl + atmLight.x) / (1.0 + atmLight.x), 0.0, 1.0);
   float sv = atmSunVis(vW + nGeo * 10.0);
   if (sv > 0.0 && ndl > -atmLight.x) sv *= tjSunShadow(vW, nGeo);   // x cascaded object shadows (shadows.js), only where the sun reaches
-  vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);
+  // waterMap: R = smoothed terrain height (RIDGE_DEF), G = sky visibility of the landscape (skyvis.js: gullies, valley feet),
+  // B = water mask (only without water.js)
+  vec4 wv = texture2D(waterMap, vec2(vUv.x, 1.0 - vUv.y));
+  ${LOOK ? `// the hidden part of the sky is replaced by light from the ground opposite (more of it between snow fields)
+  vec3 amb = mix(atmAmbGround * (1.0 + 1.6 * smoothstep(1900.0, 2400.0, vW.y)), atmAmbSky, (0.5 + 0.5 * n.y) * wv.g);`
+  : 'vec3 amb = mix(atmAmbGround, atmAmbSky, 0.5 + 0.5 * n.y);'}
   amb += atmHorSun * 0.12 * max(dot(n.xz, normalize(atmSun.xz + 1e-5)), 0.0);   // warm skylight from the sunset side
   amb *= skyOcc;
   vec3 E = amb + atmSunCol * (lam * atmLight.y * sv) + atmBlastLight(vW, n);   // + FAEB flash (blast.js)
   vec3 col = alb * E;
+  ${CANOPY ? `if (canW > 0.0) {   // forest canopy (canopy.js): lit like the crowns of trees.js
+    col = mix(col, canA * (leafLight(canN, canS, -rd, canV * sv) + atmBlastLight(vW, canN)), canW);
+  }` : ''}
   col += atmSunCol * (sparkle * sv * step(0.0, ndl));
   // alpenglow: pink-orange on high faces turned to the low sun
   col += alb * atmAlpen * (atmLight.z * smoothstep(1500.0, 2400.0, vW.y) * sqrt(max(ndl, 0.0)) * sv);
   // water (Inn): sky reflection with fresnel, ripples, sun glint
-  float wm = texture2D(waterMap, vec2(vUv.x, 1.0 - vUv.y)).r;
+  float wm = wv.b;
   if (wm > 0.01) {
     vec3 s = sqrt(alb);
     wm *= mix(0.6, 1.0, smoothstep(0.0, 0.04, s.b - s.r));
@@ -261,7 +289,7 @@ ${DETAIL_GLSL}
 // ---- procedural detail textures (tileable, 512², mipmapped, generated once at init; no external assets)
 //  detA: R rock height (ridged fbm), GB rock slope (encoded normal xz), A clump dome (cellular, ~40 cells per tile)
 //  detB: RG clump normal xz, B fine fbm (grass / grain), A white noise (snow sparkle)
-const DET_N = 512;
+const DET_N = GN;
 function makeDetailTextures() {
   const N = DET_N, M = N - 1;
   let seed = 9173; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -312,31 +340,43 @@ function makeDetailTextures() {
     A[4 * k] = enc(rockH[k]); A[4 * k + 1] = enc(0.5 + 0.5 * Math.tanh(rnx)); A[4 * k + 2] = enc(0.5 + 0.5 * Math.tanh(rny)); A[4 * k + 3] = enc(dome[k]);
     B[4 * k] = enc(0.5 + 0.5 * Math.tanh(dnx)); B[4 * k + 1] = enc(0.5 + 0.5 * Math.tanh(dny)); B[4 * k + 2] = enc(fine[k]); B[4 * k + 3] = enc(rnd());
   }
-  const mk = d => {
-    const t = new THREE.DataTexture(d, N, N, THREE.RGBAFormat);
+  groundLayers([A, B]).then(d => {   // (layers 2.. come from a worker)
+    const t = new THREE.DataArrayTexture(d, N, N, GLAYERS);
     t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter;
-    t.generateMipmaps = true; t.anisotropy = Math.min(8, ctx.quality?.anisotropy || 4); t.needsUpdate = true;
-    return t;
-  };
-  detAUniform.value = mk(A); detBUniform.value = mk(B);
+    t.generateMipmaps = true; t.anisotropy = Math.min(8, ctx.quality?.anisotropy || 4); t.onUpdate = () => { t.image.data = null; }; t.needsUpdate = true;
+    detTUniform.value = t; ctx.renderer.initTexture(t);
+  });
 }
 
 const black = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1); black.needsUpdate = true;
+const openSky = new THREE.DataTexture(new Uint8Array([0, 255, 0, 255]), 1, 1); openSky.needsUpdate = true;
 const grey = new THREE.DataTexture(new Uint8Array([128, 128, 128, 128]), 1, 1); grey.needsUpdate = true;
-const waterUniform = { value: black };
-const detAUniform = { value: grey }, detBUniform = { value: grey }, detOnUniform = { value: Q.get('detail') === '0' ? 0 : 1 };
+const waterUniform = { value: openSky }, forestUniform = { value: black };
+// until skyvis.js has baked the sky visibility (and with ?look=0 / ?skyvis=0): smoothed height + open sky everywhere
+function heightAndSky({ W, H, data }) {
+  const px = new Uint8Array(W * H * 2).fill(255); for (let k = 0; k < data.length; k++) px[2 * k] = data[k];
+  const t = new THREE.DataTexture(px, W, H, THREE.RGFormat, THREE.UnsignedByteType);
+  t.magFilter = t.minFilter = THREE.LinearFilter; t.unpackAlignment = 1; t.needsUpdate = true; return t;
+}
+const greyArr = new THREE.DataArrayTexture(new Uint8Array(4 * GLAYERS).fill(128), 1, 1, GLAYERS); greyArr.needsUpdate = true;
+const GROUND_ON = Q.get('ground') !== '0', detTUniform = { value: greyArr }, detOnUniform = { value: Q.get('detail') === '0' ? 0 : 1 };
 const terrainMats = new Map();   // "cx,cy" -> material
 const cityUniform = { value: new THREE.Vector4() };   // set in init (uCity, Munich ground tone)
 let terrainExt = {};
+// cloud shadow in the terrain shader: no unit left for atmHeightTex, so the smoothed height rides in R of the water map's unit
+const RIDGE_DEF = CU2 ? { ATM_HLO: 'waterMap' } : {};
+// detQ as a define: 'low' compiles only the older two-map detail, medium and up only the material layers (one path each, no dead code)
+const detQOf = () => (GROUND_ON && detOnUniform.value && ctx.quality?.level !== 'low' ? '1.0' : '0.0');
+const terrainDefines = () => ({ ATM_U: '', ...RIDGE_DEF, detQ: detQOf(), ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(ctx.vdepthOn?.('ter') ? { TJ_VDEPTH: '' } : {}), ...(terrainExt.defines || {}) });
 function makeTerrainMaterial(baseTex, cx = 0, cy = 0) {
   const w = ctx.world;
   return new THREE.ShaderMaterial({
-    defines: { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(ctx.vdepthOn?.('ter') ? { TJ_VDEPTH: '' } : {}), ...(terrainExt.defines || {}) },
+    defines: terrainDefines(),
     uniforms: {
-      ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform,
+      ...ATM_UNIFORMS, map: { value: baseTex }, mapHi: { value: black }, waterMap: waterUniform, forestMap: forestUniform, cnp: canopyUniform, cnpM: canopyMarch,
       hiOn: { value: 0 }, hiXf: { value: new THREE.Vector4(w.NCX, cx, w.NCY, w.NCY - 1 - cy) }, uTime: timeUniform, hiGain: { value: new THREE.Vector3(1, 1, 1) }, hiEdge: { value: new THREE.Vector4() },
       uvK: { value: new THREE.Vector4(1 / w.WM, -1 / w.DM, w.NCX, w.NCY) },
-      detA: detAUniform, detB: detBUniform, detOn: detOnUniform, uCity: cityUniform, ...(terrainExt.uniforms || {}),
+      detT: detTUniform, detOn: detOnUniform, uCity: cityUniform, ...(terrainExt.uniforms || {}),
     },
     vertexShader: TERRAIN_VS, fragmentShader: terrainFS(terrainExt), fog: false,
   });
@@ -360,7 +400,7 @@ ctx.terrainExt = {
     terrainExt = mergeExt();
     for (const m of terrainMats.values()) {
       Object.assign(m.uniforms, terrainExt.uniforms || {});
-      m.defines = { ATM_U: '', ...(Q.has('detdebug') ? { DET_DEBUG: '' } : {}), ...(terrainExt.defines || {}) };
+      m.defines = terrainDefines();
       m.fragmentShader = terrainFS(terrainExt); m.needsUpdate = true;
     }
   },
@@ -423,7 +463,8 @@ function buildWaterMask() {
     for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) s += dil[(y + b) * MW + x + a];
     out[y * MW + x] = Math.round(s / 9 * 255);
   }
-  const t = new THREE.DataTexture(out, MW, MH, THREE.RedFormat, THREE.UnsignedByteType);
+  const wmap = new Uint8Array(MW * MH * 4); for (let k = 0; k < out.length; k++) { wmap[4 * k + 1] = 255; wmap[4 * k + 2] = out[k]; }   // G = open sky, B = water
+  const t = new THREE.DataTexture(wmap, MW, MH, THREE.RGBAFormat, THREE.UnsignedByteType);
   t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter; t.generateMipmaps = true;
   t.needsUpdate = true;
   waterUniform.value = t;
@@ -540,7 +581,8 @@ const CLOUD_FS = /* glsl */`
 uniform sampler2D tDepth;
 uniform mat4 uProjInv, uCamWorld;
 uniform vec3 uCamPos;
-uniform float uLogF, uTime, uPix;
+#include <tj_depth>
+uniform float uTime, uPix;
 uniform vec2 uUV, uUVMax;   // valid part of the scene depth (dynamic resolution, postfx.js)
 varying vec2 vUv;
 ${ATMOS_GLSL}
@@ -558,8 +600,8 @@ void main() {
   vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
   vec3 vd = normalize(v.xyz / v.w);
   vec3 rd = normalize(mat3(uCamWorld) * vd), ro = uCamPos;
-  float dz = texture2D(tDepth, min(vUv * uUV, uUVMax)).x;
-  float sceneDist = dz >= 0.99999 ? 1e9 : (exp2(dz * uLogF) - 1.0) / max(-vd.z, 1e-4);
+  float dz = tjW(texture2D(tDepth, min(vUv * uUV, uUVMax)).x);
+  float sceneDist = dz > 9e5 ? 1e9 : dz / max(-vd.z, 1e-4);
   float H = atmCloud.y + atmCloud.z * 0.3;
   float t = abs(rd.y) < 1e-4 ? -1.0 : (H - ro.y) / rd.y;
   if (t <= 0.0 || t > sceneDist || t > 110000.0 || atmCloud.x <= 0.0 || atmWx.w <= 0.001) { gl_FragColor = vec4(0.0); return; }
@@ -635,7 +677,7 @@ class CloudPass extends Pass {
     const cam = ctx.camera, U = this.mat.uniforms;
     U.tDepth.value = readBuffer.depthTexture;
     U.uProjInv.value.copy(cam.projectionMatrixInverse); U.uCamWorld.value.copy(cam.matrixWorld);
-    U.uCamPos.value.copy(cam.position); U.uLogF.value = Math.log2(cam.far + 1);
+    U.uCamPos.value.copy(cam.position); U.uLogF.value = ctx.depthK(cam);
     U.uPix.value = 2 * Math.tan(cam.fov * Math.PI / 360) / Math.max(1, this.ch);
     renderer.setRenderTarget(this.rt); this.q1.render(renderer);
     this.comp.uniforms.tScene.value = readBuffer.texture;
@@ -933,6 +975,7 @@ function cumulusTransmittance(o, d) {
 // the transparents, exactly where the sprites were) that upsamples the buffer and writes the cloud's distance as the
 // logarithmic gl_FragDepth: the hardware depth test occludes it per full-resolution pixel (sharp mountain / jet silhouettes,
 // no halos, MSAA-correct), and smoke / tracers / lights of the transparent pass still draw over it.
+const VOL_Q2 = { low: { scale: 0.19, steps: 32, ds0: 50, up: 2 }, medium: { scale: 0.3, steps: 56, ds0: 32, up: 2 }, high: { scale: 0.42, steps: 90, ds0: 22, up: 2 } };   // second generation (clouds.js)
 const VOL_Q = { low: { scale: 0.3, steps: 24, lsteps: 3 }, medium: { scale: 0.36, steps: 36, lsteps: 4 }, high: { scale: 0.5, steps: 64, lsteps: 5 } };
 function makeCloudVolume() {
   const N = 64, N3 = N * N * N;
@@ -1141,7 +1184,8 @@ void main() {
 // in-scene composite: bilinear upsample + depth from the cloud distance
 const VOLC_VS = /* glsl */`varying vec2 vUv; void main() { vUv = position.xy * 0.5 + 0.5; gl_Position = vec4(position.xy, 0.0, 1.0); }`;
 const VOLC_FS = /* glsl */`
-uniform sampler2D tCloud, tDist; uniform vec2 uCUV, uCUVMax; uniform mat4 uProjInv; uniform float uLogInv;
+uniform sampler2D tCloud, tDist; uniform vec2 uCUV, uCUVMax; uniform mat4 uProjInv;
+#include <tj_depth>
 varying vec2 vUv;
 void main() {
   vec2 uv = min(vUv * uCUV, uCUVMax);
@@ -1150,26 +1194,26 @@ void main() {
   float km = texture2D(tDist, uv).r / col.a;
   vec4 v = uProjInv * vec4(vUv * 2.0 - 1.0, 1.0, 1.0);
   vec3 vd = normalize(v.xyz / v.w);
-  gl_FragDepth = clamp(log2(1.0 + km * 1000.0 * max(-vd.z, 1e-3)) * uLogInv, 0.0, 0.99999);
+  gl_FragDepth = tjD(max(km * 1000.0 * -vd.z, 1.0));
   gl_FragColor = col;
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
 class VolClouds {
   constructor() {
-    this.level = null; this.active = false; this.w = 1; this.h = 1; this.view = 1; this.ch = 1; this.scale = 0.4;
+    this.level = null; this.active = false; this.w = 1; this.h = 1; this.view = 1; this.ch = 1; this.scale = 0.4; this.up = 1;   // up: history (and composite) resolution over the march's
     const mk = () => new THREE.WebGLRenderTarget(1, 1, { count: 2, type: THREE.HalfFloatType, depthBuffer: false });
     this.rt = mk(); this.hist = [mk(), mk()]; this.hi = 0; this.frame = 0; this.reset = true;
-    this.vol = makeCloudVolume();
+    this.map = CU2 ? new CloudMap() : null; this.vol = CU2 ? makeCloudNoise(ctx.renderer) : makeCloudVolume();
     const M4 = () => ({ value: new THREE.Matrix4() }), V2 = (x = 1, y = 1) => ({ value: new THREE.Vector2(x, y) });
     this.mat = new THREE.ShaderMaterial({
-      defines: { ATM_U: '', STEPS: 44, LSTEPS: 4, NFAR: 10, DS0: '70.0', DSK: '0.014' }, vertexShader: QUAD_VS, fragmentShader: VOL_FS, depthTest: false, depthWrite: false,
-      uniforms: { ...ATM_UNIFORMS, tVol: { value: this.vol }, uProjInv: M4(), uCamWorld: M4(), uCamPos: { value: new THREE.Vector3() }, uPix: { value: 0.002 }, uFrame: { value: 0 } },
+      defines: { ATM_U: '', STEPS: 44, LSTEPS: 4, NFAR: 10, DS0: '70.0', DSK: CU2 ? '0.0055' : '0.014' }, vertexShader: QUAD_VS, fragmentShader: CU2 ? CUMULUS_FS : VOL_FS, depthTest: false, depthWrite: false,
+      uniforms: { ...ATM_UNIFORMS, ...this.map?.uniforms, tVol: { value: this.vol }, uProjInv: M4(), uCamWorld: M4(), uCamPos: { value: new THREE.Vector3() }, uPix: { value: 0.002 }, uFrame: { value: 0 }, uJit: V2(0, 0) },
     });
     const U = this.mat.uniforms;
     this.acc = new THREE.ShaderMaterial({
-      vertexShader: QUAD_VS, fragmentShader: VOLT_FS, depthTest: false, depthWrite: false,
-      uniforms: { tCur: { value: this.rt.textures[0] }, tCurD: { value: this.rt.textures[1] }, tHist: { value: null }, tHistD: { value: null },
+      vertexShader: QUAD_VS, fragmentShader: CU2 ? CUMULUS_ACC_FS : VOLT_FS, depthTest: false, depthWrite: false,
+      uniforms: { uJit: U.uJit, uCurN: V2(), tCur: { value: this.rt.textures[0] }, tCurD: { value: this.rt.textures[1] }, tHist: { value: null }, tHistD: { value: null },
         uProjInv: U.uProjInv, uCamWorld: U.uCamWorld, uPrevVP: M4(), uDelta: { value: new THREE.Vector3() }, uTexel: V2(), uCUV: V2(), uCUVMax: V2(), uBlend: { value: 1 } },
     });
     this.quad = new FullScreenQuad(this.mat);
@@ -1178,7 +1222,7 @@ class VolClouds {
     g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3));
     this.comp = new THREE.ShaderMaterial({
       vertexShader: VOLC_VS, fragmentShader: VOLC_FS, transparent: true, premultipliedAlpha: true, depthWrite: false, depthTest: true, fog: false,
-      uniforms: { tCloud: { value: null }, tDist: { value: null }, uCUV: this.acc.uniforms.uCUV, uCUVMax: this.acc.uniforms.uCUVMax, uProjInv: U.uProjInv, uLogInv: { value: 1 } },
+      uniforms: { tCloud: { value: null }, tDist: { value: null }, uCUV: this.acc.uniforms.uCUV, uCUVMax: this.acc.uniforms.uCUVMax, uProjInv: U.uProjInv, uLogF: { value: 1 } },
     });
     this.mesh = new THREE.Mesh(g, this.comp);
     this.mesh.frustumCulled = false; this.mesh.renderOrder = -5; this.mesh.name = 'cumulusVol'; this.mesh.visible = false;
@@ -1186,15 +1230,16 @@ class VolClouds {
   }
   setQuality(lvl) {
     if (lvl === this.level) return;
-    const q = VOL_Q[lvl] || VOL_Q.medium, D = this.mat.defines;
+    const Q2 = CU2 ? VOL_Q2 : VOL_Q, q = Q2[lvl] || Q2.medium, D = this.mat.defines;
     this.level = lvl;
-    if (D.STEPS !== q.steps || D.LSTEPS !== q.lsteps) { D.STEPS = q.steps; D.LSTEPS = q.lsteps; this.mat.needsUpdate = true; }
-    if (q.scale !== this.scale) { this.scale = q.scale; this.setSize(this.w, this.h); }
+    if (CU2 && D.STEPS !== q.steps) { D.DS0 = q.ds0.toFixed(1); this.mat.needsUpdate = true; }
+    if (D.STEPS !== q.steps || D.LSTEPS !== (q.lsteps ?? 0)) { D.STEPS = q.steps; D.LSTEPS = q.lsteps ?? 0; this.mat.needsUpdate = true; }
+    if (q.scale !== this.scale || (q.up ?? 1) !== this.up) { this.scale = q.scale; this.up = q.up ?? 1; this.setSize(this.w, this.h); }
   }
   setSize(w, h) {
     this.w = w; this.h = h;
     const cw = Math.max(1, Math.round(w * this.scale)), ch = Math.max(1, Math.round(h * this.scale));
-    for (const rt of [this.rt, ...this.hist]) rt.setSize(cw, ch);
+    this.rt.setSize(cw, ch); for (const rt of this.hist) rt.setSize(cw * this.up, ch * this.up);
     this.acc.uniforms.uTexel.value.set(1 / cw, 1 / ch);
     this.setView(null, null, this.view);
   }
@@ -1202,8 +1247,8 @@ class VolClouds {
   setView(uv, uvMax, s) {
     const U = this.acc.uniforms, cw = this.rt.width, ch = this.rt.height, vw = Math.max(1, Math.round(cw * s)), vh = Math.max(1, Math.round(ch * s));
     this.view = s; this.ch = vh; this.reset = true;
-    for (const rt of [this.rt, ...this.hist]) rt.viewport.set(0, 0, vw, vh);
-    U.uCUV.value.set(vw / cw, vh / ch); U.uCUVMax.value.set((vw - 0.5) / cw, (vh - 0.5) / ch);
+    this.rt.viewport.set(0, 0, vw, vh); for (const rt of this.hist) rt.viewport.set(0, 0, vw * this.up, vh * this.up);
+    U.uCurN.value.set(vw, vh); U.uCUV.value.set(vw / cw, vh / ch); U.uCUVMax.value.set((vw - 0.5 / this.up) / cw, (vh - 0.5 / this.up) / ch);
   }
   // per frame, before the scene is drawn: march, then blend into the history
   prepare(renderer, force = false) {
@@ -1212,10 +1257,12 @@ class VolClouds {
     const cam = ctx.camera, U = this.mat.uniforms, A = this.acc.uniforms;
     cam.updateMatrixWorld();
     U.uProjInv.value.copy(cam.projectionMatrixInverse); U.uCamWorld.value.copy(cam.matrixWorld); U.uCamPos.value.setFromMatrixPosition(cam.matrixWorld);
-    U.uPix.value = 2 * Math.tan(cam.fov * Math.PI / 360) / Math.max(1, this.ch);
+    U.uPix.value = 2 * Math.tan(cam.fov * Math.PI / 360) / Math.max(1, this.ch * this.up);
     U.uFrame.value = this.frame = (this.frame + 1) % 1024;
-    this.comp.uniforms.uLogInv.value = 1 / Math.log2(cam.far + 1);
+    if (CU2) U.uJit.value.set((halton(this.frame % 16 + 1, 2) - 0.5) / A.uCurN.value.x, (halton(this.frame % 16 + 1, 3) - 0.5) / A.uCurN.value.y);
+    this.comp.uniforms.uLogF.value = ctx.depthK(cam);
     const prev = renderer.getRenderTarget(), src = this.hist[this.hi], dst = this.hist[this.hi ^ 1];
+    this.map?.update(renderer, U.uCamPos.value);
     this.quad.material = this.mat; renderer.setRenderTarget(this.rt); this.quad.render(renderer);
     this.pos.copy(U.uCamPos.value);
     A.tHist.value = src.textures[0]; A.tHistD.value = src.textures[1];
@@ -1231,9 +1278,12 @@ class VolClouds {
   }
 }
 VolClouds.BLEND = 0.08;
+const halton = (i, b) => { let f = 1, r = 0; while (i > 0) { f /= b; r += f * (i % b); i = Math.floor(i / b); } return r; };
 const _m4 = new THREE.Matrix4();
 // CPU twin of the cumulus shape (no noise volume): transmittance along a ray, for the sun-glare occlusion
+const cuRidgeAt = (x, z) => { const h = heightLoAt(x, z), b = ATM_UNIFORMS.atmCloud.value.y; return 0.075 * sstep(1000, 2100, h) - 0.3 * sstep(b - 600, b - 250, h); };   // twin of atmCuRidge (sky.js)
 function volTransmittance(o, d) {
+  if (CU2) return cumulusTransmit(o, d, cuRidgeAt);
   const C = ATM_UNIFORMS.atmCloud.value, sheet = ATM_UNIFORMS.atmWx.value.w, frac = Math.max(0, Math.min(1, C.x / 0.42)) * (1 - sheet);
   if (frac <= 0.002 || Math.abs(d.y) < 1e-4) return 1;
   const ta = (C.y - o.y) / d.y, tb = (C.y + C.z - o.y) / d.y, tA = Math.max(0, Math.min(ta, tb)), tB = Math.min(60000, Math.max(ta, tb));
@@ -1340,7 +1390,7 @@ void main() {
   vec2 f = uFold.z - abs(mod(d, 2.0 * uFold.z) - uFold.z);                           // triangle wave 0..S..0
   vec2 q = clamp(vW.xz, uFold.xy, uFold.xy + 1.0 / abs(uvK.xy)) - sign(vW.xz - uFold.xy - 0.5 / abs(uvK.xy)) * f * step(0.001, d);
   vec3 alb = texture2D(map, vec2((q.x - uFold.x) * uvK.x, 1.0 + (q.y - uFold.y) * uvK.y)).rgb;
-  alb = mix(alb, uAlb, 0.25);
+  alb = mix(alb, uAlb, 0.25);${LOOK ? ' alb = photoAlbedo(alb);' : ''}
   gl_FragColor = vec4(atmApply(alb * E, cameraPosition, vW - cameraPosition), 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -1360,11 +1410,15 @@ export async function init() {
     terrainMats.set(`${m.userData.cx},${m.userData.cy}`, mat);
   }
   for (const c of world.terrain.children) if (!world.chunks.includes(c)) c.material = c.name === 'groundRing' ? makeRingMaterial() : new THREE.MeshLambertMaterial({ color: 0x46523c });
-  // the OSM water module (water.js, window.WATER) draws the Inn as a mesh: then no colour-based mask (waterMap stays black -> the
+  // the OSM water module (water.js, window.WATER) draws the Inn as a mesh: then no colour-based mask (waterMap.b stays 0 -> the
   // shader's water branch is never taken, no double glint)
+  if (window.WATER && HEIGHT_LO.data) waterUniform.value = heightAndSky(HEIGHT_LO);
   setTimeout(() => { try { if (!window.WATER) buildWaterMask(); } catch (e) { console.warn('water mask', e); } }, 50);
+  if (LOOK && window.WATER && Q.get('skyvis') !== '0') bakeSkyVis(world, HEIGHT_LO).then(t => { if (t) { ctx.renderer.initTexture(t); waterUniform.value = t; } }).catch(e => console.warn('sky visibility', e));
+  setTimeout(() => buildForestMap(forestUniform).catch(e => console.warn('forest map', e)), 60);   // canopy.js
   chunkPhotoInit();
   ctx.chunkPhotos = photo;
+  ctx.onQualityChange?.push(() => { for (const m of terrainMats.values()) if (m.defines.detQ !== detQOf()) { m.defines = terrainDefines(); m.needsUpdate = true; } });
   setTimeout(() => { try { makeDetailTextures(); } catch (e) { console.warn("detail textures", e); } }, 120);
   ctx.onQualityChange?.push(() => {
     const a = anisoOf();
@@ -1405,13 +1459,13 @@ export function update(dt, now) {
   if (envT <= 0 && consumeEnvDirty()) { updateEnv(); envT = 0.4; }
   ctx.scene.environmentIntensity = timeOfDay.envIntensity;
   const q = ctx.quality, lvl = typeof q === 'string' ? q : q?.clouds ?? q?.level ?? 'high';
-  const frac = Math.max(0, Math.min(1, ATM_UNIFORMS.atmCloud.value.x / 0.42)) * (1 - ATM_UNIFORMS.atmWx.value.w);
+  const [frac, storm] = cuMix();
   if (cloudMode === 'sprites') updateCumulus(lvl, now); else if (cu.mesh) cu.mesh.visible = false;
   if (vol) { vol.setQuality(lvl); vol.active = cloudMode === 'vol' && frac > 0.002; }
   if (cloudShadow.on !== (cloudMode === 'vol')) { cloudShadow.on = cloudMode === 'vol'; refreshAtmosphere(); }
   if (!post) return;
   clouds.setScale(lvl === 'low' ? 0.5 : lvl === 'medium' ? 0.75 : 1);
-  clouds.enabled = ATM_UNIFORMS.atmWx.value.w > 0.001;   // the overcast sheet only runs in overcast weather
+  clouds.enabled = ATM_UNIFORMS.atmWx.value.w - (cloudMode === 'vol' ? storm : 0) > 0.001;   // the overcast sheet only runs in overcast weather (a broken storm deck is volumetric)
   renderer.toneMappingExposure += (timeOfDay.exposure - renderer.toneMappingExposure) * Math.min(1, dt * 3);
   // sun glare
   const U = flare.uniforms;
@@ -1429,7 +1483,7 @@ export function update(dt, now) {
     * Math.min(1, Math.max(0, SUN_DIR.y * 12 + 0.3)) * (1 - (timeOfDay.nightFactor || 0)) : 0;
   // one grade for every time of day (the presets differ by light, not by grading): saturation, contrast, split tone, vignette
   const wg = ctx.weather?.grade;   // weather: { sat, tint: [r, g, b] }
-  U.uGrade.value.set(0.97 * (wg?.sat ?? 1), 1.05, 0.3, 0.14);
+  U.uGrade.value.set((LOOK ? 1 : 0.97) * (wg?.sat ?? 1), 1.05, LOOK ? 0.18 : 0.3, 0.14);
   if (wg) U.uTint.value.fromArray(wg.tint);
   // bloom threshold in exposed units: only what ends up really bright on screen blooms, whatever the preset exposure
   pipe.bloom.threshold = 2.0 / Math.max(0.3, renderer.toneMappingExposure);

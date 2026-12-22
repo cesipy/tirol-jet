@@ -12,10 +12,13 @@ import { ctx, THREE } from './ctx.js';
 import { save } from './save.js';
 import { UNLOCKS, unlockText } from './progress.js';
 import { L } from './i18n.js';
+import { makePlume } from './plume.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 
 const V3 = THREE.Vector3, DEG = Math.PI / 180;
 const URLQ = new URLSearchParams(location.search);
+const uGlass = { value: 2.6 };   // strength of the canopy reflections (x2.6: inner + outer surface and the coating); the hangar's lamps are much closer
+const NEW = URLQ.get('jetfx') !== '0';       // ?jetfx=0: the old paint, glass, light halos and flame cones (A-B)
 const BATCH = URLQ.get('jetbatch') !== '0';   // ?jetbatch=0: the unbatched scene graph (debug / A-B)
 
 // afterburner HDR colours / gains: same values as jet.js (bloom threshold ~1.4, the additive layers stack)
@@ -229,7 +232,7 @@ function canopyPt(z, th, grow = 0) {
 const RW = { disc: '#b8222e', tri: '#eeeeea' };   // Austrian roundel, full colour
 export const LIVERIES = [
   { id: 'bundesheer', name: 'Bundesheer', sub: L('Air Force grey, like 7L-WA at Zeltweg', 'Luftstreitkräfte-Grau, wie 7L-WA in Zeltweg'), top: '#7b8289', bot: '#a0a6ab', pattern: 'none',
-    roundel: RW, fin: 'flag', serial: 'rgba(48,52,56,0.85)', weather: 1, mat: { metalness: 0.28, roughness: 0.5 } },
+    roundel: RW, fin: 'flag', serial: 'rgba(48,52,56,0.85)', weather: 1, mat: NEW ? { metalness: 0.12, roughness: 0.42 } : { metalness: 0.28, roughness: 0.5 } },
   { id: 'adler', name: 'Tiroler Adler', sub: L('Red-white-red with the Tyrolean eagle on the fin', 'Rot-Weiß-Rot mit dem Tiroler Adler am Leitwerk'), top: '#eceeee', bot: '#f3f4f3', pattern: 'adler', colors: ['#c8102e'],
     roundel: RW, fin: 'eagle', serial: 'rgba(40,42,46,0.85)', weather: 0.45, mat: { metalness: 0.1, roughness: 0.32, clearcoat: 0.6, clearcoatRoughness: 0.15 } },
   { id: 'nacht', name: L('Night shift', 'Nachtschicht'), sub: L('Night camo, low-vis roundels', 'Nachttarn, Low-Vis-Kokarden'), top: '#24282d', bot: '#2e3339', pattern: 'splinter', colors: ['#1a1d21', '#30353c'], seed: 11,
@@ -487,6 +490,28 @@ function makeAtlases(scale, L = LIVERIES[0]) {
     P.fill([[sx * 0.9, ZLE(0.9)], [sx * 5.2, ZLE(5.2)], [sx * 5.2, ZLE(5.2) + 0.10], [sx * 0.9, ZLE(0.9) + 0.22]], 'rgba(60,64,68,0.16)');
     P.fill(P.ellipse(sx * POD_X, 3.75, 0.16, 0.5), 'rgba(60,64,68,0.35)');
   }
+  if (NEW) {   // every panel left the paint shop on another day: slightly different tones; dirt and oil streaks run aft
+    const tone = (P, pts, k = 1) => { const v = rnd() * 2 - 1; P.fill(pts, v > 0 ? `rgba(225,230,235,${0.05 * v * k * TW})` : `rgba(30,34,40,${-0.075 * v * k * TW})`); };
+    const TW = 0.35 + 0.65 * WX, zs = [-6.25, -5.6, -4.6, -3.4, -1.98, -0.3, 0.9, 2.2, 3.4, 4.6, 5.8, 6.8], fr = [0.1, 0.22, 0.48, 0.70, 1];
+    for (const P of plans) {
+      for (let i = 0; i < zs.length - 1; i++) for (const [a, b] of [[-1.05, -0.64], [-0.64, -0.24], [-0.24, 0.24], [0.24, 0.64], [0.64, 1.05]]) tone(P, P.rect(a, zs[i], b, zs[i + 1]));
+      for (const sx of [-1, 1]) { const xs = [1.05, 1.9, 2.8, 3.6, 4.4, 5.15];
+        for (let i = 0; i < 5; i++) for (let j = 0; j < 4; j++) { const [a, b] = [xs[i], xs[i + 1]], Z = (x, f) => f === 1 ? W_TE : Math.min(FLAP_H, ZLE(x) + f * CHORD(x));
+          tone(P, [[sx * a, Z(a, fr[j])], [sx * b, Z(b, fr[j])], [sx * b, Z(b, fr[j + 1])], [sx * a, Z(a, fr[j + 1])]]); }
+        tone(P, [[sx * 0.55, CAN_LE(0.55)], [sx * 2.15, CAN_LE(2.15)], [sx * 2.15, CAN_TE(2.15)], [sx * 0.55, CAN_TE(0.55)]]); }
+    }
+    for (const P of sides) {
+      for (let i = 0; i < zs.length - 1; i++) for (const [a, b] of [[-1.4, -0.85], [-0.85, -0.38], [-0.38, -0.02], [-0.02, 0.75]]) tone(P, P.rect(zs[i], a, zs[i + 1], b));
+      const ys = [0.75, 1.2, 1.8, 2.35, 2.62]; for (let i = 0; i < 4; i++) for (const [f, g] of [[0, 0.3], [0.3, 0.62], [0.62, 0.8], [0.8, 1]]) { const Z = (y, k) => FIN_LE(y) + k * (FIN_TE(y) - FIN_LE(y)); tone(P, [[Z(ys[i], f), ys[i]], [Z(ys[i], g), ys[i]], [Z(ys[i + 1], g), ys[i + 1]], [Z(ys[i + 1], f), ys[i + 1]]]); }
+    }
+    // streak: starts sharp at a joint, fades aft
+    const streak = (P, a0, b0, a1, b1, w, al, dark) => P.within(() => { const [u0, v0] = P.map(a0, b0), [u1, v1] = P.map(a1, b1), g = P.c.createLinearGradient(u0, v0, u1, v1), c = dark ? '26,24,22' : '220,224,228';
+      g.addColorStop(0, `rgba(${c},${al})`); g.addColorStop(0.25, `rgba(${c},${al * 0.55})`); g.addColorStop(1, `rgba(${c},0)`); P.c.strokeStyle = g; P.c.lineWidth = w * scale; P.c.beginPath(); P.c.moveTo(u0, v0); P.c.lineTo(u1, v1); P.c.stroke(); });
+    for (const P of plans) for (let i = 0; i < 420; i++) { const x = (rnd() * 2 - 1) * 5.1, f = fr[Math.floor(rnd() * 4)], z = Math.abs(x) > 1.05 ? Math.min(FLAP_H, ZLE(Math.abs(x)) + f * CHORD(Math.abs(x))) : zs[1 + Math.floor(rnd() * 10)];
+      streak(P, x, z, x + (rnd() - 0.5) * 0.04, z + 0.15 + rnd() * rnd() * 1.6, 0.8 + rnd() * 3.2, (0.05 + 0.13 * rnd()) * WX, rnd() < 0.72); }
+    for (const P of sides) for (let i = 0; i < 240; i++) { const z = zs[1 + Math.floor(rnd() * 10)], y = -1.1 + rnd() * 1.7; streak(P, z, y, z + 0.15 + rnd() * rnd() * 1.4, y - rnd() * 0.05, 0.8 + rnd() * 3, (0.05 + 0.12 * rnd()) * WX, rnd() < 0.72); }
+    for (const P of sides) for (let i = 0; i < 60; i++) { const y = 0.8 + rnd() * 1.7, z = rnd() < 0.5 ? FIN_TE(y) - RUD_C : FIN_LE(y) + 0.35; streak(P, z, y, z + 0.1 + rnd() * 0.5, y - 0.02, 0.8 + rnd() * 2, (0.04 + 0.1 * rnd()) * WX, rnd() < 0.6); }
+  }
   // radome: a shade darker, joint ring
   for (const P of plans) P.fill([[-0.7, -8.2], [0.7, -8.2], [0.7, -6.25], [-0.7, -6.25]], 'rgba(70,74,79,0.22)');
   for (const P of sides) P.fill(P.rect(-8.2, -0.8, -6.25, 0.6), 'rgba(70,74,79,0.22)');
@@ -557,7 +582,7 @@ function makeAtlases(scale, L = LIVERIES[0]) {
     const w = C.width, h = C.height, a = C.getContext('2d').getImageData(0, 0, w, h).data, b = H.getContext('2d').getImageData(0, 0, w, h).data;
     const out = new Uint8Array(w * h * 4);
     for (let i = 0, n = w * h; i < n; i++) {
-      const j = i * 4, gr = ((i * 2654435761) >>> 24) / 255 * 4 - 2;
+      const j = i * 4, gr = ((i * 2654435761) >>> 24) / 255 * (NEW ? 2 : 4) - (NEW ? 1 : 2);
       out[j] = clamp(a[j] + gr, 0, 255); out[j + 1] = clamp(a[j + 1] + gr, 0, 255); out[j + 2] = clamp(a[j + 2] + gr, 0, 255); out[j + 3] = b[j];
     }
     const t = new THREE.DataTexture(out, w, h, THREE.RGBAFormat);
@@ -593,9 +618,26 @@ function skinPatch(sh, parts) {
   vec4 efC = efCP * (efW.y + 0.5 * efW.z) + efCS * (efW.x + 0.5 * efW.z);
   diffuseColor.rgb *= efC.rgb;
   float efH = efC.a;`)
-    .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n  roughnessFactor = clamp(roughnessFactor + (1.0 - efH) * 0.22 + (0.5 - dot(efC.rgb, vec3(0.333))) * 0.12, 0.05, 1.0);')
+    .replace('#include <roughnessmap_fragment>', NEW ? `#include <roughnessmap_fragment>
+  // near: height gradient from the atlas (4 taps) for panel gaps / fasteners; paint sheen varies in streaks along the airflow
+  float efPx = length(dFdx(vJ)) + length(dFdy(vJ)), efD = 1.0 - smoothstep(0.012, 0.05, efPx);
+  vec3 efGr = vec3(0.0);
+  if (efD > 0.0) {
+    const vec2 tP = vec2(1.0 / 2048.0, 1.0 / 1448.0), tS = vec2(1.0 / 2048.0, 1.0 / 1400.0);
+    vec2 uP = vec2(efP.x * 0.5 + (efN.y >= 0.0 ? 0.0 : 0.5), efP.y);
+    if (efW.y >= efW.x) efGr = (efW.y + 0.5 * efW.z) * vec3(textureLod(tPlan, uP + vec2(tP.x, 0.0), 0.0).a - textureLod(tPlan, uP - vec2(tP.x, 0.0), 0.0).a, 0.0, textureLod(tPlan, uP + vec2(0.0, tP.y), 0.0).a - textureLod(tPlan, uP - vec2(0.0, tP.y), 0.0).a);
+    else efGr = (efW.x + 0.5 * efW.z) * vec3(0.0, textureLod(tSide, efS - vec2(0.0, tS.y), 0.0).a - textureLod(tSide, efS + vec2(0.0, tS.y), 0.0).a, (efN.x >= 0.0 ? -1.0 : 1.0) * (textureLod(tSide, efS + vec2(tS.x, 0.0), 0.0).a - textureLod(tSide, efS - vec2(tS.x, 0.0), 0.0).a));
+    efGr *= 44.0 * efD;   // 1 / (2 texels in metres)
+  }
+#ifdef USE_FOG
+  float efR = dot(texture2D(atmNoise, vec2(vJ.z * 0.07, (vJ.x + vJ.y * 1.3) * 0.42)).ba, vec2(0.6, 0.4)) - 0.5;
+#else
+  float efR = 0.0;
+#endif
+  roughnessFactor = clamp(roughnessFactor + efR * 0.30 + (1.0 - efH) * 0.25 + (0.45 - dot(efC.rgb, vec3(0.333))) * 0.10, 0.08, 1.0);
+  diffuseColor.rgb *= 1.0 + efR * 0.10;` : '#include <roughnessmap_fragment>\n  roughnessFactor = clamp(roughnessFactor + (1.0 - efH) * 0.22 + (0.5 - dot(efC.rgb, vec3(0.333))) * 0.12, 0.05, 1.0);')
     .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
-  { float hh = -(1.0 - efH) * uBump; vec2 dH = vec2(dFdx(hh), dFdy(hh));
+  { ${NEW ? 'vec2 dH = uBump * 1.6 * vec2(dot(efGr, dFdx(vJ)), dot(efGr, dFdy(vJ)));' : 'float hh = -(1.0 - efH) * uBump; vec2 dH = vec2(dFdx(hh), dFdy(hh));'}
     vec3 sx = dFdx(-vViewPosition), sy = dFdy(-vViewPosition);
     vec3 R1 = cross(sy, normal), R2 = cross(normal, sx);
     float det = dot(sx, R1) * (gl_FrontFacing ? 1.0 : -1.0);
@@ -609,7 +651,7 @@ function skinMaterial(tex) {
     skinPatch(sh, false);
     THREE.Material.prototype.onBeforeCompile.call(this, sh, r);   // sky.js: aerial perspective + terrain shadow on every material
   };
-  m.customProgramCacheKey = () => 'ef-skin-v2';
+  m.customProgramCacheKey = () => 'ef-skin-v3';
   m.userData.atmWrapped = true;
   return m;
 }
@@ -666,6 +708,17 @@ function materials() {
     navW: new THREE.MeshBasicMaterial({ color: new THREE.Color(3, 3, 3) }), strobe: new THREE.MeshBasicMaterial({ color: new THREE.Color(0.6, 0.6, 0.6) }),
     land: new THREE.MeshBasicMaterial({ color: new THREE.Color(0.8, 0.8, 0.75) }),
   };
+  if (NEW) {   // canopy: reflections keep their full strength (alpha blending would scale them with the opacity), denser towards grazing angles
+    const g = MATS.glass; Object.assign(g, { roughness: 0.05, clearcoat: 0, envMapIntensity: 1.8, specularIntensity: 1, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor });
+    g.color.set(0x6b5a30); g.ior = 2.2;   // (thin gold film: stronger mirror than bare acrylic)
+    g.onBeforeCompile = function (sh, r) {
+      sh.uniforms.uGlass = uGlass;
+      sh.fragmentShader = 'uniform float uGlass;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', `float gF = pow(1.0 - clamp(abs(dot(normal, normalize(vViewPosition))), 0.0, 1.0), 3.0), gA = mix(0.17, 0.62, gF);
+  gl_FragColor = vec4(totalSpecular * uGlass + totalDiffuse * gA, gA);`);
+      THREE.Material.prototype.onBeforeCompile.call(this, sh, r); };
+    g.customProgramCacheKey = () => 'ef-glass-v4'; g.userData.atmWrapped = true;
+    MATS.heat.roughness = 0.46;
+  }
   applyLiveryMat(LIV);
   return MATS;
 }
@@ -740,7 +793,7 @@ ctx.liveries = LIVERIES; ctx.setLivery = setLivery; ctx.getLivery = getLivery; c
 function skin(g) { g.setAttribute('aJet', g.attributes.position.clone()); return g; }
 function prep(g) { for (const k of Object.keys(g.attributes)) if (k.startsWith('uv')) g.deleteAttribute(k); if (!g.attributes.normal) g.computeVertexNormals(); return g; }
 function heatColours(g, zA, zB) {   // nozzle metal: dark steel at the root -> bronze / blued titanium at the exit
-  const p = g.attributes.position, col = new Float32Array(p.count * 3), a = new THREE.Color(0x4a4846), b = new THREE.Color(0x8a6a4a), c = new THREE.Color(0x52587a), t = new THREE.Color();
+  const p = g.attributes.position, col = new Float32Array(p.count * 3), a = new THREE.Color(NEW ? 0x64625f : 0x4a4846), b = new THREE.Color(NEW ? 0x746a60 : 0x8a6a4a), c = new THREE.Color(NEW ? 0x4a4a52 : 0x52587a), t = new THREE.Color();
   for (let i = 0; i < p.count; i++) { const k = clamp((p.getZ(i) - zA) / (zB - zA), 0, 1); t.copy(a).lerp(b, sstep(0, 0.6, k)).lerp(c, sstep(0.55, 1, k)); col.set([t.r, t.g, t.b], i * 3); }
   g.setAttribute('color', new THREE.BufferAttribute(col, 3)); return g;
 }
@@ -1132,7 +1185,8 @@ function batchLevel(root, U, M) {
 // ------------------------------------------------------------------------------------------------ public API
 function radial() {
   const c = document.createElement('canvas'); c.width = c.height = 64; const x = c.getContext('2d'), g = x.createRadialGradient(32, 32, 0, 32, 32, 32);
-  g.addColorStop(0, 'rgba(255,255,255,1)'); g.addColorStop(0.25, 'rgba(255,255,255,0.45)'); g.addColorStop(1, 'rgba(255,255,255,0)'); x.fillStyle = g; x.fillRect(0, 0, 64, 64);
+  for (const [o, al] of NEW ? [[0, 1], [0.08, 0.7], [0.18, 0.2], [0.4, 0.045], [0.75, 0.008], [1, 0]] : [[0, 1], [0.25, 0.45], [1, 0]]) g.addColorStop(o, `rgba(255,255,255,${al})`);   // (steep: a point of light with a faint halo, not a ball)
+  x.fillStyle = g; x.fillRect(0, 0, 64, 64);
   return new THREE.CanvasTexture(c);
 }
 export function buildJet() {
@@ -1145,8 +1199,9 @@ export function buildJet() {
   const flameGeo = new THREE.ConeGeometry(0.42, 5, 16, 1, true).translate(0, 2.5, 0).rotateX(Math.PI / 2);
   const coreGeo = new THREE.ConeGeometry(0.28, 2.6, 14, 1, true).translate(0, 1.3, 0).rotateX(Math.PI / 2);
   const diaGeo = new THREE.SphereGeometry(0.2, 10, 6).scale(1, 1, 1.7);
-  const flames = [];
-  for (const sx of [-1, 1]) {
+  const flames = [], plume = NEW ? makePlume() : null;
+  if (plume) g.add(plume);
+  else for (const sx of [-1, 1]) {
     const fg = new THREE.Group(); fg.position.set(sx * NOZ_X, NOZ_Y, NOZ_EXIT + 0.08); g.add(fg);
     const flame = new THREE.Mesh(flameGeo, M.flame), core = new THREE.Mesh(coreGeo, M.core); fg.add(flame, core);
     const dias = [0, 1, 2, 3].map(k => { const d = new THREE.Mesh(diaGeo, M.dia); d.position.z = 0.95 + k * 1.05; d.userData.k = 1 - k * 0.14; fg.add(d); return d; });
@@ -1160,14 +1215,14 @@ export function buildJet() {
   // plumes: one batched mesh per additive material (both engines; flame / core / 4 shock diamonds each = 12 -> 3 draw calls).
   // Additive + no depth write: the draw order does not matter, so merging is exact.
   const batches = [...H.batches, ...Lo.batches];
-  if (BATCH) for (const src of [M.flame, M.core, M.dia]) {
+  if (BATCH && !NEW) for (const src of [M.flame, M.core, M.dia]) {
     const list = []; for (const f of flames) f.fg.traverse(o => { if (o.isMesh && o.material === src) list.push(o); });
     const { geo, parts } = mergeParts(list, g, new Set(list), 'fx');
     const B = new PartBatch(parts, null, null, { sync: src }); B.mat = batchMaterial('fx', B, src);
     const mesh = new THREE.Mesh(geo, B.mat); mesh.frustumCulled = false; mesh.castShadow = mesh.receiveShadow = false; mesh.name = 'ef-plume';
     g.add(mesh); for (const o of list) o.parent.remove(o); B.update(); batches.push(B);
   }
-  g.userData = { lod, hi: UH, lo: UL, flames, navHalos, strobeHalos, t: 0, noz: 0.6, spin: 0, tris: { high: H.tris, low: Lo.tris },
+  g.userData = { lod, hi: UH, lo: UL, flames, plume, navHalos, strobeHalos, t: 0, noz: 0.6, spin: 0, tris: { high: H.tris, low: Lo.tris },
     nozzleFaces: [...UH.faces, ...UL.faces], batches };
   return g;
 }
@@ -1204,7 +1259,10 @@ export function animateJet(jet, plane, dt) {
     f.flame.visible = f.core.visible = eng > 0.06;
     for (const d of f.dias) { d.visible = ab > 0.15; d.scale.setScalar((0.6 + 0.5 * ab * flick) * d.userData.k); d.material.color.copy(C_DIA).multiplyScalar(gain(K_DIA)); }
   }
+  const nf = clamp(ctx.timeOfDay?.nightFactor || 0, 0, 1);
+  if (u.plume) u.plume.update(u.t, ab, dry, u.noz, jet.position.y, nf, (ctx.quality?.level ?? ctx.quality) === 'low');
   _col.copy(_cold).lerp(_hot, Math.min(1, dry * 0.5 + ab * 0.5)).multiplyScalar(gain(K_FACE));
+  if (NEW) _col.setRGB(0.012, 0.009, 0.007);   // (plume.js draws the glow of the turbine face)
   for (const n of u.nozzleFaces) n.material.color.copy(_col);
   // control surfaces (ctl = lagged stick: pitch + = nose up, roll + = right, yaw + = nose right)
   const c = plane.ctl || { pitch: 0, roll: 0, yaw: 0 }, gp = plane.gearPos ?? (plane.gear ? 1 : 0), U = u.hi;
@@ -1227,6 +1285,15 @@ export function animateJet(jet, plane, dt) {
   const ph = u.t % 1.3, on = ph < 0.05 || (ph > 0.16 && ph < 0.21);
   u.strobeHalos[0].visible = u.strobeHalos[1].visible = on;
   u.strobeHalos[2].visible = (u.t % 1.0) < 0.12;   // red beacon on the belly
+  if (NEW) {   // glare of a lamp: a fixed angle on the eye, hardly visible in daylight (it used to be a 0.4 m white ball); formation strips = paint by day
+    uGlass.value = ctx.hangar?.open ? 0.5 : 2.6;
+    const d = _v.copy(ctx.camera.position).sub(jet.position).length(), gl = clamp(ctx.hangar?.open ? 0 : 0.007 * d, 0.1, 2.4) * (1 + 0.8 * nf), I = 0.22 + 0.78 * sstep(0.02, 0.5, nf);
+    const hs = u.navHalos; u.haloCol ??= hs.concat(u.strobeHalos).map(h => h.material.color.clone());
+    hs.forEach((h, i) => { h.scale.setScalar(gl * 2); h.material.color.copy(u.haloCol[i]).multiplyScalar(I); });
+    u.strobeHalos.forEach((h, i) => { h.scale.setScalar(gl * (i < 2 ? 5 : 3.5)); h.material.color.copy(u.haloCol[i + 3]).multiplyScalar(0.8 + 1.6 * I); });
+    MATS.form.color.setRGB(0.26 - 0.12 * nf, 0.31 + 0.45 * nf, 0.20 + 0.12 * nf);
+    MATS.navW.color.setScalar(1.2 + 2 * nf); MATS.navR.color.setRGB(1.5 + 2 * nf, 0.08, 0.05); MATS.navG.color.setRGB(0.06, 1.2 + 1.6 * nf, 0.2 + 0.2 * nf);
+  }
   for (const L of [u.hi, u.lo]) for (const s of L.strobes) s.material.color.setScalar(on ? 6 : 0.6);
   for (const b of u.batches) b.update();   // part matrices, material slots (after every transform / colour above)
 }

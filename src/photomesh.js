@@ -25,7 +25,7 @@
 //    Hidden-tile LRU; tiles are re-requested from the HTTP cache otherwise.
 // Toggle: key 0 (Digit0; K is the Cobra manoeuvre in flight.js), or URL ?photomesh=1 (default OFF). ?pmdebug tints tiles by LOD (red L0, green L1, blue L2).
 import { ctx, THREE } from './ctx.js';
-import { ATMOS_GLSL, ATM_UNIFORMS } from './sky.js';
+import { ATMOS_GLSL, ATM_UNIFORMS, LOOK } from './sky.js';
 import { L } from './i18n.js';
 
 const Q = new URLSearchParams(location.search);
@@ -446,7 +446,8 @@ function patchMaterial(m) {
   vPmW = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xz;
 #else
   vPmW = (modelMatrix * vec4(transformed, 1.0)).xz;
-#endif`);
+#endif`)
+      .replace('gl_Position = bClip(p);', 'gl_Position = bClip(p); vPmW = p.xz;');   // buildings_look.js
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', '#include <common>\n' + PM_GLSL_PARS)
       .replace(/void\s+main\s*\(\s*\)\s*\{/, m => m + PM_GLSL_DISCARD);
@@ -462,7 +463,7 @@ function patchForeign() {
   ctx.scene.traverse(o => {
     if (!o.isMesh || !o.material || Array.isArray(o.material)) return;
     const key = o.material.customProgramCacheKey?.() || '';
-    if (/tirol-buildings|tirol-trees/.test(key) || o === ctx.water?.bridgeMesh) { if (!o.material.userData.pmPatched) { patchMaterial(o.material); n++; } }
+    if (/tirol-(buildings|bld-look|trees)/.test(key) || o === ctx.water?.bridgeMesh) { if (!o.material.userData.pmPatched) { patchMaterial(o.material); n++; } }
   });
   return n;
 }
@@ -499,6 +500,7 @@ void main() {
   vec3 n = normalize(vN);
   float hag = vAux.x * 127.5, ao = vAux.y, bld = vAux.z, fh = max(vAux.w * 6.375, 2.4);
   vec3 photo = texture2D(map, vUv).rgb * uGain;
+  ${LOOK ? 'photo = photoAlbedo(photo);' : ''}
   float l0 = dot(photo, vec3(0.2126, 0.7152, 0.0722));
   photo = max(mix(vec3(l0), photo, 1.06), 0.0);
   // walls: steep triangles next to an OSM footprint -> facade colour + windows + ground AO instead of the smeared photo

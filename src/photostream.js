@@ -79,7 +79,9 @@ float psMaskW(sampler2D m, vec2 uv) { vec4 k = textureLod(m, uv, 0.0); return cl
       float lod = 0.5 * log2(max(max(dot(gx, gx), dot(gy, gy)), 1e-20)) + psWin${i}.z;
       float w = clamp((textureLod(psMask, uv, 0.0).${'rgba'[i]} - 0.5) * 2.0, 0.0, 1.0) * (1.0 - smoothstep(4.5, 5.5, lod));
       if (w > 0.0) {
-        vec3 c = textureGrad(psTex${i}, uv, gx, gy).rgb * psGain;
+        vec3 c = textureGrad(psTex${i}, uv, gx, gy).rgb * psGain;${i < 2 ? '' : `
+        // local contrast (grounddetail.js, medium and up): crop rows, mowing swaths, paths and kerbs stand out from the 1.5 - 3 m average around them
+        if (detQ > 0.5 && pBlur < 1.01 && lod < 2.5) c = max(c + (c - textureLod(psTex${i}, uv, max(lod, 0.0) + 2.6).rgb * psGain) * (0.48 * (1.0 - smoothstep(1.0, 2.5, lod))), c * 0.62);`}
         #ifdef PS_DEBUG
         c = mix(c, ${DBG_TINT[i]} * dot(c, vec3(0.33)) * 1.6, 0.45);
         #endif

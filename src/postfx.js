@@ -32,7 +32,7 @@ void main() {
   float l = max(c.r, max(c.g, c.b));
   float soft = clamp(l - uThreshold + uKnee, 0.0, 2.0 * uKnee); soft = soft * soft / (4.0 * uKnee + 1e-4);
   c *= max(soft, l - uThreshold) / max(l, 1e-4);
-  gl_FragColor = vec4(min(c, vec3(64.0)), 1.0);
+  gl_FragColor = vec4(min(max(c, vec3(0.0)), vec3(64.0)), 1.0);   // (max first: a NaN becomes 0, not a white star)
 }`;
 const BLOOM_DOWN_FS = /* glsl */`
 uniform sampler2D tSrc; uniform vec2 uTexel; varying vec2 vUv;
@@ -90,22 +90,28 @@ class Bloom {
 }
 
 // ---- ambient occlusion from the logarithmic depth buffer (half resolution)
-// view-space position from the log depth: w = 2^(d * log2(far + 1)) - 1 (three.js logdepthbuf), normals from the depth
+// view-space position from the scene depth (tjW: main.js, chunk tj_depth), normals from the depth
 // neighbours (smaller difference wins -> no smearing over silhouettes). 10 samples on a spiral, radius in metres grows with
 // distance (contact shading on the jet, street canyons / building feet in town), fades out by ~1.6 km. Output: R = AO,
 // G = linear depth (for the depth-aware blur and upsample). Sky / far pixels -> AO 1.
+// Depth is read with texelFetch and every position is rebuilt at the CENTRE of the texel that was read. (Before, a half-res
+// pixel sampled the depth exactly between four texels: rounding picked another row every few lines, depth and position did not
+// belong together, and tilted surfaces - wings, fuselage, the river - occluded themselves in horizontal stripes.)
 const AO_FS = /* glsl */`
-uniform sampler2D tDepth; uniform mat4 uProjInv; uniform float uLogF, uProjScale, uTime; uniform vec2 uTexel, uUV, uUVMax;
+#include <tj_depth>
+uniform sampler2D tDepth; uniform mat4 uProjInv; uniform float uProjScale, uTime; uniform vec2 uTexel, uUV, uUVMax;
 varying vec2 vUv;
-// uv = view uv 0..1; the depth lives in the [0, uUV] part of its texture (dynamic resolution)
-float linZ(vec2 uv) { float d = texture2D(tDepth, min(clamp(uv, 0.0, 1.0) * uUV, uUVMax)).x; return d >= 0.99999 ? 1e6 : exp2(d * uLogF) - 1.0; }
-vec3 viewPos(vec2 uv, float z) { vec4 v = uProjInv * vec4(uv * 2.0 - 1.0, 1.0, 1.0); vec3 r = v.xyz / v.w; return r / -r.z * z; }
+ivec2 gMax;   // last pixel of the drawn part (dynamic resolution: the depth lives in the lower left sub-rectangle)
+float linZ(ivec2 q) { return tjW(texelFetch(tDepth, clamp(q, ivec2(0), gMax), 0).x); }
+vec3 viewPos(ivec2 q, float z) { vec4 v = uProjInv * vec4((vec2(q) + 0.5) * uTexel * 2.0 - 1.0, 1.0, 1.0); vec3 r = v.xyz / v.w; return r / -r.z * z; }
+vec3 at(ivec2 q) { return viewPos(q, linZ(q)); }
 void main() {
-  float z = linZ(vUv);
+  gMax = ivec2(1.0 / uTexel + 0.5) - 1;
+  ivec2 c = ivec2(gl_FragCoord.xy) * 2;
+  float z = linZ(c);
   if (z > 2500.0) { gl_FragColor = vec4(1.0, z, 0.0, 1.0); return; }
-  vec3 p = viewPos(vUv, z);
-  vec3 pl = viewPos(vUv - vec2(uTexel.x, 0.0), linZ(vUv - vec2(uTexel.x, 0.0))), pr = viewPos(vUv + vec2(uTexel.x, 0.0), linZ(vUv + vec2(uTexel.x, 0.0)));
-  vec3 pd = viewPos(vUv - vec2(0.0, uTexel.y), linZ(vUv - vec2(0.0, uTexel.y))), pu = viewPos(vUv + vec2(0.0, uTexel.y), linZ(vUv + vec2(0.0, uTexel.y)));
+  vec3 p = viewPos(c, z);
+  vec3 pl = at(c - ivec2(1, 0)), pr = at(c + ivec2(1, 0)), pd = at(c - ivec2(0, 1)), pu = at(c + ivec2(0, 1));
   vec3 dx = abs(pr.z - p.z) < abs(p.z - pl.z) ? pr - p : p - pl;
   vec3 dy = abs(pu.z - p.z) < abs(p.z - pd.z) ? pu - p : p - pd;
   vec3 n = normalize(cross(dx, dy));
@@ -120,9 +126,9 @@ void main() {
   for (int i = 0; i < N; i++) {
     float a = (float(i) + noise) * 2.39996 + uTime;
     float r = (float(i) + 0.5 + noise * 0.5) / float(N);
-    vec2 uv = vUv + vec2(cos(a), sin(a)) * r * r * rpx * uTexel * 2.0;   // uTexel = full-res texel; AO buffer = half res
-    vec3 q = viewPos(uv, linZ(uv));
-    vec3 v = q - p; float vv = dot(v, v), vl = sqrt(vv);
+    ivec2 o = ivec2(round(vec2(cos(a), sin(a)) * r * r * rpx * 2.0));
+    if (o == ivec2(0)) continue;                      // the pixel itself occludes nothing
+    vec3 v = at(c + o) - p; float vv = dot(v, v), vl = sqrt(vv);
     occ += max(dot(n, v) / max(vl, 1e-3) - 0.12, 0.0) * (1.0 - smoothstep(R * 0.5, R, vl));
   }
   float ao = 1.0 - occ / float(N) * 1.6;
@@ -166,6 +172,7 @@ void main() {
 // taps). Sky = depth at far; its exposed brightness weights it, so dark cloud bodies (drawn without depth) block the light
 // like mountains and buildings do. The final pass adds sun-coloured in-scatter where the way is open.
 const SHAFT_FS = /* glsl */`
+#include <tj_depth>
 uniform sampler2D tScene, tDepth; uniform vec2 uSun, uUV, uUVMax; uniform float uExposure;
 varying vec2 vUv;
 void main() {
@@ -176,15 +183,16 @@ void main() {
     if (any(greaterThan(abs(p - 0.5), vec2(0.5)))) { acc += 0.7; continue; }
     vec2 q = min(p * uUV, uUVMax);
     float l = dot(texture2D(tScene, q).rgb, vec3(0.2126, 0.7152, 0.0722)) * uExposure;
-    acc += step(0.99999, texture2D(tDepth, q).x) * smoothstep(0.2, 1.1, l);
+    acc += step(9e5, tjW(texture2D(tDepth, q).x)) * smoothstep(0.2, 1.1, l);
   }
   gl_FragColor = vec4(acc / 12.0);
 }`;
 
 // ---- final merged pass (flare + grade + exposure + ACES + sRGB + dither + AO + bloom)
 const FINAL_FS = /* glsl */`
+#include <tj_depth>
 uniform sampler2D tScene, tBloom, tAO, tDepth, tExp, tShaft;
-uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uLogF, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure, uRays;
+uniform vec2 uSun, uAOSize, uUV, uUVMax, uAOUV; uniform float uVis, uAspect, uNight, uBloomOn, uBloomStr, uAOOn, uAOStr, uExposure, uRays;
 uniform vec3 uSunCol, uTint; uniform vec4 uGrade, uAuto; uniform vec2 uFlash;
 varying vec2 vUv;
 float disc(vec2 p, float r, float soft) { return 1.0 - smoothstep(r * (1.0 - soft), r, length(p)); }
@@ -211,8 +219,8 @@ void main() {
   vec2 sUv = min(vUv * uUV, uUVMax);   // (dynamic resolution: bilinear upsample of the valid part)
   vec3 col = texture2D(tScene, sUv).rgb;
   if (uAOOn > 0.5) {
-    float d = texture2D(tDepth, sUv).x;
-    if (d < 0.99999) col *= mix(1.0, aoUp(exp2(d * uLogF) - 1.0), uAOStr);
+    float z = tjW(texture2D(tDepth, sUv).x);
+    if (z < 9e5) col *= mix(1.0, aoUp(z), uAOStr);
   }
   if (uBloomOn > 0.5) col += texture2D(tBloom, vUv).rgb * uBloomStr;
   vec2 asp = vec2(uAspect, 1.0);
@@ -273,16 +281,16 @@ export class PostPipeline {
     this.w = 1; this.h = 1;
     const HF = THREE.HalfFloatType;
     this.sceneRT = new THREE.WebGLRenderTarget(1, 1, { type: HF });
-    this.sceneRT.depthTexture = new THREE.DepthTexture(1, 1, THREE.UnsignedIntType);
+    this.sceneRT.depthTexture = new THREE.DepthTexture(1, 1, ctx.revZ ? THREE.FloatType : THREE.UnsignedIntType);
     this.pingRT = new THREE.WebGLRenderTarget(1, 1, { type: HF, depthBuffer: false });
     this.ldrRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });   // RGBA8, sRGB-encoded values (AA input)
     this.aoRT = new THREE.WebGLRenderTarget(1, 1, { type: HF, format: THREE.RGFormat, depthBuffer: false });
     this.aoRT2 = this.aoRT.clone();
     this.shaftRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });
     this.shaftMat = mat(SHAFT_FS, { tScene: { value: null }, tDepth: { value: this.sceneRT.depthTexture }, uSun: { value: new THREE.Vector2() },
-      uUV: { value: null }, uUVMax: { value: null }, uExposure: { value: 1 } });   // (uv extents: set per frame)
+      uUV: { value: null }, uUVMax: { value: null }, uExposure: { value: 1 }, uLogF: { value: 1 } });   // (uv extents: set per frame)
     this.lumRT = new THREE.WebGLRenderTarget(64, 32, { type: HF, format: THREE.RGFormat, depthBuffer: false, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
-    this.expRT = [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false }));
+    this.expRT = [0, 1].map(() => new THREE.WebGLRenderTarget(1, 1, { type: THREE.FloatType, format: THREE.RedFormat, depthBuffer: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }));
     this.expI = 0; this.expFirst = true;
     this.bloom = new Bloom();
     // dynamic resolution: valid uv extent of the scene targets / AO targets (+ clamps half a texel inside)
@@ -382,7 +390,7 @@ export class PostPipeline {
     } finally { scene.matrixWorldAutoUpdate = au; }
     let cur = this.sceneRT;
     if (this.clouds && this.clouds.enabled !== false) { this.clouds.render(renderer, this.pingRT, this.sceneRT, dt, false); cur = this.pingRT; this.stats.passes++; }
-    const logF = Math.log2(camera.far + 1);
+    const logF = ctx.depthK(camera);
     if (this.aoOn) {
       const A = this.aoMat.uniforms;
       A.uProjInv.value.copy(camera.projectionMatrixInverse); A.uLogF.value = logF;
@@ -403,7 +411,7 @@ export class PostPipeline {
     }
     if (U.uRays.value > 0.002) {
       const S = this.shaftMat.uniforms;
-      S.tScene.value = cur.texture; S.uSun.value.copy(U.uSun.value); S.uUV.value = this.uv; S.uUVMax.value = this.uvMax; S.uExposure.value = renderer.toneMappingExposure;
+      S.tScene.value = cur.texture; S.uSun.value.copy(U.uSun.value); S.uUV.value = this.uv; S.uUVMax.value = this.uvMax; S.uExposure.value = renderer.toneMappingExposure; S.uLogF.value = logF;
       this.blit(this.shaftMat, this.shaftRT);
       U.tShaft.value = this.shaftRT.texture;
     }

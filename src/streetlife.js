@@ -99,12 +99,12 @@ async function buildIndex() {
   }
   fineSlot = new Map();
   const cnt = [];
-  for (let i = 0; i < keys.length; i++) { let s = fineSlot.get(keys[i]); if (s === undefined) { fineSlot.set(keys[i], s = cnt.length); cnt.push(0); } cnt[s]++; }
+  for (let i = 0; i < keys.length; i++) { if (!(i & 4095)) await slice(); let s = fineSlot.get(keys[i]); if (s === undefined) { fineSlot.set(keys[i], s = cnt.length); cnt.push(0); } cnt[s]++; }
   fineStart = new Int32Array(cnt.length + 1);
   for (let i = 0; i < cnt.length; i++) fineStart[i + 1] = fineStart[i] + cnt[i];
   fineSeg = new Int32Array(segs.length);
   const fill = fineStart.slice(0, cnt.length);
-  for (let i = 0; i < segs.length; i++) fineSeg[fill[fineSlot.get(keys[i])]++] = segs[i];
+  for (let i = 0; i < segs.length; i++) { if (!(i & 4095)) await slice(); fineSeg[fill[fineSlot.get(keys[i])]++] = segs[i]; }
   await slice();
   // 3) lamps along the streets of urban cells
   const L = [];
@@ -129,7 +129,7 @@ async function buildIndex() {
       const ck = ckey(Math.floor(x / CELL), Math.floor(z / CELL));
       (lampCells.get(ck) || lampCells.set(ck, []).get(ck)).push(id);
     }
-    if (!(k & 63)) await slice();
+    if (!(k & 7)) await slice();
   }
   LAMP = new Float32Array(L); nLamps = L.length / 8;
   life.stats.segments = segs.length; life.stats.lamps = nLamps;
@@ -221,7 +221,7 @@ function* genCell(c) {
 }
 
 // ---------------------------------------------------------------------------------------------- GPU objects
-let lv = LEVEL.medium, parked = null, points = null, poles = null, pools = null, lampMat = null, poolMat = null;
+let lv = LEVEL.medium, parked = null, points = null, poles = null, pools = null, lampMat = null, poolMat = null, poleMat = null;
 const U = {
   uDmg: { value: Array.from({ length: MAX_DMG }, () => new THREE.Vector4()) }, uDmgN: { value: 0 }, uDmgNow: { value: 0 }, uPoolR: { value: 400 },
 };
@@ -330,6 +330,16 @@ function poleGeometry() {     // unit height; +x = towards the street: pole, arm
   return g;
 }
 
+// (in init, with stand-ins: compiled behind the loading screen, perf.js stub)
+function makeMaterials() {
+  const T = ctx.traffic, S = ctx.perf?.stub;
+  lampMat = new THREE.ShaderMaterial({ vertexShader: LAMP_VS, fragmentShader: LAMP_FS, uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {}]), transparent: true, depthWrite: false, fog: true });
+  Object.assign(lampMat.uniforms, { uScale: T.uniforms.uScale, uMinPx: T.uniforms.uMinPx, uI: T.uniforms.uI, uDmg: U.uDmg, uDmgN: U.uDmgN, uDmgNow: U.uDmgNow });
+  poolMat = new THREE.ShaderMaterial({ vertexShader: POOL_VS, fragmentShader: POOL_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    uniforms: { uI: T.uniforms.uI, uPoolR: U.uPoolR, uGain: { value: +(Q.get('poolgain') ?? 0.2) }, uDmg: U.uDmg, uDmgN: U.uDmgN, uDmgNow: U.uDmgNow } });
+  poleMat = new THREE.MeshLambertMaterial({ vertexColors: true });
+  if (S) { S(THREE.Points, lampMat, { position: 3, aL: 4 }); S(THREE.InstancedMesh, poleMat, { position: 3, normal: 3, color: 3 }); S(THREE.InstancedMesh, poolMat, { position: 3, normal: 3, uv: 2 }, { aP: 2 }); }
+}
 function makeObjects() {
   const T = ctx.traffic, scene = ctx.scene;
   // parked cars: traffic.js body shader, static instances
@@ -350,16 +360,12 @@ function makeObjects() {
   }
   lg.setAttribute('position', new THREE.BufferAttribute(lp, 3)); lg.setAttribute('aL', new THREE.BufferAttribute(la, 4));
   lg.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6);
-  lampMat = new THREE.ShaderMaterial({ vertexShader: LAMP_VS, fragmentShader: LAMP_FS, uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog, {}]), transparent: true, depthWrite: false, fog: true });
-  Object.assign(lampMat.uniforms, { uScale: T.uniforms.uScale, uMinPx: T.uniforms.uMinPx, uI: T.uniforms.uI, uDmg: U.uDmg, uDmgN: U.uDmgN, uDmgNow: U.uDmgNow });
   points = new THREE.Points(lg, lampMat); points.frustumCulled = false; points.name = 'streetLamps'; points.renderOrder = -6;
   // poles + light pools near the camera
-  poles = new THREE.InstancedMesh(poleGeometry(), new THREE.MeshLambertMaterial({ vertexColors: true }), MAXPOLES);
+  poles = new THREE.InstancedMesh(poleGeometry(), poleMat, MAXPOLES);
   poles.count = 0; poles.frustumCulled = false; poles.name = 'lampPoles';
   const qg = new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2);
   qg.setAttribute('aP', new THREE.InstancedBufferAttribute(new Float32Array(MAXPOLES * 2), 2).setUsage(THREE.DynamicDrawUsage));
-  poolMat = new THREE.ShaderMaterial({ vertexShader: POOL_VS, fragmentShader: POOL_FS, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    uniforms: { uI: T.uniforms.uI, uPoolR: U.uPoolR, uGain: { value: +(Q.get('poolgain') ?? 0.2) }, uDmg: U.uDmg, uDmgN: U.uDmgN, uDmgNow: U.uDmgNow } });
   pools = new THREE.InstancedMesh(qg, poolMat, MAXPOLES); pools.count = 0; pools.frustumCulled = false; pools.name = 'lampPools'; pools.renderOrder = -7;
   scene.add(parked, points, poles, pools);
 }
@@ -473,8 +479,8 @@ async function build() {
   for (let i = 0; i < 600 && !ctx.traffic?.ready; i++) await new Promise(r => setTimeout(r, 200));
   if (!ctx.traffic?.ready || !ctx.traffic.paths) return;
   const t0 = performance.now();
-  await buildIndex();
-  makeObjects();
+  await buildIndex(); await ctx.perf?.yield?.();
+  makeObjects(); await ctx.perf?.yield?.();
   setLevel();
   ctx.onQualityChange?.push(() => setLevel());
   life.stats.ms = Math.round(performance.now() - t0);
@@ -485,6 +491,8 @@ async function build() {
 export async function init() {
   if (!ctx.world || Q.get('streetlife') === '0' || Q.get('traffic') === '0') return;
   ctx.streetlife = life;
+  if (!ctx.traffic?.uniforms) return;
+  makeMaterials();
   build().catch(e => console.error('streetlife', e));
 }
 

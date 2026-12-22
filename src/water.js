@@ -240,7 +240,8 @@ void main() {
   gl_Position = projectionMatrix * mv;
   #include <logdepthbuf_vertex>
 }`;
-const FS = /* glsl */`
+// (?water=0: the look before, to compare)
+const FS_OLD = /* glsl */`
 uniform sampler2D tN1, tN2, tHor;
 uniform float uTime, uMtn;
 uniform vec3 uShallow, uDeep, uFoam;
@@ -321,25 +322,142 @@ void main() {
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
+const FS = /* glsl */`
+uniform sampler2D tN1, tN2, tHor;
+uniform float uTime, uMtn;
+uniform vec3 uShallow, uDeep, uFoam, uLake, uLakeSh;
+uniform vec2 uDrift;
+varying vec3 vW; varying vec4 vA; varying vec2 vPier;
+#include <common>
+#include <logdepthbuf_pars_fragment>
+${ATMOS_GLSL}
+${SHADOW_GLSL}
+vec2 slp(sampler2D t, vec2 uv) { return texture2D(t, uv).rg * 2.0 - 1.0; }
+void main() {
+  #include <logdepthbuf_fragment>
+  vec3 off = vW - cameraPosition; float dist = length(off); vec3 rd = off / dist;
+  float edge = vA.x; vec2 flow = vA.yz; float sp = length(flow);
+  float still = 1.0 - smoothstep(0.05, 0.4, sp);
+  vec2 fl = flow + uDrift;
+  // direction to the nearest bank = down the gradient of the bank distance (constant per triangle)
+  vec2 jx = dFdx(vW.xz), jy = dFdy(vW.xz); float ex = dFdx(edge), ey = dFdy(edge), dt = jx.x * jy.y - jx.y * jy.x;
+  vec2 toB = abs(dt) > 1e-9 ? -vec2(ex * jy.y - ey * jx.y, ey * jx.x - ex * jy.x) / dt : vec2(0.0);
+  float fp = max(length(jx), length(jy)), fpn = min(length(jx), length(jy));
+  // flow map: two phases half a period apart, cross-faded (no stretching where the direction changes)
+  const float T = 5.0;
+  float ph0 = fract(uTime / T), ph1 = fract(uTime / T + 0.5), w0 = 1.0 - abs(1.0 - 2.0 * ph0), w1 = 1.0 - w0;
+  vec2 p = vW.xz, o0 = fl * ph0 * T, o1 = fl * ph1 * T;
+  // smooth and rough patches (boils, gusts) drifting with the water
+  vec4 pn = texture2D(atmNoise, (p - fl * uTime * 0.6) / 230.0);
+  float rough = mix(0.45, 1.5, smoothstep(0.3, 0.7, dot(pn, vec4(0.4, 0.3, 0.2, 0.1))));
+  vec2 g = (slp(tN1, (p - o0) / 31.0) * w0 + slp(tN1, (p - o1) / 31.0 + 0.5) * w1) * 0.4;
+  g += slp(tN2, (p + vec2(uTime * 0.31, -uTime * 0.23)) / 53.0) * 0.35 * still;          // wind ripples on still water
+#ifndef WATER_LOW
+  g += (slp(tN2, (p - o0 * 1.25) / 8.5) * w0 + slp(tN2, (p - o1 * 1.25) / 8.5 + 0.37) * w1) * 0.55 * rough;
+  if (fpn < 0.12) {                                                                        // chop, close up only
+    vec2 q = vec2(p.x * 0.8 - p.y * 0.6, p.x * 0.6 + p.y * 0.8), c0 = vec2(o0.x * 0.8 - o0.y * 0.6, o0.x * 0.6 + o0.y * 0.8), c1 = vec2(o1.x * 0.8 - o1.y * 0.6, o1.x * 0.6 + o1.y * 0.8);
+    g += (slp(tN2, (q - c0 * 1.1) / 2.7) * w0 + slp(tN2, (q - c1 * 1.1) / 2.7 + 0.61) * w1) * 0.6 * rough * (1.0 - smoothstep(0.05, 0.12, fpn));
+  }
+#endif
+  // turbulence: banks + pier wakes (Gaussian plume widening downstream)
+  vec2 fd = sp > 0.01 ? flow / sp : vec2(1.0, 0.0);
+  vec2 pr = -vPier;
+  float a = dot(pr, fd), c = dot(pr, vec2(-fd.y, fd.x));
+  float sig = 1.8 + 0.12 * max(a, 0.0);
+  float wake = exp(-c * c / (sig * sig)) * exp(-max(a, 0.0) / 50.0) * smoothstep(-5.0, -1.0, a) * (1.0 - still);
+  wake = max(wake, exp(-dot(pr, pr) / 14.0));
+  float bankT = (1.0 - smoothstep(0.0, 9.0, edge)) * (1.0 - still);
+  float turb = clamp(bankT * 0.6 + wake, 0.0, 1.0);
+  float strength = mix(0.24, 0.09, still) * (1.0 + turb * 1.6) * mix(1.0, 0.4, smoothstep(500.0, 6000.0, dist));
+  vec3 n = normalize(vec3(g.x * strength, 1.0, g.y * strength));
+  // reflection: sky (+ mountains above the local horizon)
+  vec3 R = reflect(rd, n); R.y = abs(R.y);
+  vec3 refl = atmSky(R, 0.0);
+  float tanR = R.y / max(length(R.xz), 1e-4);
+#ifndef WATER_LOW
+  if (uMtn > 0.0) {
+    vec4 hz = texture2D(tHor, vec2(atan(R.x, -R.z) / 6.2831853 + 0.5, 0.5));
+    float m = smoothstep(hz.x + 0.006, hz.x - 0.006, tanR);
+    if (m > 0.0) {
+      float hgt = hz.z * 3000.0 + 500.0;
+      float snow = smoothstep(1900.0, 2500.0, hgt);
+      vec3 alb = mix(vec3(0.032, 0.040, 0.030), vec3(0.30, 0.32, 0.35), snow);
+      vec3 E = atmAmbSky * 0.8 + atmSunCol * max(atmSun.y, 0.0) * 0.55 + atmAlpen * atmLight.z * snow * 0.6;
+      refl = mix(refl, atmApply(alb * E, vW, R * hz.y * 700.0), m * uMtn);
+    }
+    // the near bank (riprap, scrub, trees of uneven height) mirrored in the water in front of it
+    float tb = dot(normalize(R.xz), toB);
+    if (tb > 0.1 && edge < 55.0) {
+      float along = edge / tb, hb = 2.0 + 11.0 * smoothstep(0.3, 0.8, textureLod(atmNoise, (p + R.xz / max(length(R.xz), 1e-3) * along) / 260.0, 1.0).g);
+      float bk = smoothstep(hb, hb * 0.3, tanR * along) * (1.0 - smoothstep(25.0, 50.0, edge)) * smoothstep(0.1, 0.6, tb);
+      refl = mix(refl, vec3(0.030, 0.042, 0.022) * (atmAmbSky + atmSunCol * max(atmSun.y, 0.0) * 0.5), bk * 0.85);
+    }
+  }
+#endif
+  // body: the Inn is grey-green with glacial silt (little depth contrast); lakes are clear: turquoise shelf, dark blue-green depth
+  float jit = (texture2D(atmNoise, p / 9.0).b - 0.5) * 1.6 * (1.0 - smoothstep(0.3, 2.0, fp));   // stony, uneven water line
+  float deep = smoothstep(0.0, mix(16.0, 40.0, still), edge);
+  vec3 body = mix(mix(uShallow, uDeep, deep), mix(uLakeSh, uLake, deep), still);
+  body *= 1.0 + (pn.g - 0.5) * 0.26 * (1.0 - still) + dot(g, normalize(atmSun.xz + 1e-4) + rd.xz) * mix(0.3, 0.16, still) * (1.0 + turb);   // + faces turned to the sun / the eye                                     // silt clouds
+  float sv = atmSunVis(vW + vec3(0.0, 4.0, 0.0)) * mix(1.0, tjSunShadow(vW, vec3(0.0, 1.0, 0.0)), 0.85);   // object shadows: a bit lighter (scattering in the water body)
+  float sunUp = smoothstep(-0.02, 0.03, atmSun.y);
+  vec3 E = atmAmbSky * 0.85 + atmAmbGround * 0.3 + atmSunCol * max(atmSun.y, 0.0) * sv * 0.9;
+  vec3 col = body * E;
+  // Fresnel of a rough surface (Bruneton): the slopes that the filtered normal map no longer shows keep grazing water from turning into a mirror
+  float sg = mix(0.055, 0.03, still) * rough;
+  float F = 0.02 + 0.98 * pow(clamp(1.0 - dot(-rd, n), 0.0, 1.0), 5.0 * exp(-2.69 * sg)) / (1.0 + 22.7 * pow(sg, 1.5));
+  col = mix(col, refl, F);
+  // sun glint (HDR -> bloom)
+  float sm = max(dot(R, atmSun), 0.0);
+  col += atmSunCol * (pow(sm, 1400.0) * 160.0 + pow(sm, 140.0) * 3.0 + pow(sm, 18.0) * 0.06) * sv * sunUp;
+  // foam: groynes / rough stretches of the bank + pier wakes, advected with the flow; fine lace on top of broad patches
+  float fo = 0.0, fk = max(wake, (1.0 - smoothstep(2.0, 5.0, edge)) * (1.0 - still));
+  if (fk > 0.01 && dist < 3000.0) {
+    float fn = texture2D(atmNoise, (p - o0) / 37.0).a * w0 + texture2D(atmNoise, (p - o1) / 37.0 + 0.41).a * w1;
+    float ff = texture2D(atmNoise, (p - o0) / 7.0).a * w0 + texture2D(atmNoise, (p - o1) / 7.0 + 0.23).a * w1;
+    float patchN = texture2D(atmNoise, p / 420.0 + vec2(0.17, 0.53)).g;
+    float patches = smoothstep(0.42, 0.66, patchN);
+    float fa = (1.0 - smoothstep(0.2, 1.0 + 2.0 * patches, edge + jit * 0.6)) * (0.3 + 0.6 * patches) * (1.0 - still) + wake * 1.1;
+    fo = smoothstep(0.66 - fa * 0.42, 0.8 - fa * 0.36, fn * 0.45 + ff * 0.55) * clamp(fa * 1.5, 0.0, 1.0) * (1.0 - smoothstep(1000.0, 3000.0, dist));
+  }
+  col = mix(col, uFoam * E, fo * 0.72);
+  // clean water line: opaque within ~1 m (silt) / ~7 m (clear lake); the dark wet strip comes from the ground showing through
+  float aw = max(0.35, fp * 0.7), alpha = smoothstep(-aw * 0.2, aw, edge + jit * 0.5 - 0.35);
+  alpha *= mix(mix(0.82, 1.0, smoothstep(0.3, 2.5, edge)), mix(0.5, 1.0, smoothstep(0.0, 8.0, edge)), still);
+  alpha = max(alpha, fo * smoothstep(0.0, 0.3, edge));
+  col = atmApply(col, cameraPosition, off);
+  gl_FragColor = vec4(col, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
+const NEW = !/[?&]water=0/.test(location.search);
 const timeU = { value: 0 };
+// 'low' keeps the older, cheaper water (shader and colours)
+function waterLevel(m, low) {
+  const nw = NEW && !low, U = m.uniforms;
+  if (low) m.defines.WATER_LOW = ''; else delete m.defines.WATER_LOW;
+  m.fragmentShader = nw ? FS : FS_OLD; U.uShallow.value = srgb(nw ? 0x7d8d7e : 0x7b8c78); U.uDeep.value = srgb(nw ? 0x63766a : 0x48584a); m.needsUpdate = true;
+  return m;
+}
 function makeMaterial(low) {
   const m = new THREE.ShaderMaterial({
-    defines: low ? { ATM_U: '', WATER_LOW: '' } : { ATM_U: '' },
+    defines: { ATM_U: '' },
     uniforms: {
       ...ATM_UNIFORMS,
       tN1: { value: makeNormalTex(1234, 2, 9, 48) }, tN2: { value: makeNormalTex(987, 6, 26, 72) }, tHor: { value: horTex },
       uTime: timeU, uMtn: { value: 1 }, uDrift: { value: new THREE.Vector2() },
-      uShallow: { value: srgb(0x7b8c78) }, uDeep: { value: srgb(0x48584a) }, uFoam: { value: srgb(0xd8e2de) },
+      uShallow: { value: null }, uDeep: { value: null }, uFoam: { value: srgb(0xd8e2de) },
+      uLake: { value: srgb(0x1a4149) }, uLakeSh: { value: srgb(0x5f9a90) },
       uTol: { value: new THREE.Vector2(1.5, 0.0008) },
     },
     vertexShader: VS, fragmentShader: FS, transparent: true, depthWrite: true, fog: false,
   });
-  return m;
+  return waterLevel(m, low);
 }
 
 // ------------------------------------------------------------------------------------------------ build
 const water = { ready: false, mask: null, maskW: 0, maskH: 0, bridges: [], stats: {} };
-let mat = null, mesh = null, bridgeMesh = null;
+let bridgeMat = null, mat = null, mesh = null, bridgeMesh = null;
 
 function buildMask(polys) {
   const w = ctx.world, MW = 2048, MH = Math.round(MW * w.H / w.W);
@@ -571,7 +689,6 @@ async function build() {
   }
   // split into 6 x 6 km blocks (by triangle centroid) -> frustum culling at block granularity; each block has its own compact
   // vertex buffer.
-  mat = makeMaterial(ctx.quality?.level === 'low');
   mesh = new THREE.Group(); mesh.name = 'water';
   const TILE_X = 6000, tiles = new Map();
   for (let t = 0; t < IDX.length; t += 3) {
@@ -592,11 +709,11 @@ async function build() {
     geo.setAttribute('aPier', new THREE.Float32BufferAttribute(ap, 2));
     geo.setIndex(remap.size > 65535 ? new THREE.BufferAttribute(ix, 1) : new THREE.BufferAttribute(Uint16Array.from(ix), 1));
     geo.computeBoundingSphere(); geo.computeBoundingBox();
-    const m = new THREE.Mesh(geo, mat); m.renderOrder = 1; m.matrixAutoUpdate = false;
+    const m = new THREE.Mesh(geo, mat); m.renderOrder = -8; m.matrixAutoUpdate = false;   // first of the transparents: lamp pools (-7), lights (-6), the storm deck (-5.5) and clouds (-5) lie over it (it writes depth)
     mesh.add(m);
   }
   if (br.geo) {
-    bridgeMesh = new THREE.Mesh(br.geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0, side: THREE.DoubleSide }));
+    bridgeMesh = new THREE.Mesh(br.geo, bridgeMat);
     bridgeMesh.name = 'bridges'; bridgeMesh.castShadow = bridgeMesh.receiveShadow = true;
   }
   Object.assign(water, { mesh, bridgeMesh });
@@ -647,13 +764,16 @@ water.bridgeHit = bridgeHit;
 export async function init() {
   if (!D || !ctx.world) return;
   ctx.water = water;
+  mat = makeMaterial(ctx.quality?.level === 'low');
+  bridgeMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, metalness: 0, side: THREE.DoubleSide });
+  ctx.perf?.stub?.(THREE.Mesh, mat, { position: 3, aW: 4, aPier: 2 }); ctx.perf?.stub?.(THREE.Mesh, bridgeMat, { position: 3, normal: 3, color: 3 }, null, true);
   // built in idle slices once the menu is up (the whole map's water is ~0.5 M triangles: Starnberger See, Walchensee, ...)
   const start = () => (ctx.deferredReady ? build().catch(e => console.error('water', e)) : setTimeout(start, 100));
   setTimeout(start, 30);
   ctx.onQualityChange?.push(q => {
     if (!mat) return;
     const low = q.level === 'low';
-    if (low !== ('WATER_LOW' in mat.defines)) { if (low) mat.defines.WATER_LOW = ''; else delete mat.defines.WATER_LOW; mat.needsUpdate = true; }
+    if (low !== ('WATER_LOW' in mat.defines)) waterLevel(mat, low);
   });
 }
 

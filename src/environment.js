@@ -372,8 +372,10 @@ export async function init() {
     if (!ctx.game.mode || !pl?.alive) return;
     const sp = Math.hypot(wd.x, wd.z); if (sp < 0.5) return;
     const S = hudStyle(), r = 20, m = mapBox(w, h);
-    // the dial sits centred just above the round moving map (never over it), its "WIND" caption between the two
-    const cx = m.cx, cy = m.top - 43, capY = 36;
+    // the dial sits centred just above the round moving map (never over it), its "WIND" caption between the two. Where threats.js
+    // draws the radar warning dial (free flight, air combat) that one has the place and the wind dial stands to the right of it
+    const rw = ctx.threats?.rwrRect, beside = rw?.r > 0;
+    const cx = beside ? rw.x + rw.r + 12 + r : m.cx, cy = beside ? rw.y : m.top - 43, capY = 36;
     const rel = Math.atan2(wd.x, -wd.z) - Math.atan2(pl.fwd.x, -pl.fwd.z);   // downwind direction relative to the nose
     hx.lineJoin = hx.lineCap = 'round';
     hx.translate(cx, cy);

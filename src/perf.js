@@ -145,10 +145,9 @@ function mark(name) { const t = performance.now(); boot.push([name, Math.round(t
 // long init loops can `if (ctx.perf.shouldYield()) await ctx.perf.yield();` to keep the page responsive
 let sliceT = performance.now();
 const shouldYield = (budgetMs = 12) => performance.now() - sliceT > budgetMs;
-const yieldNow = () => new Promise(r => {
-  const done = () => { sliceT = performance.now(); r(); };
-  if (window.scheduler?.yield) window.scheduler.yield().then(done); else setTimeout(done, 0);
-});
+// (setTimeout, not scheduler.yield(): that one resumes the loop before the next frame is drawn, the picture stuttered for seconds
+// after the start while water.js was building)
+const yieldNow = () => new Promise(r => setTimeout(() => { sliceT = performance.now(); r(); }, 0));
 
 // ------------------------------------------------------------------ frame pacing / dynamic resolution
 // Dynamic resolution, two tiers:
@@ -279,7 +278,9 @@ const upQ = [], upDone = new WeakSet();
 let upHead = 0, up = null;
 // (arrays may already be freed after their upload: count 0)
 const geoBytes = g => { let b = g.index?.array?.byteLength || 0; for (const k in g.attributes) b += g.attributes[k].array?.byteLength || 0; return b; };
-function preupload(obj) { if (obj?.geometry && !upDone.has(obj.geometry)) upQ.push(obj); }
+// (disposed while still in the queue, e.g. a terrain chunk left behind: nothing to upload any more, its arrays may be gone already)
+const upGone = e => { upDone.add(e.target); e.target.removeEventListener('dispose', upGone); };
+function preupload(obj) { const g = obj?.geometry; if (!g || upDone.has(g)) return; upQ.push(obj); g.addEventListener('dispose', upGone); }
 const _upList = [], _upSaved = [];
 function pumpPreupload(budget = UPLOAD_BYTES) {
   if (upHead >= upQ.length) { if (upHead) { upQ.length = 0; upHead = 0; } return 0; }
@@ -293,7 +294,7 @@ function pumpPreupload(budget = UPLOAD_BYTES) {
   while (upHead < upQ.length && (!_upList.length || bytes < budget)) {
     const o = upQ[upHead++], g = o.geometry;
     if (!g || upDone.has(g)) continue;
-    upDone.add(g); bytes += geoBytes(g); _upList.push(o);
+    upDone.add(g); g.removeEventListener('dispose', upGone); bytes += geoBytes(g); _upList.push(o);
   }
   if (!_upList.length) return 0;
   for (const o of _upList) { _upSaved.push(o.visible, o.frustumCulled); o.visible = true; o.frustumCulled = false; }

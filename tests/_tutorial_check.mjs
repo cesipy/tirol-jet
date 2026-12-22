@@ -39,8 +39,9 @@ try {
   const turned = await until(() => window.__tj.tutorial.step() === 5, 40000);
   await page.keyboard.up('KeyS');
   ok('step 6 after a 90° turn', turned, await card());
-  // level the wings (test helper), then the missile step: auto-lock on the practice target ahead, X
-  await page.evaluate(() => { const T = window.__tj, p = T.plane, h = Math.atan2(p.fwd.x, -p.fwd.z); p.q.setFromEuler(new T.THREE.Euler(0, -h, 0, 'YXZ')); p.vel.set(Math.sin(h) * 200, 0, -Math.cos(h) * 200); p.pos.y += 400; T.tutorial.target.g.position.y = p.pos.y + 40; });
+  // level the wings (test helper; bankHold: the autopilot would roll back to the bank of the turn), then the missile step: auto-lock on
+  // the practice target ahead, X
+  await page.evaluate(() => { const T = window.__tj, p = T.plane, h = Math.atan2(p.fwd.x, -p.fwd.z); p.bankHold = NaN; p.q.setFromEuler(new T.THREE.Euler(0, -h, 0, 'YXZ')); p.vel.set(Math.sin(h) * 200, 0, -Math.cos(h) * 200); p.pos.y += 400; T.tutorial.target.g.position.y = p.pos.y + 40; });
   await new Promise(r => setTimeout(r, 300));
   const tg = await page.evaluate(() => { const T = window.__tj, t = T.tutorial.target; return { on: t.on, inTargets: T.targets.includes(t.target), d: Math.round(t.g.position.distanceTo(T.plane.pos)) }; });
   ok('practice target placed ahead', tg.on && tg.inTargets && tg.d > 1500 && tg.d < 4500, JSON.stringify(tg));
@@ -49,7 +50,7 @@ try {
   ok('seeker locks the practice target by itself', locked);
   await page.keyboard.press('KeyX', { delay: 150 });
   ok('step 7 after the missile kill', await until(() => window.__tj.tutorial.step() === 6, 25000), await card());
-  await page.evaluate(() => { const T = window.__tj, p = T.plane, h = Math.atan2(p.fwd.x, -p.fwd.z); p.q.setFromEuler(new T.THREE.Euler(0, -h, 0, 'YXZ')); });
+  await page.evaluate(() => { const T = window.__tj, p = T.plane, h = Math.atan2(p.fwd.x, -p.fwd.z); p.bankHold = NaN; p.q.setFromEuler(new T.THREE.Euler(0, -h, 0, 'YXZ')); });
   await until(() => { const T = window.__tj; return T.tutorial.target.g.position.distanceTo(T.plane.pos) < 1100; }, 20000);
   await shot('7-gun'); console.log('  ', await card());
   await page.evaluate(() => { const T = window.__tj, p = T.plane, r = T.tutorial.target.g.position.clone().sub(p.pos).normalize(); p.q.setFromUnitVectors(new T.THREE.Vector3(0, 0, -1), r); });

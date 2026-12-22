@@ -140,13 +140,75 @@ test('belly landing with gear up is a crash', { skip }, () => {
   assert.ok(r.crashed, 'crash expected');
 });
 
+test('belly landing text only for a gentle gear-up touchdown on flat ground, not for a climbing jet that meets a slope', { skip }, () => {
+  const s = airborne(3, 80, 90, 0.3); s.vel.y = -2;
+  assert.match(String(run(s, C(), flatEnv(), 3).crashed), /Belly landing/);
+  const up = airborne(30, 90, 90, 0.8); up.vel.y = 2;   // flying east and climbing gently, the hillside climbs faster
+  const r = run(up, C(), flatEnv({ heightAt: x => Math.max(0, (x - 200) * 0.17) }), 20);
+  assert.ok(up.vel.y > 1, 'still climbing'); assert.equal(r.crashed, 'CRASHED!');
+});
+
+test('a landing that bounces is graded: every contact reports a touchdown, the worst sink counts, the full stop reports "landed"', { skip }, () => {
+  const s = airborne(5, 100, 90, 0.3); s.gear = true; s.gearPos = 1; s.vel.y = -2; s.airT = 30; s.flown = true;   // over the threshold, too fast
+  const tds = []; let lifts = 0, landed = 0, sink1 = 0;
+  // stick pulled right after the first contact: the jet hops for < 3 s, comes down harder, then rolls out with brakes
+  run(s, p => C({ pitch: p.onGround ? (lifts ? 0 : 0.5) : lifts ? THREE.MathUtils.clamp((-1.5 - p.vel.y) * 0.25, -1, 1) : 0, throttleDelta: -1, brake: lifts && p.onGround ? 1 : 0, airbrake: lifts ? 1 : 0 }), flatEnv(), 60, (p, ev) => {
+    if (ev.liftoff) lifts++;
+    if (ev.touchdown) { tds.push(p.tdSink); sink1 ||= p.tdSink; }
+    if (ev.landed) landed++;
+    return landed > 0;
+  });
+  assert.ok(lifts >= 1, 'the approach bounced');
+  assert.ok(tds.length >= 2, `touchdowns reported: ${tds.length}`);
+  assert.ok(tds.at(-1) >= sink1 - 1e-9, `graded with the hardest contact (${tds.map(v => v.toFixed(2)).join(', ')})`);
+  assert.equal(landed, 1, 'the full stop is reported once');
+  // taxiing on and hopping without a real flight in between is no second landing
+  assert.equal(s.flown, false); assert.equal(s.landRoll, false);
+});
+
+test('hands off, the flight path stays put in climbs, dives and banked climbs', { skip }, () => {
+  const path = s => Math.asin(s.vel.y / s.vel.length()) / DEG;
+  for (const [gam, bank] of [[45, 0], [20, 0], [-20, 0], [30, 30]]) {
+    const s = airborne(3000, 230, 90, 0.9);
+    s.q.setFromEuler(new THREE.Euler(gam * DEG, -90 * DEG, -bank * DEG, 'YXZ'));
+    s.vel.set(0, 0, -1).applyQuaternion(s.q).multiplyScalar(230);
+    run(s, C(), flatEnv(), 1.5);   // settle the angle of attack
+    const g0 = path(s); run(s, C(), flatEnv(), 8);
+    assert.ok(Math.abs(path(s) - g0) < 2, `γ ${gam}°, bank ${bank}°: path went from ${g0.toFixed(1)}° to ${path(s).toFixed(1)}° in 8 s`);
+  }
+});
+
+test('no STALL warning in a hard pull that still climbs', { skip }, () => {
+  let warned = 0, n = 0;
+  for (const v of [90, 105, 120, 135]) {
+    const s = airborne(1500, v, 90, 1.0);
+    run(s, C({ pitch: 1, throttleDelta: 1 }), flatEnv(), 4, st => { if (st.vs > 2 && st.speed > 75) { n++; if (st.stall) warned++; } return false; });
+  }
+  assert.ok(n > 200, 'pulled'); assert.equal(warned, 0, `STALL shown in ${warned} of ${n} frames`);
+});
+
+test('STALL stays on for a whole stalled descent, but not while a hard pull ends a dive', { skip }, () => {
+  // idle, the stick holds the altitude until the wing gives up; then it falls with full back stick
+  const s = airborne(4000, 80, 90, 0); let n = 0, on = 0;
+  for (let i = 0; i < 60 * 45; i++) {
+    F.flightStep(s, C({ pitch: Math.max(-1, Math.min(1, 0.15 - 0.25 * s.vs)), throttleDelta: -1 }), flatEnv(), DT);
+    if (i > 60 * 10) { n++; if (s.stall) on++; }
+  }
+  assert.ok(s.vs < -15 && s.aoa > 22, `falling at the limit (vs ${s.vs.toFixed(0)} m/s, aoa ${s.aoa.toFixed(0)}°)`);
+  assert.equal(on, n, `STALL in ${on} of ${n} frames`);
+  // 110 m/s, 25° down, then full back stick: the wing pulls well over 1 g at its limit, that is no stall
+  const d = airborne(4000, 110, 0, 1.0), tilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -25 * DEG); d.q.premultiply(tilt); d.vel.applyQuaternion(tilt);
+  let warned = 0, m = 0; run(d, C({ pitch: 1, throttleDelta: 1 }), flatEnv(), 6, st => { if (st.gLoad > 1.5 && st.aoa > 22.5 && st.speed < 140) { m++; if (st.stall) warned++; } return st.vs > 0; });
+  assert.ok(m > 60, 'pulled out'); assert.equal(warned, 0, `STALL in ${warned} of ${m} frames of the pull-out`);
+});
+
 test('fuzz: 5 min of random stick + turbulence + gusty wind never yields NaN and stays inside Mach 2.5', { skip }, () => {
   const rnd = seeded(42), s = airborne(4000, 220, 90, 0.8), wind = new THREE.Vector3(), env = flatEnv({ heightAt: () => -1e4, wind, turbulence: 1, rand: seeded(7) });
   let c = C(), maxM = 0;
   for (let t = 0; t < 300; t += DT) {
     if (rnd() < 0.03) c = C({ pitch: rnd() * 2 - 1, roll: rnd() * 2 - 1, yaw: rnd() * 2 - 1, throttleDelta: rnd() * 2 - 1, airbrake: rnd() < 0.2 ? 1 : 0, gearToggle: rnd() < 0.01 });
     wind.set(Math.sin(t) * 15, Math.sin(t * 3.1) * 5, Math.cos(t * 0.7) * 15);
-    F.flightStep(s, c, env, rnd() < 0.05 ? 0.05 : DT);   // occasional long frames (main.js caps dt at 0.05)
+    F.flightStep(s, c, env, rnd() < 0.05 ? 0.1 : DT);   // occasional long frames (main.js caps dt at 0.1)
     assert.ok(finite(s), `NaN at t=${t.toFixed(2)}`);
     maxM = Math.max(maxM, s.mach);
   }

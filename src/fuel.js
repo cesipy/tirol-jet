@@ -88,7 +88,7 @@ function refill(fuel = startFuel(ctx.game.mode)) { S.fuel = fuel; S.rounds = FUE
 // ---------------------------------------------------------------- ground service at LOWI
 function needsService() {
   const m = ctx.missiles, b = ctx.bombs, hp = ctx.player?.health;
-  return S.fuel < FUEL.internalKg - 5 || S.rounds < FUEL.gunRounds || (m && m.stock < m.max) || (b && b.max && b.stock < b.max) || (b && b.faebMax && b.faebStock < b.faebMax) || (hp != null && hp < 100);
+  return S.fuel < FUEL.internalKg - 5 || S.rounds < FUEL.gunRounds || (m && m.stock < m.max) || (b && b.max && b.stock < b.max) || (b && b.faebMax && b.faebStock < b.faebMax) || !!ctx.threats?.needsRefill?.() || (hp != null && hp < 100);
 }
 function service(dt) {
   const P = ctx.plane;

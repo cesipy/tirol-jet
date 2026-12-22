@@ -75,6 +75,7 @@ export function makeState() {
     fwd: new V3(0, 0, -1), up: new V3(0, 1, 0), right: new V3(1, 0, 0),
     throttle: 0.7, engine: 0.75, gear: false, gearPos: 0, airbrake: 0,
     onGround: false, parkBrake: false, gHdg: 0, gPitch: 0, gSpeed: 0, airT: 0, landRoll: false,
+    flown: false, tdSink: 0,   // really flown (> 3 s in the air) since the last full stop · sink rate at touchdown (worst of a bounce, m/s)
     ctl: { pitch: 0, roll: 0, yaw: 0 }, bankHold: NaN, _pr: 0, _agl: 1e9,
     speed: 0, aoa: 0, beta: 0, gLoad: 1, mach: 0, vs: 0, stall: false, thrust: 0, brake: false,
     cobra: { active: false, aoa: 0, t: 0, rec: false, block: '', latch: false, phi0: 0 },
@@ -156,15 +157,18 @@ function common(s, c, h) {
   s.ctl.yaw = lag(s.ctl.yaw, clamp(c.yaw || 0, -1, 1), 3, 6);
 }
 
+const slopeAt = (env, x, z) => Math.abs(env.heightAt(x + 10, z) - env.heightAt(x - 10, z)) / 20 + Math.abs(env.heightAt(x, z + 10) - env.heightAt(x, z - 10)) / 20;
+
 function airStep(s, c, env, h) {
   axes(s); s._agl = s.pos.y - env.heightAt(s.pos.x, s.pos.z); forces(s, env);
   const { V, qbar, alpha, beta } = aero, m = s.mass || FM.mass, W = m * FM.g;
   _a.copy(_F).divideScalar(m); _a.y -= FM.g;
   s.gLoad = (_F.dot(s.up)) / W;
   // ---- fly-by-wire pitch: G command with neutral stick = flight-path hold (bank compensated), α limiter
-  const Vc = Math.max(V, 20), cosG = Math.sqrt(Math.max(0, 1 - _vh.y * _vh.y)), cy = _ld.y;
-  const holdFull = cosG / Math.max(cy, 0.5);
-  const nzHold = cy >= 0.5 ? holdFull : THREE.MathUtils.lerp(1, holdFull, smooth(0.15, 0.5, cy));
+  // (γ = climb angle, φ = bank: _ld.y = cos γ · cos φ; the path stays straight with n · cos φ = cos γ)
+  const Vc = Math.max(V, 20), cosG = Math.sqrt(Math.max(0, 1 - _vh.y * _vh.y)), cosB = _ld.y / Math.max(cosG, 1e-3);
+  const holdFull = cosG / Math.max(cosB, 0.5);
+  const nzHold = cosB >= 0.5 ? holdFull : THREE.MathUtils.lerp(cosG, holdFull, smooth(0.15, 0.5, cosB));
   const p = s.ctl.pitch, pe = Math.sign(p) * Math.pow(Math.abs(p), 1.4);
   const nzCmd = pe >= 0 ? nzHold + pe * (FM.nzMax - nzHold) : nzHold + pe * (nzHold - FM.nzMin);
   const cl0 = FM.CL0 + FM.CLflaps * s.gearPos;
@@ -240,9 +244,11 @@ function airStep(s, c, env, h) {
   // translation
   s.vel.addScaledVector(_a, h);
   s.pos.addScaledVector(s.vel, h);
-  s.airT += h;
+  s.airT += h; if (s.airT > 3) s.flown = true;
   s.speed = V; s.aoa = alpha / DEG; s.beta = beta / DEG; s.mach = aero.M; s.vs = s.vel.y;
-  s.stall = !cb.active && ((alpha > FM.aLim - 1.5 * DEG && s.gLoad < nzCmd - 0.4 && V < 140 && !cb.rec) || V < 50);   // FCS-managed post-stall: no STALL warning
+  // STALL = at the α limit and the wing no longer holds the flight path: the path bends down, or the jet already sinks and the wing cannot
+  // bend it up again (a hard pull that only misses the commanded g is not one); FCS-managed post-stall: no STALL warning
+  s.stall = !cb.active && ((alpha > FM.aLim - 1.5 * DEG && s.gLoad < nzHold + (s.vs < -3 ? 0.3 : -0.05) && V < 140 && !cb.rec) || V < 50);
   s.brake = false;
   // ---- ground contact
   axes(s);
@@ -253,27 +259,28 @@ function airStep(s, c, env, h) {
   if (noseY < env.heightAt(noseX, noseZ) + 0.3 && !(s.gearPos > 0.95 && Math.abs(pitch) < 0.3 && s.pos.y - FM.gearH > gh - 0.5)) return crashOut(s, 'CRASHED!');
   if (s.gearPos > 0.95 && s.pos.y - FM.gearH <= gh && tipLow > gh) {
     const sink = -s.vel.y;
-    const slope = Math.abs(env.heightAt(s.pos.x + 10, s.pos.z) - env.heightAt(s.pos.x - 10, s.pos.z)) / 20 +
-      Math.abs(env.heightAt(s.pos.x, s.pos.z + 10) - env.heightAt(s.pos.x, s.pos.z - 10)) / 20;
     if (sink > FM.maxSink) return crashOut(s, `Hard landing! (sink ${sink.toFixed(1)} m/s)`);
     if (bank > FM.maxBank) return crashOut(s, 'Wing-tip strike!');
     if (pitch > 16 * DEG) return crashOut(s, 'Tail strike!');
     if (pitch < -6 * DEG) return crashOut(s, 'Nose-gear collapse!');
-    if (slope > 0.14) return crashOut(s, 'Landed on rough terrain!');
+    if (slopeAt(env, s.pos.x, s.pos.z) > 0.14) return crashOut(s, 'Landed on rough terrain!');
     _fh.set(s.fwd.x, 0, s.fwd.z); if (_fh.lengthSq() < 1e-6) _fh.set(0, 0, -1); _fh.normalize();
     s.onGround = true;
     s.gHdg = Math.atan2(_fh.x, -_fh.z);
     s.gPitch = clamp(pitch, 0, FM.tailStrike);
     s.gSpeed = Math.max(0, s.vel.x * _fh.x + s.vel.z * _fh.z);
     s.pos.y = gh + FM.gearH; s.vel.y = 0; s.rates.set(0, 0, 0); s._pr = 0; s.bankHold = NaN;
-    if (s.airT > 3) { events.touchdown = true; s.landRoll = true; s.tdSink = sink; }
+    // a landing that bounces is still one landing: every contact after a real flight counts, graded with the hardest one
+    if (s.flown) { s.tdSink = s.airT > 3 ? sink : Math.max(sink, s.tdSink); events.touchdown = true; s.landRoll = true; }
     s.airT = 0;
     return;
   }
   if (s.pos.y - 1.1 <= gh || tipLow <= gh) {
     const sink = -s.vel.y;
     if (tipLow <= gh && s.pos.y - 1.1 > gh) return crashOut(s, 'Wing-tip hit the ground!');
-    return crashOut(s, s.gearPos < 0.95 && sink < 6 && bank < 20 * DEG ? (s.gearPos > 0.05 ? 'Gear not locked – belly landing!' : 'Belly landing – gear was up!') : 'CRASHED!');
+    // "belly landing" only if it was one: slow, wings level, sinking gently onto flat ground (not a climbing jet that meets a slope)
+    const belly = s.gearPos < 0.95 && sink > -0.5 && sink < 6 && bank < 20 * DEG && pitch > -6 * DEG && pitch < 16 * DEG && V < 120 && slopeAt(env, s.pos.x, s.pos.z) < 0.14;
+    return crashOut(s, belly ? (s.gearPos > 0.05 ? 'Gear not locked – belly landing!' : 'Belly landing – gear was up!') : 'CRASHED!');
   }
 }
 function crashOut(s, reason) { events.crashed = reason; return true; }
@@ -314,7 +321,7 @@ function groundStep(s, c, env, h) {
   const ahead = env.heightAt(s.pos.x + _fh.x * 8, s.pos.z + _fh.z * 8);
   if (nv > 6 && Math.abs(ahead - gh) / 8 > 0.15) return crashOut(s, rw ? 'CRASHED!' : 'Ran off the runway!');
   // stopped after landing
-  if (s.landRoll && nv < 0.5) { s.landRoll = false; events.landed = true; }
+  if (s.landRoll && nv < 0.5) { s.landRoll = s.flown = false; events.landed = true; }
   // lift-off
   if (_F.y > W * 1.002) {
     s.onGround = false; s.airT = 0; s.landRoll = false;
@@ -381,7 +388,7 @@ function clearState(s) {
   jolt.shake = jolt.turb = 0;
   s.rates.set(0, 0, 0); s.turb.set(0, 0, 0); s._pr = 0; s.bankHold = NaN; s._agl = 1e9;
   s.ctl.pitch = s.ctl.roll = s.ctl.yaw = 0;
-  s.airT = 0; s.landRoll = false; s.stall = false; s.danger = false; s.out = false; s.alive = true; s.doomed = false;
+  s.airT = 0; s.landRoll = s.flown = false; s.tdSink = 0; s.stall = false; s.danger = false; s.out = false; s.alive = true; s.doomed = false;
   Object.assign(s.cobra, { active: false, aoa: 0, t: 0, rec: false, block: '', latch: false, phi0: 0 });
 }
 // spawn in the air at pos with heading (deg)
@@ -439,9 +446,9 @@ export function initFlight() {
   baseFov = ctx.camera.fov;
   ctx.spawnPlane = mode => spawnStart(mode);
   buildWreck();   // pooled crash-site meshes: built now so main.js pre-compiles their shaders behind the loading screen
-  ctx.resetHooks.push(() => { clearWreck(); safeBuf.length = 0; safeClock = safeAcc = 0; });   // new game: no wreck, no remembered spots
+  ctx.resetHooks.push(() => { clearWreck(); safeBuf.length = 0; safeClock = safeAcc = 0; gearPress = cobraPress = false; });   // new game: no wreck, no remembered spots, no pending keys
   ctx.input.onPress((code, e) => {
-    if (code === 'KeyG') gearPress = true; else if (code === 'KeyK') cobraPress = true;
+    if (ctx.game.mode && !ctx.game.paused) { if (code === 'KeyG') gearPress = true; else if (code === 'KeyK') cobraPress = true; }   // (pressed in the menu: nothing on resume)
     const sh = shiftHold;
     if (isShift(code) && !sh.down) Object.assign(sh, { down: true, combo: false, thr: plane.throttle, park: plane.parkBrake, t: performance.now() });
     if (SHIFT_COMBOS.includes(code) && e?.shiftKey) {
@@ -455,7 +462,8 @@ export function initFlight() {
   ctx.statHooks?.push(
     () => {
       const g = plane.gLoad, col = g > 8 ? '#ff5040' : g > 6 ? '#ffd040' : '';
-      return fmt('G', col ? `<b style="color:${col}">${g.toFixed(1)}</b>` : g.toFixed(1)) + ` &nbsp;<span class="k">AoA</span>${plane.aoa.toFixed(0)}°`;
+      const a = plane.onGround && plane.gSpeed < 10 ? 0 : Math.round(plane.aoa) || 0;   // (parked: the wind alone would show an angle)
+      return fmt('G', col ? `<b style="color:${col}">${g.toFixed(1)}</b>` : g.toFixed(1)) + ` &nbsp;<span class="k">AoA</span>${a}°`;
     },
     () => fmt('M', plane.mach.toFixed(2)) + ` &nbsp;<span class="k">VS</span>${plane.vs >= 0 ? '+' : ''}${Math.round(plane.vs)} m/s`,
     () => {
@@ -667,12 +675,15 @@ export function stepPlane(dt) {
   jolt.turb *= Math.exp(-dt / 1.2);
   const ev = flightStep(plane, controls, env, dt);
   if (ev.crashed) { crash(ev.crashed); return; }
-  if (ev.liftoff) ctx.emit('liftoff', { speed: plane.gSpeed || plane.speed, ...runwayPos(plane.pos) });
+  // a bounce can touch down and lift off within one frame: report the two in the order they happened (the last one is the state now)
+  const lift = () => { if (ev.liftoff) ctx.emit('liftoff', { speed: plane.gSpeed || plane.speed, ...runwayPos(plane.pos) }); };
+  if (plane.onGround) lift();
   if (ev.touchdown) {
     ctx.showMsg('Touchdown – brake with B', 2);   // the touchdown chirp is synthesised by audio.js
     const r = runwayPos(plane.pos);
     ctx.emit('touchdown', { sink: plane.tdSink ?? 0, offset: r.across, along: r.along, onRunway: r.on, speed: plane.gSpeed });
   }
+  if (!plane.onGround) lift();
   if (ev.landed) {
     ctx.showMsg('Landed – nice!', 4);
     const r = runwayPos(plane.pos);

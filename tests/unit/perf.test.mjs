@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const { mod, err } = await tryImport('perf.js');
+const { ctx } = (await tryImport('ctx.js')).mod;
 const skip = err || undefined;
 const lvl = (gpu, o = {}) => mod.detectLevel(gpu, { cores: 8, pixels: 2560 * 1440, ...o });
 
@@ -53,5 +54,21 @@ test('software / mobile / unknown', { skip }, () => {
   assert.equal(lvl('Mali-G78'), 'low');
   assert.equal(lvl(''), 'medium');
   assert.equal(lvl('', { cores: 2 }), 'low');
+});
+test('yield lets the browser draw: a new task, not scheduler.yield (that one continues before the next frame)', { skip }, async () => {
+  let used = 0; const had = globalThis.scheduler; globalThis.scheduler = { yield: () => { used++; return Promise.resolve(); } };
+  try { let task = false; setTimeout(() => { task = true; }, 0); await ctx.perf.yield(); assert.equal(used, 0); assert.ok(task, 'other tasks got their turn'); }
+  finally { if (had === undefined) delete globalThis.scheduler; else globalThis.scheduler = had; }
+});
+test('upload queue: a geometry disposed while it waits is not uploaded, the others are, each once', { skip }, () => {
+  const T = ctx.THREE, drawn = [], geo = () => new T.BufferGeometry().setAttribute('position', new T.BufferAttribute(new Float32Array(9), 3));
+  const r0 = ctx.renderer; ctx.renderer = { autoClear: true, getRenderTarget: () => null, setRenderTarget() {}, render: s => { for (const o of s.children) drawn.push(o.geometry); } };
+  try {
+    const a = geo(), gone = geo(), b = geo(), m = new T.MeshBasicMaterial();
+    for (const g of [a, gone, b, a]) ctx.perf.preupload(new T.Mesh(g, m));
+    gone.dispose(); for (const k in gone.attributes) gone.attributes[k].array = null;   // as world.js does after an upload
+    for (let i = 0; i < 4; i++) ctx.perf.pumpPreupload();
+    assert.deepEqual(drawn.map(g => (g === a ? 'a' : g === b ? 'b' : 'gone')), ['a', 'b']);
+  } finally { ctx.renderer = r0; }
 });
 await assertImports(test);

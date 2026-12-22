@@ -151,7 +151,7 @@ function savePhoto() {
   }, 'image/png');
   const fl = $('photoFlash');
   if (fl) { fl.style.transition = 'none'; fl.style.opacity = '0.7'; requestAnimationFrame(() => { fl.style.transition = ''; fl.style.opacity = '0'; }); }
-  ctx.audio.tone?.(1800, 900, 0.06, 0.05, 'triangle');
+  ctx.audio.tone?.(1800, 900, 0.06, 0.05, 'triangle', true);   // shutter (the game is paused: past the gate)
 }
 function updatePhotoCamera(dt) {
   const cam = ctx.camera, P = ctx.plane, keys = ctx.input.keys;

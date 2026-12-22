@@ -75,6 +75,25 @@ test('GP impact: exactly one ctx.blast call, kind he, energy 1, sound delay pass
   ctx.buildingTopAt = undefined;
 });
 
+test('bombImpact: a hit also counts for combat units, drones and balloons inside the blast, not only for the ground sites', { skip }, () => {
+  ctx.blast = stubBlast; const seen = [], off = ctx.on('bombImpact', d => seen.push(d.hit)), P = V(1500, GROUND, 1500), had = ctx.targets.slice();
+  const drop = t => { ctx.targets.length = 0; if (t) ctx.targets.push({ alive: true, radius: 5, hit() {}, ...t }); ctx.bombs.detonate(P.clone(), 1, 250); return seen.pop(); };
+  try {
+    assert.equal(drop(null), false, 'open field');
+    assert.equal(drop({ kind: 'vehicle', pos: V(1540, GROUND, 1500) }), true, 'convoy vehicle 40 m away');
+    assert.equal(drop({ kind: 'balloon', pos: V(1500, GROUND + 60, 1500) }), true, 'balloon 60 m above');
+    assert.equal(drop({ kind: 'vehicle', pos: V(1900, GROUND, 1500) }), false, '400 m away');
+    assert.equal(drop({ kind: 'flare', pos: V(1510, GROUND, 1500) }), false, 'a flare is no target');
+    assert.equal(drop({ kind: 'vehicle', pos: V(1540, GROUND, 1500), alive: false }), false, 'already destroyed');
+    // fuel-air bomb: the same rule as the kills (faeb.js): helicopters low above the ground, never fast jets
+    const faeb = t => { ctx.targets.length = 0; ctx.targets.push({ alive: true, radius: 5, combat: true, hit() {}, ...t }); ctx.bombs.detonateFaeb(P.clone()); return seen.pop(); };
+    assert.equal(faeb({ kind: 'vehicle', pos: V(1900, GROUND, 1500) }), true, 'fuel-air bomb: vehicle 400 m away');
+    assert.equal(faeb({ kind: 'heli', pos: V(1900, GROUND + 100, 1500) }), true, 'fuel-air bomb: low helicopter');
+    assert.equal(faeb({ kind: 'bomber', pos: V(1900, GROUND + 200, 1500) }), false, 'fuel-air bomb: a bomber passing 200 m above is not destroyed, so no hit');
+    for (let i = 0; i < 6; i++) B.update(1 / 60, i / 60);   // (their craters follow a few frames later: not in the next test)
+  } finally { off(); ctx.targets.length = 0; ctx.targets.push(...had); }
+});
+
 test('cluster: one ctx.blast call for the whole pattern (points + spread), every bomblet still makes its crater', { skip }, () => {
   ctx.blast = stubBlast; calls.length = 0;
   ctx.game.mode = 'free';

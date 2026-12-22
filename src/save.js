@@ -1,7 +1,8 @@
 // One save profile in localStorage: key 'tiroljet.v1' = JSON
 //   { v: 1, settings, records, stats, livery, unlocks, medals, xp, logbook, hints, home, meta }
 // API (also ctx.save): get(path, def), set(path, value) (debounced write, ~0.3 s; flushed on pagehide), del(path), flush(),
-// exportJSON() -> string, importJSON(text) -> bool (replaces the profile; old keys are not read again), data (live object).
+// exportJSON() -> string, importJSON(text) -> bool (replaces the profile; old keys are not read again; anything that is not a
+// Tirol Jet profile is refused), adopt(text) -> bool (another tab wrote the profile: see below), data (live object).
 // Paths are dotted: save.get('settings.quality'), save.set('records.raceBest', 93.4).
 // Migration: every legacy 'tiroljet_*' key in OLD_KEYS is read ONCE (on the first load that sees it) into its path; the keys
 // it has read are listed in meta.migrated, so they are never read again. The old keys are not deleted (this version).
@@ -33,6 +34,28 @@ export const OLD_KEYS = [
 ];
 const blank = () => ({ v: 1, settings: {}, records: {}, stats: {}, livery: {}, unlocks: { liveries: [] }, medals: {}, xp: 0, logbook: [], hints: {}, home: null, meta: { migrated: [] } });
 
+// Type of the values other modules read: a wrong one (hand-edited or damaged file) is dropped and the default applies, instead of
+// stopping the boot later on. Unknown keys stay as they are.
+const TYPES = {
+  settings: { quality: 'string', difficulty: 'string', start: 'string', weather: 'string', tod: 'string', view: 'string', lang: 'string', fuel: 'string',
+    sound: 'boolean', invert: 'boolean', killcam: 'boolean', minizoom: 'number' },
+  records: { raceBest: 'number', combatBest: 'number', landingBest: 'object' },
+  livery: { id: 'string', custom: 'object' },
+  medals: { race: 'string' },
+  hints: { tutorialDone: 'boolean', gputipDismissed: 'boolean' },
+};
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+function typed(sec, types) {
+  for (const [k, t] of Object.entries(types)) {
+    if (!(k in sec)) continue;
+    if (t === 'number' && typeof sec[k] === 'string') sec[k] = num(sec[k].trim());   // "93.4" -> 93.4
+    if (t === 'object' ? !isObj(sec[k]) : typeof sec[k] !== t) delete sec[k];
+  }
+}
+// is this parsed JSON a Tirol Jet profile? (a random .json file must not replace the player's progress)
+const SECTIONS = ['settings', 'records', 'stats', 'livery', 'unlocks', 'medals', 'xp', 'logbook', 'hints'];
+const isProfile = o => isObj(o) && o.v === 1 && (o.game === undefined || o.game === 'Tirol Jet') && SECTIONS.some(k => k in o);
+
 function walk(o, path, make) {
   const ks = String(path).split('.'); let cur = o;
   for (let i = 0; i < ks.length - 1; i++) {
@@ -54,7 +77,10 @@ function normalise(o) {
     else d[k] = b;
   }
   for (const k of Object.keys(o)) if (!(k in d)) d[k] = o[k];   // keep unknown sections of newer versions
-  if (!Array.isArray(d.unlocks.liveries)) d.unlocks.liveries = [];
+  for (const k of Object.keys(TYPES)) typed(d[k], TYPES[k]);
+  for (const k of Object.keys(d.stats)) if (!Number.isFinite(d.stats[k])) delete d.stats[k];
+  d.logbook = d.logbook.filter(isObj);
+  d.unlocks.liveries = Array.isArray(d.unlocks.liveries) ? d.unlocks.liveries.filter(id => typeof id === 'string') : [];
   if (!Array.isArray(d.meta.migrated)) d.meta.migrated = [];
   d.v = 1;
   return d;
@@ -64,6 +90,7 @@ export function createSave(storage, { delay = 300, timers = globalThis } = {}) {
   const get0 = k => { try { return storage?.getItem(k) ?? null; } catch (e) { return null; } };
   const raw = get0(KEY);
   let data = normalise(raw ? json(raw) : null), timer = null, dirty = false;
+  const touched = new Set();   // paths changed since the last write (adopt() keeps them)
   const migrated = [];
   // one-time read of the legacy keys (only those not read before; a value already in the profile wins)
   for (const [key, path, dec] of OLD_KEYS) {
@@ -77,7 +104,7 @@ export function createSave(storage, { delay = 300, timers = globalThis } = {}) {
   const write = () => {
     if (timer) { timers.clearTimeout(timer); timer = null; }
     if (!dirty) return true;
-    dirty = false;
+    dirty = false; touched.clear();
     try { storage?.setItem(KEY, JSON.stringify(data)); return true; } catch (e) { console.warn('save: write failed', e); return false; }
   };
   const schedule = () => { dirty = true; if (!timer) timer = timers.setTimeout(write, delay); };
@@ -94,21 +121,34 @@ export function createSave(storage, { delay = 300, timers = globalThis } = {}) {
     set(path, value) {
       const [o, k] = walk(data, path, true);
       if (o[k] === value && (value === null || typeof value !== 'object')) return value;
-      o[k] = value; schedule();
+      o[k] = value; touched.add(path); schedule();
       return value;
     },
-    del(path) { const [o, k] = walk(data, path, false); if (o && k in o) { delete o[k]; schedule(); } },
+    del(path) { const [o, k] = walk(data, path, false); if (o && k in o) { delete o[k]; touched.add(path); schedule(); } },
     // mutate in place (arrays / objects): save.update('logbook', l => { l.push(e); })
     update(path, fn, def) { const cur = api.get(path, def); const r = fn(cur); api.set(path, r === undefined ? cur : r); dirty = true; schedule(); return api.get(path); },
     flush: write,
     exportJSON: () => JSON.stringify({ ...data, exported: new Date().toISOString(), game: 'Tirol Jet' }, null, 1),
     importJSON(text) {
       const o = typeof text === 'string' ? json(text) : text;
-      if (!o || typeof o !== 'object' || Array.isArray(o) || (o.v != null && o.v !== 1)) return false;
+      if (!isProfile(o)) return false;
       const d = normalise(o); delete d.exported; delete d.game;
       // the imported profile replaces this one; legacy keys stay "already read" (they would overwrite nothing anyway)
       d.meta.migrated = [...new Set([...d.meta.migrated, ...OLD_KEYS.map(k => k[0])])];
       data = d; dirty = true; write();
+      ctx.emit?.('saveImported', {});
+      return true;
+    },
+    // the game is open in another tab that has just written the profile: go on from that one, so this tab's next write does not undo
+    // the other's progress; changes made here and not written yet are kept
+    adopt(text) {
+      const o = json(text);
+      if (!isProfile(o)) return false;
+      const old = data; data = normalise(o);
+      for (const p of touched) {
+        const [a, k] = walk(old, p, false), [b, kb] = walk(data, p, true);
+        if (a && k in a) b[kb] = a[k]; else delete b[kb];
+      }
       ctx.emit?.('saveImported', {});
       return true;
     },
@@ -122,6 +162,7 @@ ctx.save = save;
 if (typeof addEventListener === 'function') {
   addEventListener('pagehide', () => save.flush());
   addEventListener('beforeunload', () => save.flush());
+  addEventListener('storage', e => { if (e.key === KEY && e.newValue) save.adopt(e.newValue); });   // (fires only for writes of other tabs)
 }
 // download / pick a file (menu: Einstellungen -> Spielstand)
 export function downloadSave() {

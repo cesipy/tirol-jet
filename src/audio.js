@@ -215,13 +215,13 @@ export function burst(dur, freq, type, vol) {
   s.connect(f).connect(g).connect(A.fx); s.start(); s.stop(t + dur);
   if (type === 'lowpass' && freq < 600 && dur > 1 && vol > 0.4) duck(Math.min(0.5, vol * 0.45), t);   // explosion → duck engine
 }
-// oscillator sweep f1 -> f2 Hz
-export function tone(f1, f2, dur, vol = 0.15, type = 'sine') {
+// oscillator sweep f1 -> f2 Hz. ui: also heard while the game is paused (photo mode), past the gate that mutes the world then
+export function tone(f1, f2, dur, vol = 0.15, type = 'sine', ui = false) {
   if (!A.ac || !A.on || !(vol > 0) || !(dur > 0)) return;
   const ac = A.ac, t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain(); o.type = type;
   o.frequency.setValueAtTime(f1, t); o.frequency.linearRampToValueAtTime(f2, t + dur);
   g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + dur);
-  o.connect(g).connect(A.fx); o.start(); o.stop(t + dur);
+  o.connect(g).connect(ui ? A.mix : A.fx); o.start(); o.stop(t + dur);
 }
 export function toggleAudio() {
   A.on = !A.on;

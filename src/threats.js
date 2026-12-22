@@ -838,6 +838,7 @@ function drawHud(hx, w, h) {
     g.addColorStop(0, 'rgba(255,30,15,0)'); g.addColorStop(1, `rgba(200,12,6,${va.toFixed(3)})`);
     hx.fillStyle = g; hx.fillRect(0, 0, w, h);
   }
+  if (!FIGHT(game.mode)) rwrRect.r = 0;   // no dial: the wind dial (environment.js) takes its place
   if (!FIGHT(game.mode) || game.paused || !plane.alive) return;
   const s = ctx.hudStyle || {};
   HS = { amber: s.amber || '#FFD891', dim: s.amberDim || 'rgba(255,216,145,0.5)', red: s.red || '#FF5A48', halo: s.halo || 'rgba(24,12,4,0.55)' };
@@ -992,13 +993,16 @@ export async function init() {
     },
     active: () => S.active,
     dropFlares,
+    // ground service (fuel.js, combat.js): flares, chaff and towed decoys back to full
+    needsRefill: () => S.flares < T.flares || S.chaff < T.chaff || S.towLeft < T.towed,
+    refill() { S.flares = T.flares; S.chaff = T.chaff; S.towLeft = T.towed; S.flareRegenT = S.chaffRegenT = 0; },
     get cmMode() { return S.cm; }, setCmMode, chaff: chaffs, tow,
     get difficulty() { return DIFF[ctx.game.difficulty] ? ctx.game.difficulty : 'normal'; },
     tune: T, difficulties: DIFF, state: S, emitters, missiles, flares, rwrRect,
   };
   ctx.input.onPress(code => {
     if (code === 'KeyZ') dropFlares();
-    else if (code === 'KeyL' && ctx.game.mode) setCmMode(CM_MODES[(CM_MODES.indexOf(S.cm) + 1) % CM_MODES.length]);
+    else if (code === 'KeyL' && ctx.game.mode && !ctx.game.paused) setCmMode(CM_MODES[(CM_MODES.indexOf(S.cm) + 1) % CM_MODES.length]);
   });
   ctx.resetHooks.push(resetAll);
   ctx.hudHooks.push(drawHud);
@@ -1031,9 +1035,13 @@ export function update(dt, now) {
   if (plane.alive && !S.prevAlive) resetAll();
   if (!plane.alive && S.prevAlive) { for (const m of missiles) if (m.alive) loseMissile(m, 'dead'); S.qF = S.qC = 0; }
   S.prevAlive = plane.alive;
-  if (!FIGHT(game.mode) || ctx.tutorialActive) {   // race mode / tutorial: nothing lives here
+  if (!FIGHT(game.mode)) {   // race mode: nothing lives here
     if (missiles.some(m => m.alive) || flares.some(f => f.alive) || chaffs.some(c => c.alive) || tow.out) resetAll();
     S.active = false; flushParticles(); flushChaff(); return;
+  }
+  if (ctx.tutorialActive) {   // tutorial: no SAMs and no missiles, but the flares / chaff its last step asks for do work
+    S.active = false; S.flareCd -= dt;
+    updateFlares(dt); updateChaff(dt); flushParticles(); flushChaff(); return;
   }
   if (plane.alive) S.sinceSpawn += dt;
   S.active = computeActive();

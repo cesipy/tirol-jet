@@ -136,8 +136,15 @@ function layoutTapeZones(w, h) {
   m[0] = 6; m[1] = y0 - 18; m[2] = 170; m[3] = y0 + 106;
   m[4] = cx - 86; m[5] = h - 90; m[6] = cx + 86; m[7] = h - 52;
 }
+// where the instruments are right now (CSS px), for the texts other modules place next to them: bottom of the mission banner, right / top
+// edge of the instrument cluster (0: hidden), right / top edge of the altitude tape with its captions; onTape(box): does it touch a tape?
+const LAY = ctx.hudLayout = { missionB: 0, statsR: 0, statsT: 0, altR: 0, altT: 0,
+  onTape(x0, y0, x1, y1) { const z = zTape; for (let i = 0; i < z.length; i += 4) if (x1 > z[i] && x0 < z[i + 2] && y1 > z[i + 1] && y0 < z[i + 3]) return true; return false; } };
 function readDomZones() {   // layout reads: only a few times per second (and on resize / menu / font changes)
   nDom = 0;
+  const mb = missionEl.getBoundingClientRect(), sb = statsEl.getBoundingClientRect();
+  LAY.missionB = mb.height > 0 ? mb.bottom : 0; LAY.statsR = sb.width > 0 ? sb.right : 0; LAY.statsT = sb.width > 0 ? sb.top : 0;
+  LAY.altR = zTape[10]; LAY.altT = zTape[9];
   for (let i = 0; i < domZoneEls.length; i++) {
     const r = domZoneEls[i]?.getBoundingClientRect(); if (!r) continue;
     if (r.width > 0 && r.height > 0) { zDom[nDom++] = r.left - 6; zDom[nDom++] = r.top - 6; zDom[nDom++] = r.right + 6; zDom[nDom++] = r.bottom + 6; }
@@ -146,14 +153,14 @@ function readDomZones() {   // layout reads: only a few times per second (and on
   mapOn = m.width > 0 && m.height > 0;
   if (mapOn) { zMap[0] = m.left + m.width / 2; zMap[1] = m.top + m.height / 2; zMap[2] = Math.max(m.width, m.height) / 2 + 8; zMap[3] = m.top; }
 }
-// RWR (threats.js, centred above the map) + wind dial (environment.js, just above the map), and the kill feed / combo /
+// RWR (threats.js, centred above the map) + wind dial (environment.js, just above the map or right of the RWR), and the kill feed / combo /
 // FEIND lines combat.js stacks in the top-right corner. Cheap: a few numbers, no layout reads.
 function buildModuleZones(w, game) {
   nMod = 0;
   if (mapOn) {
     const rw = ctx.threats?.rwrRect, rwr = FIGHT(game.mode) && rw && rw.r > 0;
     const hw = Math.max(rwr ? rw.r : 0, 30) + 10, top = rwr ? Math.min(rw.y - rw.r - 10, zMap[3] - 76) : zMap[3] - 76;
-    zMod[0] = zMap[0] - hw; zMod[1] = top; zMod[2] = zMap[0] + hw; zMod[3] = zMap[3]; nMod = 4;
+    zMod[0] = zMap[0] - hw; zMod[1] = top; zMod[2] = zMap[0] + (rwr ? rw.r + 62 : hw); zMod[3] = zMap[3]; nMod = 4;   // (wind dial right of the RWR)
   }
   if (game.mode === 'combat') {
     const F = ctx.combat?.feed; let n = 0;
@@ -704,7 +711,7 @@ function drawRadioCaption(w, now) {
   const age = (now - c.at) / 1000; if (age > 2) return;
   hx.globalAlpha = Math.min(1, (2 - age) / 0.4);
   TA = 1; TF = fnt(800, 17);
-  txt(num(mRadio, c.text, mkRadio), w / 2, 88, c.kind === 'missile' ? RED : CREAM);
+  txt(num(mRadio, c.text, mkRadio), w / 2, Math.max(88, LAY.missionB + 16), c.kind === 'missile' ? RED : CREAM);   // (below the mission banner)
   hx.globalAlpha = 1;
 }
 
@@ -748,7 +755,9 @@ function drawGlass(w, h, plane, game, camera, world) {
   headingTape(w, hdg, plane);
   const off = tapeOffset(w), H = tapeHalfH(h), cy = h / 2;
   const air = ctx.wind ? tmpV.copy(plane.vel).sub(ctx.wind) : plane.vel;
-  const kmh = air.length() * 3.6, alt = plane.pos.y, ground = world.heightAt(plane.pos.x, plane.pos.z), agl = alt - ground;
+  // on the ground the tape starts from the wheels: a parked jet shows 0, not the wind; airspeed from 10 m/s (rotation needs it)
+  const gs = plane.onGround === true ? plane.gSpeed || 0 : 0, k = plane.onGround === true ? Math.min(1, gs / 10) : 1;
+  const kmh = (gs + (air.length() - gs) * k) * 3.6, alt = plane.pos.y, ground = world.heightAt(plane.pos.x, plane.pos.z), agl = alt - ground;
   // speed (left)
   const xs = w / 2 - off;
   vTape('spd', xs, cy, kmh, 10, 50, 1.25, -1, H);
@@ -824,7 +833,10 @@ export function drawHUD() {
   if (TF && TF !== hxF) { hx.font = hxF = TF; }
   if (ALIGN[TA] !== hxA) hx.textAlign = hxA = ALIGN[TA];
   if (BASE[TB] !== hxB) hx.textBaseline = hxB = BASE[TB];
-  for (const f of ctx.hudHooks) { hx.save(); f(hx, w, h); hx.restore(); }   // (combat debrief etc. must keep drawing after an ejection)
+  for (const f of ctx.hudHooks) {   // (combat debrief etc. must keep drawing after an ejection)
+    hx.save();
+    try { f(hx, w, h); hx.restore(); } catch (e) { ctx.fail('HUD hook', e); for (let i = 0; i < 9; i++) hx.restore(); }   // (close what it left open; more than enough is harmless)
+  }
   if (due(miniSched, performance.now(), 1000 / 25)) drawMini(plane);   // ~25 Hz; the canvas keeps its last picture in between
 }
 
@@ -853,6 +865,7 @@ function buildBezel() {
   return c;
 }
 const labXY = new Float32Array(48); let nLab = 0;   // label anchors drawn this pass (wide ranges)
+function clipMap() { mx.save(); mx.beginPath(); mx.arc(MR, MR, MAP_R, 0, 7); mx.clip(); }
 function drawMini(plane) {
   const { world, game } = ctx;
   if (!bezel) bezel = buildBezel();
@@ -860,8 +873,7 @@ function drawMini(plane) {
   mx.setTransform(mini.width / MSZ, 0, 0, mini.width / MSZ, 0, 0);
   mx.clearRect(0, 0, MSZ, MSZ);
   mcx = plane.pos.x; mcz = plane.pos.z;
-  mx.save();
-  mx.beginPath(); mx.arc(MR, MR, MAP_R, 0, 7); mx.clip();
+  clipMap();
   mx.fillStyle = NIGHT; mx.fillRect(0, 0, MSZ, MSZ);
   const s = miniBase.width / world.WM;   // base px per metre
   mx.drawImage(miniBase, (mcx - world.X0 - RANGE) * s, (mcz - world.Z0 - RANGE) * s, 2 * RANGE * s, 2 * RANGE * s, MR - MAP_R, MR - MAP_R, 2 * MAP_R, 2 * MAP_R);
@@ -896,7 +908,10 @@ function drawMini(plane) {
     const n = p.miniName ?? (p.miniName = big ? clean(p.n).toUpperCase() : clean(p.n));
     miniAtlas.draw(mx, MS, MS, big ? fnt(800, 12) : fnt(700, 10), big ? CREAM : 'rgba(230,220,196,0.85)', 1, 0, n, a, b - 6);   // cached halo + fill
   }
-  for (const f of ctx.miniHooks) { mx.save(); f(mx, toMini); mx.restore(); }
+  for (const f of ctx.miniHooks) {
+    mx.save();
+    try { f(mx, toMini); mx.restore(); } catch (e) { ctx.fail('map hook', e); for (let i = 0; i < 9; i++) mx.restore(); clipMap(); }
+  }
   // track line
   const hd = Math.atan2(plane.fwd.x, -plane.fwd.z);
   if (game.mode) {
@@ -968,7 +983,8 @@ export function updateStats(dt) {
   // Text without a label (status words like BRAKE / AIRBRAKE) goes to the annunciator strip.
   const ann = [];
   for (const f of statHooks) {
-    const out = f(); if (!out) continue;
+    let out = ''; try { out = f(); } catch (e) { ctx.fail('stat hook', e); }
+    if (!out) continue;
     for (let part of out.split(/(?=<span class="k">)/)) {
       part = part.replace(/(&nbsp;|\s)+$/g, '').replace(/^(&nbsp;|\s)+/g, '');
       if (!part) continue;

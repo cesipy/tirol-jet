@@ -43,3 +43,13 @@ ctx.emit = (name, data = {}) => {
   if (all) call(all, name, data);
   return l ? l.length : 0;
 };
+
+// ---- a module update or hook that throws: report it (once per place and message) and carry on, so that one broken module cannot
+// freeze the picture for good. main.js and hud.js call this from their loops.
+const failures = new Set();
+ctx.fail = (where, e) => {
+  const k = `${where}: ${e?.message ?? e}`;
+  if (failures.has(k)) return;
+  failures.add(k);
+  if (typeof reportError === 'function') reportError(e); else console.error(k, e);   // reportError: like an uncaught error (tests see it)
+};

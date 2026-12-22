@@ -582,14 +582,23 @@ function updateBomb(b, dt) {
 // Cluster dispenser + bomblets
 // =====================================================================
 const _sa = new V3();
-// bus event 'bombImpact': miss = horizontal distance to the centre of the nearest live site (null: none within 2 km)
+// bus event 'bombImpact': miss = horizontal distance to the centre of the nearest live site (null: none within 2 km);
+// hit = a live site or any other live enemy target inside the effect radius
 function impactEvent(p, cluster, faeb = false) {
   let best = null, bd = 2000;
   for (const s of sites) {
     if (!s.alive || !s.active) continue;
     const d = Math.hypot(p.x - s.center.x, p.z - s.center.z); if (d < bd) { bd = d; best = s; }
   }
-  ctx.emit('bombImpact', { pos: p.clone(), cluster, faeb, miss: best ? bd : null, site: best?.name || null, hit: !!best && bd < (faeb ? FAEB.killR : cluster ? CLU_R : MAX_R) });
+  let hit = !!best && bd < (faeb ? FAEB.killR : cluster ? CLU_R : MAX_R);
+  // air combat units, drones, balloons: a hit if one is inside the radius that damages it (the sites are only live in free flight)
+  for (const tg of ctx.targets) {
+    if (hit) break;
+    if (!tg.alive || tg.kind === 'ground' || tg.kind === 'flare') continue;
+    const d = tg.pos.distanceTo(p);
+    hit = faeb ? faebCatches(tg.combat ? tg.kind : 'heli', d, tg.pos.y - triHeight(tg.pos.x, tg.pos.z)) : d < (cluster ? CLU_R : 0.6 * MAX_R) + (tg.radius || 0);
+  }
+  ctx.emit('bombImpact', { pos: p.clone(), cluster, faeb, miss: best ? bd : null, site: best?.name || null, hit });
 }
 function burstCluster(b) {
   b.alive = false; b.g.visible = false;
@@ -1353,7 +1362,7 @@ function drawHud(hx, w, h) {
     if (s.alive) {
       const y = o.y - 16, col = s === ccip.onTarget ? HS.red : HS.amber;
       hx.beginPath(); hx.moveTo(o.x - 7, y - 8); hx.lineTo(o.x, y); hx.lineTo(o.x + 7, y - 8); stroke2(hx, HS.red, 1.8);
-      text2(hx, `${s.tag} ${(d / 1000).toFixed(1)}`, o.x, y - 13, col);
+      if (!ctx.hudLayout?.onTape(o.x - 34, y - 26, o.x + 34, y - 10)) text2(hx, `${s.tag} ${(d / 1000).toFixed(1)}`, o.x, y - 13, col);   // (not over the tapes)
     } else {
       hx.beginPath(); hx.moveTo(o.x - 5, o.y - 5); hx.lineTo(o.x + 5, o.y + 5); hx.moveTo(o.x + 5, o.y - 5); hx.lineTo(o.x - 5, o.y + 5); stroke2(hx, HS.dim, 1.4);
     }

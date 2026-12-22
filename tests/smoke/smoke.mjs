@@ -60,18 +60,18 @@ async function open(hash = '', query = '') {
   return { page, errors, warnings, loadMs };
 }
 const frames = (page, n = 1) => page.evaluate(n => new Promise(r => { let k = 0; const f = () => (++k >= n ? r() : requestAnimationFrame(f)); requestAnimationFrame(f); }), n);
-// wait until game time advanced by `secs` (sim seconds; main.js caps dt at 50 ms, so slow renderers run slow-mo)
+// wait until game time advanced by `secs` (sim seconds; main.js caps dt at 100 ms, so very slow renderers run slow-mo)
 const simWait = (page, secs, timeout = 240000) => page.evaluate((secs) => new Promise(r => {
   const g = window.__tj.game, t0 = g.t, s0 = performance.now(); let last = performance.now(), acc = 0;
   const f = () => {
     const now = performance.now();
-    // game.t stops when paused/done; fall back to wall clock * 0.05/frame
-    if (g.paused || g.done) acc += Math.min((now - last) / 1000, 0.05); last = now;
+    // game.t stops when paused/done; fall back to the wall clock, at most 0.1 s per frame
+    if (g.paused || g.done) acc += Math.min((now - last) / 1000, 0.1); last = now;
     if (g.t - t0 + acc >= secs || now - s0 > 200000) r(g.t - t0 + acc); else requestAnimationFrame(f);
   };
   requestAnimationFrame(f);
 }), secs);
-// hold a key for n rendered frames (each frame advances the sim by min(real dt, 50 ms))
+// hold a key for n rendered frames (each frame advances the sim by min(real dt, 100 ms))
 async function hold(page, code, n = 8) { await page.keyboard.down(code); await frames(page, n); await page.keyboard.up(code); await frames(page, 1); }
 async function press(page, code) { await page.keyboard.down(code); await frames(page, 2); await page.keyboard.up(code); await frames(page, 2); }
 const st = page => page.evaluate(() => {
@@ -158,8 +158,8 @@ const pose = (page, o) => page.evaluate(o => {
   p.onGround = false; if ('gear' in p) { p.gear = !!o.gear; p.gearPos = o.gear ? 1 : 0; } p.alive = true;
   if (o.throttle !== undefined) { p.throttle = o.throttle; if ('engine' in p) p.engine = o.throttle > 0.9 ? 1.3 : o.throttle; }
   p.rates?.set(0, 0, 0); if (p.ctl) p.ctl.pitch = p.ctl.roll = p.ctl.yaw = 0;
+  if (o.view && c.game.view !== o.view) { c.game.paused = false; document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyC' })); }   // (C works in flight only)
   c.game.paused = !o.run; c.game.msgT = 0; document.getElementById('msg').innerHTML = '';
-  if (o.view && c.game.view !== o.view) document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyC' }));
   if (c.jet) c.jet.visible = c.game.view === 'chase';
   return { x: Math.round(x), z: Math.round(z), y: Math.round(y) };
 }, o);

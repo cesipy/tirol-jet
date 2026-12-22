@@ -38,6 +38,10 @@ renderer.setPixelRatio(quality.pixelRatio);
 renderer.setSize(innerWidth, innerHeight);
 renderer.domElement.id = 'gl';
 document.body.prepend(renderer.domElement);
+// the browser lost the graphics card (driver restart, standby, out of memory): most geometry has left the CPU memory after its upload
+// (perf.js), so the scene cannot be rebuilt in place - stop the flight, write the save and offer a reload (index.html tjFail)
+let gpuLost = false;   // stays paused from then on, whatever is pressed (frame())
+renderer.domElement.addEventListener('webglcontextlost', () => { gpuLost = ctx.game.paused = true; save.flush(); window.tjFail?.('gpu'); });
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, 0.5, 120000);
 Object.assign(ctx, { renderer, scene, camera });
@@ -80,12 +84,21 @@ perf.mark('core modules');
 const OPTIONAL = ['graphics', 'buildings', 'trees', 'missiles', 'effects', 'environment', 'bombs', 'blast', 'damage', 'photostream', 'groundmask', 'water', 'threats', 'photomesh', 'airport', 'airtraffic', 'combat', 'airshow', 'wingman', 'ui', 'hangar', 'traffic', 'streetlife', 'weather', 'tutorial', 'fuel', 'landing', 'logbook', 'padlock'];
 const DEFERRED = new Set(['buildings', 'trees']);
 const optional = [];   // [{ name, m, update }] in OPTIONAL order
-const imports = new Map(OPTIONAL.map(n => [n, import(`./${n}.js`).then(m => ({ m }), e => ({ e }))]));
-const missing = e => String(e).includes('Failed to fetch dynamically imported module') || String(e).includes('Importing a module script failed');
+const fetchFailed = e => /Failed to fetch dynamically|Importing a module script failed|error loading dynamically/i.test(String(e));   // Chrome, Safari, Firefox
+// a dropped connection must not cost a part of the game: try again (with a query, some browsers remember a URL that failed)
+async function load(name) {
+  for (let k = 0; ; k++) {
+    try { return { m: await import(`./${name}.js${k ? `?retry=${k}` : ''}`) }; }
+    catch (e) { if (k === 3 || !fetchFailed(e)) return { e }; }
+    await new Promise(r => setTimeout(r, 500 * (k + 1) ** 2));
+  }
+}
+const imports = new Map(OPTIONAL.map(n => [n, load(n)]));
+const broken = [];   // modules that did not load or start: named in the menu (noteBroken)
 async function initModule(name) {
   const { m, e } = await imports.get(name);
-  if (e) { if (!missing(e)) console.error(name, e); return; }
-  try { await m.init?.(); } catch (err) { console.error(name, err); return; }
+  if (e) { console.error(name, e); broken.push(name); return; }
+  try { await m.init?.(); } catch (err) { console.error(name, err); broken.push(name); return; }
   perf.mark(name);
   const entry = { name, m, update: m.update };
   const at = optional.findIndex(o => OPTIONAL.indexOf(o.name) > OPTIONAL.indexOf(name));
@@ -156,12 +169,13 @@ function startGame(mode) {
   endHold(false);
   if (game.mode) ctx.emit('modeQuit', { mode: game.mode, t: game.t, done: game.done });   // (logbook.js files an unfinished flight)
   game.mode = mode; game.t = 0; game.done = false;
-  ctx.resetHooks.forEach(f => f(mode));
+  for (const f of ctx.resetHooks) { try { f(mode); } catch (e) { ctx.fail('reset hook', e); } }
   ctx.emit('modeStart', { mode, start: startOf(mode) });
   ctx.spawnPlane(mode);
   ctx.timeScale = 1;
   const start = startOf(mode);
   const msg = start !== 'lowi' ? L(`Approach ${STARTS[start].name}<br><span style="font-size:20px">Heading south – towards the Alps</span>`, `Anflug ${STARTS[start].name}<br><span style="font-size:20px">Kurs Süd – Richtung Alpen</span>`)
+    : ctx.tutorialActive ? L('Your first flight<br><span style="font-size:20px">Follow the steps on the card at the top left</span>', 'Dein erster Flug<br><span style="font-size:20px">Folge den Schritten auf der Karte links oben</span>')
     : mode === 'landing' ? (ctx.landing?.briefing?.() || L('Landing check: approach runway 26', 'Landeprüfung: Anflug Piste 26'))
     : mode === 'race' ? L('Let\'s go — fly through the rings!', 'Los geht\'s — fly through the rings!') : mode === 'combat' ? L('Scramble! Hostiles inbound — Exercise Alpenschild', 'Alarmstart! Feindkräfte im Anflug — Übung Alpenschild') : L('Let\'s go — pop the balloons, hunt the drones!', 'Los geht\'s — pop the balloons, hunt the drones!');
   ctx.ui?.openSheet?.(null);
@@ -175,7 +189,7 @@ function startGame(mode) {
   const R = ctx.buildings?.region; if (R?.budget) { hold.bldBudget = R.budget; R.budget = Math.max(R.budget, 12); }
   perf.holdDynRes?.(4);
 }
-function updateHold() {   // wall-clock time (the frame dt is capped at 50 ms, slow loading frames would stretch the hold)
+function updateHold() {   // wall-clock time (the frame dt is capped at 100 ms, slow loading frames would stretch the hold)
   if (!hold) return;
   const now = performance.now() / 1000, d = Math.min(now - (hold.last ?? now), 0.5); hold.last = now;
   hold.t += d;
@@ -198,13 +212,15 @@ function respawn() {
     if (!respawnAirborne()) ctx.spawnPlane(game.mode);
   } else ctx.spawnPlane(game.mode);
 }
+// only these missions end the flight itself; after the race finish or the last balloon (game.done) the jet flies on and can be resumed
+const flightOver = () => game.done && (game.mode === 'combat' || game.mode === 'landing');
 ctx.openMenu = () => openMenu();   // (logbook.js debrief: Menü)
 function openMenu() {
   endHold(false);   // (a start still loading: the menu's Weiterfliegen continues from the spawn)
   ctx.ui?.menuOpened?.();   // ui.js: leaves photo mode, shows the Hangar button if a module registered ctx.openHangar
   game.paused = true;
   $('menu').style.display = 'flex';
-  $('resume').style.display = game.mode && !game.done ? 'block' : 'none';
+  $('resume').style.display = game.mode && !flightOver() ? 'block' : 'none';
   $('restart').style.display = game.mode ? 'block' : 'none';
   const best = save.get('records.raceBest');
   const cbest = +save.get('records.combatBest', 0) || 0;
@@ -232,18 +248,18 @@ function restartKey() {
 ctx.input.onPress((code, e) => {
   if (e?.tjHandled) return;   // ui.js consumed it (Escape closing photo mode or a menu sheet)
   if (ctx.photo?.active && (code === 'KeyC' || code === 'KeyI')) return;
-  if (code === 'Escape') { game.paused && !hold ? (game.mode && !game.done && resume()) : openMenu(); }
-  if (code === 'KeyC') { setView(game.view === 'chase' ? 'cockpit' : 'chase'); save.set('settings.view', game.view); }
+  if (code === 'Escape') { game.paused && !hold ? (game.mode && !flightOver() && resume()) : openMenu(); }
+  if (code === 'KeyC' && game.mode && !game.paused) { setView(game.view === 'chase' ? 'cockpit' : 'chase'); save.set('settings.view', game.view); }
   // Shift+I (plain I sits next to U / O / P and was too easy to hit mid-flight); flight.js keeps Shift from moving the throttle
   if (code === 'KeyI' && e?.shiftKey) { game.invert = !game.invert; save.set('settings.invert', game.invert); ctx.showMsg(game.invert ? L('Pitch inverted<br><span style="font-size:20px">W / ↑ = nose up · ⇧I</span>', 'Pitch invertiert<br><span style="font-size:20px">W / ↑ = Nase hoch · ⇧I</span>') : L('Pitch normal<br><span style="font-size:20px">W / ↑ = nose down · ⇧I</span>', 'Pitch normal<br><span style="font-size:20px">W / ↑ = Nase runter · ⇧I</span>'), 2); }
   if (code === 'KeyM') { const on = toggleAudio(); save.set('settings.sound', on); ctx.showMsg(on ? L('Sound on', 'Ton an') : L('Sound off', 'Ton aus'), 1.2); }   // ui.js syncs the menu switch
   if (code === 'Digit9') restartKey();
 });
 // auto-pause: the window / tab loses focus during a flight -> pause menu, so the jet does not fly on unattended
-// (not while paused: menu, photo mode, hangar, a start still loading; not after the end of a mission). ?noautopause disables.
+// (not while paused: menu, photo mode, hangar, a start still loading; not after the end of the flight). ?noautopause disables.
 const AUTOPAUSE = !new URLSearchParams(location.search).has('noautopause');
 function autoPause() {
-  if (!AUTOPAUSE || !game.mode || game.paused || game.done || hold || ctx.photo?.active || ctx.hangar?.open) return;
+  if (!AUTOPAUSE || !game.mode || game.paused || flightOver() || hold || ctx.photo?.active || ctx.hangar?.open) return;
   openMenu();
 }
 addEventListener('blur', autoPause);
@@ -266,10 +282,12 @@ function frame(tRaf) {
   if (!perf.beginFrame(tRaf)) return;
   const t0 = performance.now();
   // ctx.timeScale (combat kill cam slow motion) scales the simulation dt; UI timers (messages, warning beeps, stats) use real time
-  const rdt = Math.min(clock.getDelta(), 0.05), now = clock.elapsedTime, dt = rdt * (ctx.timeScale ?? 1);
-  updateHold();
+  // cap 0.1 s: real speed down to 10 fps (flight.js steps at 10 ms, missiles.js / combat.js split long frames), a long hitch does not jump
+  const rdt = Math.min(clock.getDelta(), 0.1), now = clock.elapsedTime, dt = rdt * (ctx.timeScale ?? 1);
+  updateHold(); if (gpuLost) game.paused = true;
   if (!game.paused && game.mode) {
-    if (!game.done) game.t += dt;
+    const lined = game.mode === 'race' && game.t === 0 && plane.onGround && plane.gSpeed < 0.5;   // the race clock starts when the jet rolls
+    if (!game.done && !lined) game.t += dt;
     if (plane.alive) stepPlane(dt);
     else if ((plane.deadT -= dt) <= 0) respawn();
   }
@@ -290,7 +308,7 @@ function frame(tRaf) {
   let tb = performance.now(); perf.addTime('sky', tb - ta);
   for (const o of optional) {
     if (!o.update) continue;
-    o.update(dt, now);
+    try { o.update(dt, now); } catch (e) { ctx.fail(o.name, e); }
     ta = performance.now(); perf.addTime(o.name, ta - tb); tb = ta;
   }
   updateAudio();
@@ -298,11 +316,13 @@ function frame(tRaf) {
   { const tu = performance.now(); if (perf.pumpPreupload()) perf.addTime('preupload', performance.now() - tu); }   // budgeted geometry uploads
 
   if (game.msgT > 0 && (game.msgT -= rdt) <= 0) msgEl.innerHTML = '';
-  let warn = ctx.warning?.() || '';
-  if (!warn && plane.alive && !game.paused && game.mode) {
-    if (plane.danger) warn = 'PULL UP';
-    else if (plane.stall) warn = 'STALL';
-    else if (plane.out) warn = 'LEAVING AREA – TURNING BACK';
+  let warn = '';
+  try { warn = ctx.warning?.() || ''; } catch (e) { ctx.fail('warning', e); }
+  if (plane.alive && !game.paused && game.mode) {
+    // the ground comes first: PULL UP beats every other caution except EJECT (effects.js) and GEAR on a normal approach
+    if (plane.danger && !warn.startsWith('EJECT') && !(warn === 'GEAR' && plane.vel.y > -8)) warn = 'PULL UP';
+    else if (!warn && plane.stall) warn = 'STALL';
+    else if (!warn && plane.out) warn = 'LEAVING AREA – TURNING BACK';
   }
   if (warn && !warn.startsWith('LEAVING') && (warnT -= rdt) <= 0) { ctx.audio.tone(950, 950, 0.18, 0.1, 'square'); warnT = 0.45; }
   const wt = warn && (Math.floor(now * 3) % 2 || warn.startsWith('LEAVING')) ? warn : '';
@@ -317,6 +337,18 @@ function frame(tRaf) {
   perf.addTime('render', t2 - t1); perf.addTime('hud', t3 - t2);
   perf.endFrame(t1 - t0 + t3 - t2, t2 - t1);
 }
+// parts that did not load (after the retries) or did not start: say so in the menu instead of offering a mission without enemies
+function noteBroken() {
+  if (!broken.length) return;
+  for (const [id, m] of [['btnCombat', 'combat'], ['btnLanding', 'landing']]) if (broken.includes(m) && $(id)) { $(id).disabled = true; $(id).style.opacity = 0.4; }
+  let el = $('loadNote');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'loadNote'; el.className = 'tip'; $('best')?.after(el);
+    el.addEventListener('click', e => { if (e.target.closest('button')) { save.flush(); location.reload(); } });
+  }
+  el.innerHTML = `<b>${L('Incomplete', 'Unvollständig')}</b> <span>${L('Parts of the game could not be loaded', 'Teile des Spiels konnten nicht geladen werden')} (${broken.join(', ')})</span><button type="button">${L('Reload', 'Neu laden')}</button>`;
+}
+noteBroken();
 $('loading').remove();
 perf.mark('menu shown');
 if (['#race', '#free', '#combat', '#landing'].includes(location.hash)) startGame(location.hash.slice(1)); else openMenu();
@@ -330,6 +362,7 @@ requestAnimationFrame(frame);
     await new Promise(r => setTimeout(r, 0));
     await initModule(name);
   }
+  noteBroken();
   await precompile();
   perf.mark('deferred ready');
   perf.holdDynRes(3);   // let the hitches of the deferred builds pass before judging the frame rate

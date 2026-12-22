@@ -21,7 +21,9 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2314213A'/%3E%3Ccircle cx='20' cy='15' r='6' fill='%23FFC86B'/%3E%3Cpath d='M0 26 6 17 8 19 10 12 11 16 15 9 19 16 23 12 32 22V32H0Z' fill='%23C8102E'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@500;600;700;800;900&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+<!-- loaded without blocking: a slow or blocked font server must not hold up the page (until it answers, the fallback fonts below are used) -->
+<link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@500;600;700;800;900&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<noscript><link href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@500;600;700;800;900&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet"></noscript>
 <style>
   /* ---------------------------------------------------------------------------------------------
      Tirol Jet — visual identity
@@ -117,12 +119,21 @@
   #holdScreen[hidden] { display: none; }
   #holdScreen b { font: 900 56px/1 var(--disp); letter-spacing: .06em; text-transform: uppercase; }
   #holdScreen span { margin-top: 12px; font: italic 20px var(--serif); color: var(--amber); }
-  #credits { position: fixed; left: 18px; bottom: 7px; color: rgba(243,233,210,.85); font: italic 12px var(--serif); text-shadow: 0 0 3px #0C1527; pointer-events: none; }
+  /* in flight one short line with every source (left of the map), the complete text in the menu */
+  #credits { position: fixed; left: 18px; right: 250px; bottom: 7px; color: rgba(243,233,210,.85); font: italic 12px/1.25 var(--serif); text-shadow: 0 0 3px #0C1527; pointer-events: none; }
+  #credits .full { display: none; }
 
   /* while the menu/poster is up, the cockpit instruments are put away */
   body:has(#menu[style*="flex"]) :is(#hud, #stats, #mission, #msg, #warn, #minimap, #streamNote) { display: none !important; }
   body:has(#menu[style*="flex"]) #labels { opacity: .14; }
-  body:has(#menu[style*="flex"]) #credits { left: 50%; transform: translateX(-50%); bottom: 26px; white-space: nowrap; font-size: 11px; color: rgba(243,233,210,.6); z-index: 6; }
+  body:has(#menu[style*="flex"]) #credits { left: 40px; right: 40px; bottom: 22px; text-align: center; text-wrap: balance; font-size: 11px; color: rgba(243,233,210,.72); z-index: 6; }
+  body:has(#menu[style*="flex"]) #credits .full { display: inline; }
+  body:has(#menu[style*="flex"]) #credits .short { display: none; }
+  @media (max-height: 700px), (max-width: 1100px) and (max-height: 860px), (max-width: 760px) {   /* no room under the menu: the short line, below the frame */
+    body:has(#menu[style*="flex"]) #credits { left: 18px; right: 18px; bottom: 2px; font-size: 10px; }
+    body:has(#menu[style*="flex"]) #credits .full { display: none; }
+    body:has(#menu[style*="flex"]) #credits .short { display: inline; }
+  }
 
   /* ================================ HOME SCREEN ================================ */
   /* one column: title + emblem -> three mission tickets in a row -> a quiet secondary row. Controls and settings open as sheets. */
@@ -196,6 +207,7 @@
   #noKeys { display: none; position: fixed; left: 0; right: 0; top: 0; z-index: 50; padding: 12px 16px; background: #C8102E; color: #fff; font: 600 16px/1.35 system-ui, sans-serif; text-align: center; }
   #noKeys i { display: block; font-weight: 400; opacity: .85; }
   @media (hover: none) and (pointer: coarse) { #noKeys { display: block; } }
+  html.has-keys #noKeys { display: none; }   /* (a key was pressed: there is a keyboard, e.g. a tablet with a keyboard case) */
   .tip { display: flex; align-items: center; gap: 10px; margin-top: 12px; padding: 6px 8px 6px 14px; border-radius: 3px; background: rgba(10,16,28,.82);
          border-left: 3px solid var(--amber); font: italic 15px/1.2 var(--serif); color: var(--cream); }
   .tip[hidden] { display: none; }
@@ -324,6 +336,16 @@
   #loading { isolation: isolate; }
   @keyframes ld { 0% { left: -60px; } 100% { left: 100%; } }
 
+  /* ---------- start-up / graphics failure ---------- */
+  #fail { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; text-align: center;
+          background: rgba(7,12,23,.94); color: var(--cream); }
+  #fail[hidden] { display: none; }
+  #fail b { font: 900 44px/1.05 var(--disp); letter-spacing: .05em; text-transform: uppercase; }
+  #fail span { margin-top: 14px; max-width: 34em; font: 20px/1.35 var(--serif); }
+  #fail button { all: unset; cursor: pointer; margin-top: 24px; padding: 10px 22px 8px; border-radius: 3px; background: var(--red); font: 800 16px/1 var(--disp); letter-spacing: .2em; text-transform: uppercase; }
+  #fail button:hover, #fail button:focus-visible { background: var(--red-hi); outline: 2px solid var(--amber); outline-offset: 2px; }
+  #fail small { margin-top: 18px; font: 12px ui-monospace, Menlo, monospace; opacity: .55; }
+
   @media (max-height: 700px) {
     #minimap { width: 172px !important; height: 172px !important; }
     #streamNote { width: 172px; }
@@ -347,6 +369,44 @@
 </style>
 </head>
 <body>
+  <!-- start-up guard, runs before everything else: a browser without WebGL 2 / import maps, a script that does not load or an error while
+       starting shows a message with a reload button instead of an endless loading screen. main.js calls tjFail('gpu') if the browser
+       loses the 3D graphics later on. Texts here, not in i18n.js: they must work when no module runs. -->
+  <div id="fail" role="alertdialog" aria-labelledby="failT" hidden><b id="failT"></b><span id="failS"></span><button type="button" onclick="location.reload()"></button><small id="failD"></small></div>
+  <script>(function () {
+    var de = document.documentElement.lang === 'de', $ = function (id) { return document.getElementById(id); };
+    var T = {
+      old: ['This browser is too old', 'Dieser Browser ist zu alt', 'Tirol Jet needs a current Chrome, Edge, Firefox or Safari (16.4 or newer).', 'Tirol Jet braucht einen aktuellen Chrome, Edge, Firefox oder Safari (ab 16.4).'],
+      webgl: ['No 3D graphics', 'Keine 3D-Grafik', 'The browser offers no WebGL 2. Switch on hardware acceleration in its settings, or try another browser.', 'Der Browser bietet kein WebGL 2. Schalte in seinen Einstellungen die Hardwarebeschleunigung ein oder nimm einen anderen Browser.'],
+      file: ['The game needs a web server', 'Das Spiel braucht einen Webserver', 'It cannot run from an opened file: start tools/serve.py and open the address it prints.', 'Als geöffnete Datei läuft es nicht: starte tools/serve.py und öffne die angezeigte Adresse.'],
+      load: ['The game could not be loaded', 'Das Spiel konnte nicht geladen werden', 'Check the internet connection, then load the page again.', 'Prüf die Internetverbindung und lade die Seite dann neu.'],
+      gpu: ['The 3D graphics stopped', 'Die 3D-Grafik ist ausgefallen', 'The browser lost the graphics card (driver restart, standby or too little memory). Your progress is saved.', 'Der Browser hat die Grafikkarte verloren (Treiber-Neustart, Standby oder zu wenig Speicher). Dein Fortschritt ist gespeichert.']
+    };
+    window.tjFail = function (kind, detail) {
+      var t = T[kind] || T.load;
+      if (!$('fail').hidden && kind === 'load') return;   // the first message is the cause
+      $('failT').textContent = t[de ? 1 : 0]; $('failS').textContent = t[de ? 3 : 2]; $('failD').textContent = detail || '';
+      $('fail').querySelector('button').textContent = de ? 'Neu laden' : 'Reload';
+      $('fail').hidden = false;
+      // the game starts after all (main.js removes #loading): the message goes again
+      if (kind !== 'gpu') var w = setInterval(function () { if (!$('loading')) { $('fail').hidden = true; clearInterval(w); } }, 200);
+    };
+    // only while loading, and only for the game's own code (not a blocked font, an ad blocker or a browser extension). A script of the
+    // program itself: at once; anything else (a data file, an error in one part) may still end in a running game: only if it is not there after 8 s
+    var own = function (u) { return !u || u.indexOf(location.origin) === 0 || location.protocol === 'file:'; };
+    var fail = function (d) { if ($('loading')) tjFail(location.protocol === 'file:' ? 'file' : 'load', String(d || '').slice(0, 200)); };
+    addEventListener('error', function (e) {
+      var el = e.target && e.target.tagName, src = el === 'SCRIPT' ? e.target.src : e.filename;
+      if (el && el !== 'SCRIPT' || !own(src)) return;
+      var d = el ? src.split('/').pop() : e.message;
+      if (el && /src\/main\.js/.test(src)) fail(d); else setTimeout(function () { fail(d); }, 8000);
+    }, true);
+    addEventListener('keydown', function () { document.documentElement.classList.add('has-keys'); }, { once: true });
+    addEventListener('DOMContentLoaded', function () {
+      if (HTMLScriptElement.supports && !HTMLScriptElement.supports('importmap')) return tjFail('old');
+      try { var gl = document.createElement('canvas').getContext('webgl2'); if (!gl) return tjFail('webgl'); var x = gl.getExtension('WEBGL_lose_context'); if (x) x.loseContext(); } catch (e) { tjFail('webgl'); }
+    });
+  })();</script>
   <div id="noKeys">Tirol Jet braucht eine Tastatur – bitte am Computer öffnen.<i>This game needs a keyboard: open it on a computer.</i></div>
 <!-- emblem: medallion with the Nordkette (Frau Hitt spire, Hafelekar) against an Alpenglow sky, contrail sweeping up -->
 <svg class="sprite" aria-hidden="true">
@@ -397,7 +457,7 @@
 <canvas id="minimap" width="432" height="432" title="Map: 8 / 25 / 80 km (key 5 or click)" data-de-title="Karte: 8 / 25 / 80 km (Taste 5 oder klicken)"></canvas>
 <div id="streamNote" data-de="Lade Gelände…">Loading terrain…</div>
 <div id="holdScreen" hidden><b data-de="Anflug München">Approaching Munich</b><span data-de="Gelände, Fotos und Gebäude werden geladen…">Loading terrain, photos and buildings…</span></div>
-<div id="credits">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0; orthophotos DOP40 + 3D-Gebäudemodelle LoD2), colour base: Sentinel-2 cloudless 2016 by EOX – s2maps.eu (CC BY 4.0, modified Copernicus Sentinel data) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</div>
+<div id="credits"><span class="short">© basemap.at · Bayerische Vermessungsverwaltung · EOX / Copernicus Sentinel · Land Tirol (CC BY 4.0) · AWS / Mapzen · OpenStreetMap contributors (ODbL)</span><span class="full">Orthophoto © basemap.at (CC BY 4.0), Bavaria: Bayerische Vermessungsverwaltung – geodaten.bayern.de (CC BY 4.0; orthophotos DOP40 + 3D-Gebäudemodelle LoD2), colour base: Sentinel-2 cloudless 2016 by EOX – s2maps.eu (CC BY 4.0, modified Copernicus Sentinel data) · Elevation: AWS Terrain Tiles / Mapzen · Buildings &amp; water © OpenStreetMap contributors (ODbL) · Building heights: Land Tirol – data.tirol.gv.at (CC BY 4.0)</span></div>
 <div id="menu" style="display:none">
   <div class="frame"></div>
   <div class="home">
@@ -557,7 +617,7 @@
       <div class="setting"><span class="lb">Language<span class="hint" data-de="Sprache · lädt neu">reloads the page</span></span>
         <span class="seg" id="setLang"><button data-v="en">English</button><button data-v="de">Deutsch</button></span></div>
       <div class="setting"><span class="lb" data-de="Tutorial<span class=&quot;hint&quot;>Erster Flug, Schritt für Schritt</span>">Tutorial<span class="hint">First flight, step by step</span></span>
-        <button id="setTutorial" onclick="window.__tj && window.__tj.startTutorial && window.__tj.startTutorial()" data-de="Erneut starten">Start again</button></div>
+        <span class="seg"><button id="setTutorial" onclick="window.__tj && window.__tj.startTutorial && window.__tj.startTutorial()" data-de="Erneut starten">Start again</button></span></div>
       <div class="setting"><span class="lb" data-de="Spielstand<span class=&quot;hint&quot; id=&quot;saveNote&quot;>Rang, Flugbuch, Rekorde, Lackierung, Einstellungen</span>">Save game<span class="hint" id="saveNote">Rank, logbook, records, paint scheme, settings</span></span>
         <span class="seg"><button id="saveExport" title="Download the save game as a .json file" data-de-title="Spielstand als .json herunterladen">Export</button><button id="saveImport" title="Load a save game from a .json file" data-de-title="Spielstand aus einer .json-Datei laden">Import</button></span>
         <input type="file" id="saveFile" accept="application/json,.json" hidden></div>

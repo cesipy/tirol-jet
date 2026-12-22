@@ -11,8 +11,9 @@ const ringGroup = new THREE.Group();
 const ringGeo = new THREE.TorusGeometry(70, 5, 12, 56);
 export const race = { idx: 0, lastSafe: null };
 
+function clearRings() { for (const r of rings) r.m.material.dispose(); ringGroup.clear(); rings.length = 0; }
 function build() {
-  ringGroup.clear(); rings.length = 0;
+  clearRings();
   const { world } = ctx;
   const pts = RACE.map(([name, agl]) => { const p = world.place(name).p.clone(); p.y = world.maxHeightAround(p, 350) + agl; return p; });
   let prev = ctx.SPAWN.pos;
@@ -35,7 +36,7 @@ export function initRace() {
   ctx.scene.add(ringGroup);
   ctx.resetHooks.push(mode => {
     ringGroup.visible = mode === 'race'; race.idx = 0; race.lastSafe = null;
-    if (mode === 'race') { build(); highlight(); } else { ringGroup.clear(); rings.length = 0; }
+    if (mode === 'race') { build(); highlight(); } else clearRings();
   });
   ctx.miniHooks.push((mx, toMini) => {
     rings.forEach((r, i) => { if (i < race.idx) return; const [a, c] = toMini(r.p); mx.fillStyle = i === race.idx ? '#3dff7a' : '#ffd23f'; mx.beginPath(); mx.arc(a, c, i === race.idx ? 4 : 2.5, 0, 7); mx.fill(); });

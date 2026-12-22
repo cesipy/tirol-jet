@@ -183,7 +183,7 @@ const CSS = `
 #debrief .db-btns kbd { margin-left: 8px; font-size: 11px; }
 #debrief .db-btns button[hidden] { display: none; }
 `;
-let card = null, cardView = null;
+let card = null, cardView = null, tabbed = false, shownAt = 0;   // tabbed: the player moved the focus with Tab
 function buildCard() {
   if (!$('debrief-style')) { const st = document.createElement('style'); st.id = 'debrief-style'; st.textContent = CSS; document.head.appendChild(st); }
   card = document.createElement('div'); card.id = 'debrief'; card.hidden = true; card.setAttribute('role', 'dialog'); card.setAttribute('aria-label', L('Debrief', 'Nachbesprechung'));
@@ -192,6 +192,7 @@ function buildCard() {
     const b = e.target.closest('[data-db]'); if (!b) return;
     act(b.dataset.db);
   });
+  card.addEventListener('keydown', e => { if (e.key === 'Tab') tabbed = true; });
 }
 const cellH = (l, v, small = '') => `<div class="db-cell"><b>${l}</b><span>${v}</span>${small ? `<small>${small}</small>` : ''}</div>`;
 const ratio = ([s, h]) => (s ? `${Math.min(h, s)}/${s}` : '–');
@@ -231,7 +232,7 @@ function render(v) {
 const canContinue = e => !(e.end === 'combat' || e.end === 'checkride');
 function show(v) {
   if (!card) return;
-  cardView = v; render(v);
+  cardView = v; tabbed = false; shownAt = performance.now(); render(v);
   card.hidden = false;
   ctx.game.paused = true; ctx.showMsg?.('', 0);   // (the race / crash message would sit behind the card)
   ctx.ui?.openSheet?.(null);
@@ -291,7 +292,12 @@ export function init() {
     if (!cardView) return;
     if (code === 'Escape') { act('menu'); if (e) e.tjHandled = true; }
     else if (code === 'Digit9') { act('restart'); if (e) e.tjHandled = true; }
-    else if (code === 'Enter' || code === 'NumpadEnter') { e?.preventDefault?.(); if (canContinue(cardView.e)) act('continue'); if (e) e.tjHandled = true; }
+    else if (code === 'Enter' || code === 'NumpadEnter' || code === 'Space') {
+      // the focused button. All three fire weapons in flight: a press just as the card opens must not start a new mission
+      const b = (tabbed || performance.now() - shownAt > 800) && document.activeElement?.closest?.('#debrief [data-db]');
+      e?.preventDefault?.(); if (b) act(b.dataset.db); else if (code !== 'Space' && canContinue(cardView.e)) act('continue');
+      ctx.input.keys[code] = false; if (e) e.tjHandled = true;   // (still held: not the cannon)
+    }
   });
   renderRank();
 }

@@ -127,6 +127,34 @@ test('save: export / import round trip; invalid imports are refused', () => {
   assert.equal(b.importJSON(JSON.stringify({ v: 1, xp: 5 })), true);
   assert.deepEqual(b.get('logbook'), []); assert.deepEqual(b.get('unlocks.liveries'), []);
 });
+test('save: a foreign JSON file is refused and changes nothing; values of the wrong type are dropped', () => {
+  const st = fakeStorage(), s = S.createSave(st, { timers: fakeTimers() });
+  s.set('xp', 2340); s.set('records.raceBest', 199); s.update('logbook', l => { l.push({ end: 'landed', xp: 300 }); }, []); s.flush();
+  const before = st.m.get(S.KEY);
+  for (const foreign of [{ name: 'three', version: '0.170.0' }, {}, { v: 1 }, { v: 1, name: 'x', dependencies: {} }, { v: 1, xp: 9, game: 'Other game' }]) {
+    assert.equal(s.importJSON(JSON.stringify(foreign)), false, JSON.stringify(foreign));
+    assert.equal(s.get('xp'), 2340); assert.equal(s.get('logbook').length, 1);
+  }
+  assert.equal(st.m.get(S.KEY), before, 'storage untouched');
+  // a real profile with broken values in it: those are dropped, the rest counts
+  assert.equal(s.importJSON(JSON.stringify({ v: 1, xp: '1200', records: { raceBest: 'fast', combatBest: 900 }, logbook: [null, 'x', { end: 'landed' }], stats: { flights: {}, kills: 4 }, settings: 'none' })), true);
+  assert.equal(s.get('xp'), 1200); assert.equal(s.get('records.raceBest'), undefined); assert.equal(s.get('records.combatBest'), 900);
+  assert.deepEqual(s.get('logbook'), [{ end: 'landed' }]); assert.equal(s.get('stats.flights', 0), 0); assert.equal(s.get('stats.kills'), 4);
+  assert.equal(typeof s.get('settings'), 'object');
+});
+test('save: a second tab: its progress is taken over, own changes not written yet stay', () => {
+  const st = fakeStorage(), ta = fakeTimers(), tb = fakeTimers();
+  const a = S.createSave(st, { timers: ta }); a.set('xp', 100); a.flush();
+  const b = S.createSave(st, { timers: tb });   // same profile, opened later
+  b.set('xp', 900); b.set('records.raceBest', 180); b.flush();
+  a.set('settings.view', 'cockpit');            // changed here, the write is still pending
+  assert.equal(a.adopt(st.m.get(S.KEY)), true);
+  assert.equal(a.get('xp'), 900); assert.equal(a.get('records.raceBest'), 180); assert.equal(a.get('settings.view'), 'cockpit');
+  a.flush();
+  const saved = JSON.parse(st.m.get(S.KEY));
+  assert.equal(saved.xp, 900, "the other tab's XP survives the write of this one"); assert.equal(saved.settings.view, 'cockpit');
+  assert.equal(a.adopt('{"name":"three"}'), false); assert.equal(a.get('xp'), 900);
+});
 test('save: no storage (private mode / node) still works in memory', () => {
   const s = S.createSave(null, { timers: fakeTimers() });
   s.set('settings.view', 'cockpit'); assert.equal(s.get('settings.view'), 'cockpit');

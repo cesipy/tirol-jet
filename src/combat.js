@@ -1674,7 +1674,9 @@ function director(dt) {
     if (S.t > BREATHER) startWave(S.wave + 1);
   }
 }
+const storedBest = () => +save.get('records.combatBest', 0) || 0;
 function saveBest() {
+  S.best = Math.max(S.best, storedBest());   // (another tab or an imported save may hold a better one)
   if (S.score > S.best) { S.best = S.score; save.set('records.combatBest', S.best); }
 }
 
@@ -1762,7 +1764,8 @@ function drawHud(hx, w, h) {
   if (radioCur && radioT > 0) {
     hx.globalAlpha = clamp(radioT / 0.5, 0, 1);
     hx.textAlign = 'center'; hx.font = `italic 400 18px "Instrument Serif", Georgia, serif`;
-    txt(hx, `» ${radioCur}`, w / 2, h - 112, HS.cream);
+    const s = `» ${radioCur}`, H = ctx.hudLayout;   // above the instrument cluster where the line would run into it
+    txt(hx, s, w / 2, H && H.statsR > w / 2 - hx.measureText(s).width / 2 - 8 ? H.statsT - 16 : h - 112, HS.cream);
     hx.globalAlpha = 1;
   }
   // own missile warning text for the fallback missiles (threats.js draws its own when it handles combat)
@@ -1815,6 +1818,16 @@ function objectives() {
   if (cv.length) rows.push([L(`Convoy in the ${cv[0].route?.name || 'valley'}: ${cv.length} vehicles`, `Konvoi im ${cv[0].route?.name || 'Tal'}: ${cv.length} Fahrzeuge`), whereVis(cv), L('Low-level attack: Bomb V or cannon · watch the flak', 'Tiefangriff: Bombe V oder Kanone · Achtung Flak')]);
   return rows;
 }
+// word wrap for the mission box (the texts repeat every frame: remembered)
+const wraps = new Map();
+function wrap(hx, s, max) {
+  const k = hx.font + '|' + (max | 0) + '|' + s; let out = wraps.get(k); if (out) return out;
+  out = []; let l = '';
+  for (const word of s.split(' ')) { const t = l ? l + ' ' + word : word; if (l && hx.measureText(t).width > max) { out.push(l); l = word; } else l = t; }
+  if (l) out.push(l);
+  if (wraps.size > 60) wraps.clear();
+  wraps.set(k, out); return out;
+}
 function drawObjectives(hx, w, y0) {
   const x1 = w - 20;
   let head, rows = [];
@@ -1823,23 +1836,35 @@ function drawObjectives(hx, w, y0) {
   else if (S.phase === 'clear') { head = L(`WAVE ${S.wave} CLEARED`, `WELLE ${S.wave} GESCHAFFT`); rows = [[L(`Next wave in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`, `Nächste Welle in ${Math.max(0, Math.ceil(BREATHER - S.t))} s`), '', L('Repair / rearm: stop on the runway', 'Reparieren / aufmunitionieren: auf der Piste anhalten')]]; }
   else if (S.phase === 'fight') { head = L(`MISSION · WAVE ${S.wave} · ${waveLeft()} HOSTILES`, `AUFTRAG · WELLE ${S.wave} · ${waveLeft()} FEINDE`); rows = objectives(); }
   else return;
-  let hgt = 28, wd = 0;
-  hx.font = `900 13px ${HS.font}`; wd = hx.measureText(head).width;
-  for (const r of rows) {
-    hgt += r[1] ? 58 : 40;
-    hx.font = `800 15px ${HS.font}`; wd = Math.max(wd, hx.measureText('▸ ' + r[0]).width);
-    hx.font = `600 13px ${HS.font}`; wd = Math.max(wd, hx.measureText(r[2]).width + 14);
-  }
-  wd = Math.min(Math.ceil(wd) + 26, w * 0.42);
+  // lines + size of the box for a text width of at most `max`; the first `hints` rows show their hint
+  const F1 = `800 15px ${HS.font}`, F2 = `700 13px ${HS.font}`, F3 = `600 13px ${HS.font}`;
+  const layout = (max, hints) => {
+    const o = { wd: 0, hgt: 28, rows: [] }, fit = l => { for (const s of l) o.wd = Math.max(o.wd, hx.measureText(s).width); return l; };
+    hx.font = `900 13px ${HS.font}`; o.wd = hx.measureText(head).width - 14;
+    rows.forEach((r, i) => {
+      hx.font = F1; const a = fit(wrap(hx, '▸ ' + r[0], max)); hx.font = F2; const b = r[1] ? fit(wrap(hx, r[1], max)) : [];
+      hx.font = F3; const c = i < hints ? fit(wrap(hx, r[2], max)) : [];
+      o.hgt += 6 + a.length * 17 + (b.length + c.length) * 17; o.rows.push([a, b, c]);
+    });
+    o.wd = Math.ceil(o.wd) + 40; return o;
+  };
+  // as wide as the text needs; a box that reaches down to the altitude tape stays right of its captions, one that would reach the radar
+  // warning dial drops the hints of the later rows
+  const H = ctx.hudLayout, rw = ctx.threats?.rwrRect, yMax = rw?.r > 0 ? rw.y - rw.r - 16 : 1e9;
+  let max = w * 0.42 - 40, box = layout(max, 9);
+  if (H?.altR && y0 + box.hgt > H.altT && x1 - box.wd < H.altR + 6) box = layout(max = Math.max(150, x1 - H.altR - 46), 9);
+  for (let n = rows.length - 1; n > 0 && y0 + box.hgt > yMax; n--) box = layout(max, n);
+  const { wd, hgt } = box;
   hx.fillStyle = 'rgba(7,12,23,0.7)'; hx.fillRect(x1 - wd, y0, wd + 8, hgt);
   hx.fillStyle = HS.red; hx.fillRect(x1 - wd, y0, 3, hgt);
   hx.textAlign = 'left'; hx.textBaseline = 'alphabetic';
   const x = x1 - wd + 14; let y = y0 + 20;
   hx.font = `900 13px ${HS.font}`; txt(hx, head, x, y, HS.red); y += 22;
-  for (const [title, where, how] of rows) {
-    hx.font = `800 15px ${HS.font}`; txt(hx, '▸ ' + title, x, y, HS.cream); y += 18;
-    if (where) { hx.font = `700 13px ${HS.font}`; txt(hx, where, x + 14, y, HS.amber); y += 17; }
-    hx.font = `600 13px ${HS.font}`; txt(hx, how, x + 14, y, HS.cream); y += 23;
+  for (const [title, where, how] of box.rows) {
+    hx.font = F1; title.forEach((s, i) => { txt(hx, s, i ? x + 14 : x, y, HS.cream); y += 17; });
+    hx.font = F2; for (const s of where) { txt(hx, s, x + 14, y, HS.amber); y += 17; }
+    hx.font = F3; for (const s of how) { txt(hx, s, x + 14, y, HS.cream); y += 17; }
+    y += 6;
   }
 }
 const DIAG = [[-0.707, -0.707], [0.707, -0.707], [-0.707, 0.707], [0.707, 0.707]];
@@ -1921,6 +1946,7 @@ function resetAll(mode) {
     wingKills: 0, escaped: 0, waveFailed: false, spec: null,
     gunRounds: 0, gunHits: 0, mslFired: 0, mslHits: 0, bmbDropped: 0, bmbHits: 0, marker: 0, intensity: 0, rearmed: true, health: 100 });
   for (const k in S.kills) S.kills[k] = 0;
+  S.best = storedBest();
   S.unitN = { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 };
   mslPrev.fill(0); bmbPrev.fill(0);
   if (overlay) overlay.style.display = 'none';
@@ -2026,7 +2052,7 @@ export async function init() {
   }
   try { const sky = await import('./sky.js'); setTod = typeof sky.setTimeOfDay === 'function' ? sky.setTimeOfDay : null; } catch (e) { setTod = null; }
   buildOverlay();
-  S.best = +save.get('records.combatBest', 0) || 0; S.killcam = save.get('settings.killcam', true) !== false;
+  S.best = storedBest(); S.killcam = save.get('settings.killcam', true) !== false;
   S.unitN = { fighter: 0, ace: 0, bomber: 0, heli: 0, vehicle: 0, aa: 0, sam: 0, radar: 0, train: 0 };
   ctx.timeScale ??= 1;
   ctx.combatIntensity = 0;
@@ -2065,7 +2091,7 @@ function enemyAir() {
   return _air;
 }
 // unit-test hooks (node): internal functions / state
-export const _test = { S, units, pool, cam, waveSpec, startWave, damage, kill, nightHidden, nightStep, reveal, syncTarget, spawnFighter, spawnBomber,
+export const _test = { S, units, pool, saveBest, cam, waveSpec, startWave, damage, kill, nightHidden, nightStep, reveal, syncTarget, spawnFighter, spawnBomber,
   spawnTrain, trainStep, trainLeft, blastKill, searchlightSees, searchlightStep, fighterStep, bomberStep, enemyAir, sim, routes, get train() { return train; },
   setNightSetter: f => { setTod = f; }, resetAll, beams };
 function missionText() {
@@ -2099,7 +2125,8 @@ export function update(dt, now) {
   if ((radioT -= dt) <= 0 && radio.length) { radioCur = radio.shift(); radioT = 8; ctx.audio.burst?.(0.06, 2500, 'bandpass', 0.12); }
   trackShots(dt); rearm();
   const t0 = performance.now();
-  for (let i = 0; i < FAST; i++) sim(dt);
+  const half = dt > 0.05 ? 2 : 1;   // (below 20 fps: two half steps)
+  for (let i = 0; i < FAST * half; i++) sim(dt / half);
   S.aiMs += (performance.now() - t0 - S.aiMs) * 0.05; S.aiMax = Math.max(S.aiMax * 0.999, performance.now() - t0);   // debug stat (per frame)
   intensity(dt);
   // distance culling of small ground units

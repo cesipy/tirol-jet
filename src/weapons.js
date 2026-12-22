@@ -120,19 +120,26 @@ function updateExplosions(dt) {
 // ---- balloons (targets in free-flight mode). Other modules can read `targets`.
 export const balloons = [];
 const balloonGroup = new THREE.Group();
+// geometry and materials are shared by all balloons and kept for the next game (30 new ones per start piled up on the GPU)
+const BALLOON_COL = [0xe8322b, 0xf2c12e, 0x2fa3e8, 0x3fcf5a, 0xe85ad0, 0xff8a1c];
+let balloonKit = null;
+const kit = () => (balloonKit ??= {
+  ball: new THREE.SphereGeometry(11, 20, 14), basket: new THREE.BoxGeometry(3, 2.5, 3), wood: new THREE.MeshStandardMaterial({ color: 0x7a5530 }),
+  skin: BALLOON_COL.map(color => new THREE.MeshStandardMaterial({ color, roughness: 0.5 })),
+});
 function spawnBalloons() {
   balloonGroup.clear(); balloons.length = 0;
   const { world } = ctx;
   const towns = world.places.filter(p => p.cls !== 'peak');
-  const colors = [0xe8322b, 0xf2c12e, 0x2fa3e8, 0x3fcf5a, 0xe85ad0, 0xff8a1c];
+  const K = kit(), colors = BALLOON_COL;
   for (let n = 0; n < 30; n++) {
     const t = towns[n % towns.length];
     const p = t.p.clone().add(new THREE.Vector3((Math.random() - 0.5) * 3000, 0, (Math.random() - 0.5) * 3000));
     p.y = world.heightAt(p.x, p.z) + 120 + Math.random() * 380;
     const g = new THREE.Group();
-    const ball = new THREE.Mesh(new THREE.SphereGeometry(11, 20, 14), new THREE.MeshStandardMaterial({ color: colors[n % colors.length], roughness: 0.5 }));
+    const ball = new THREE.Mesh(K.ball, K.skin[n % colors.length]);
     ball.scale.y = 1.2; g.add(ball);
-    const bk = new THREE.Mesh(new THREE.BoxGeometry(3, 2.5, 3), new THREE.MeshStandardMaterial({ color: 0x7a5530 })); bk.position.y = -19; g.add(bk);
+    const bk = new THREE.Mesh(K.basket, K.wood); bk.position.y = -19; g.add(bk);
     g.position.copy(p); balloonGroup.add(g);
     const bl = { g, base: p.clone(), phase: Math.random() * 6, alive: true, color: colors[n % colors.length] };
     bl.target = { pos: g.position, vel: new THREE.Vector3(), radius: 14, alive: true, kind: 'balloon', hit: src => popBalloon(bl, src) };
@@ -281,32 +288,36 @@ export function initWeapons() {
 }
 
 const segP = new THREE.Vector3(), d = new THREE.Vector3(), tmp = new THREE.Vector3(), hitP = new THREE.Vector3();
-// round vs water (water.js), terrain and roofs along the segment flown this frame; spawns the impact effect. → hit?
+const levelAt = (x, z) => { const wat = ctx.water; return wat?.ready && wat.isWater(x, z) ? wat.levelAt(x, z) : -Infinity; };
+// round vs water (water.js), terrain and roofs along the segment flown in this step → 'water' | 'ground' | 'roof' | null, hitP = where
 function surfaceHit(p, prev) {
-  const world = ctx.world, wat = ctx.water;
-  const g = world.heightAt(p.x, p.z);
-  const wet = wat?.ready && wat.isWater(p.x, p.z), lvl = wet ? wat.levelAt(p.x, p.z) : -Infinity;
-  const floor = Math.max(g, lvl);
-  let surface = null;
-  if (p.y < floor) surface = lvl >= g ? 'water' : 'ground';
-  else if (ctx.buildingHit && p.y - g < 70 && ctx.buildingHit(p)) surface = 'roof';
-  if (!surface) return false;
-  // back up to the surface crossing (the round moves ~16 m per frame)
-  if (surface === 'roof') hitP.copy(p);
-  else { const h0 = prev.y - floor, h1 = p.y - floor, f = h0 > 0 ? h0 / (h0 - h1) : 0; hitP.lerpVectors(prev, p, f); hitP.y = floor; }
+  const world = ctx.world, g = world.heightAt(p.x, p.z), lvl = levelAt(p.x, p.z);
+  if (p.y >= Math.max(g, lvl)) { if (!(ctx.buildingHit && p.y - g < 70 && ctx.buildingHit(p))) return null; hitP.copy(p); return 'roof'; }
+  // back up to the surface crossing (a round moves 20-40 m per step): halve the segment
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 6; i++) { const f = (lo + hi) / 2; hitP.lerpVectors(prev, p, f); if (hitP.y < Math.max(world.heightAt(hitP.x, hitP.z), levelAt(hitP.x, hitP.z))) hi = f; else lo = f; }
+  hitP.lerpVectors(prev, p, hi); hitP.y = Math.max(world.heightAt(hitP.x, hitP.z), levelAt(hitP.x, hitP.z));
+  return lvl >= g ? 'water' : 'ground';
+}
+function surfaceFx(surface) {
   if (ctx.fx.impact) ctx.fx.impact(hitP, surface);
   else explode(hitP, 8, 8, surface === 'water' ? 0xffffff : 0xc8b89a, 15);
   if (surface !== 'water') ctx.audio.at?.(hitP, 'impact', 0.4);
-  return true;
 }
 export function updateWeapons(dt, now) {
-  const { plane, game, world, input } = ctx;
+  const { plane, game } = ctx;
   updateExplosions(dt);
   for (const b of balloons) if (b.alive) { b.g.position.y = b.base.y + Math.sin(now * 0.8 + b.phase) * 6; b.g.rotation.y += dt * 0.2; }
   if (game.paused) return;
   if (!plane.alive && salvo.holding) salvoReset();
   updateSalvo(dt);
   updateLead(plane);
+  // below 30 fps in shorter steps: the rate of fire stays, and the rounds do not jump over what they should hit
+  const n = Math.max(1, Math.ceil(dt / 0.034));
+  for (let i = 0; i < n; i++) gunStep(dt / n);
+}
+function gunStep(dt) {
+  const { plane, input } = ctx;
   fireCd -= dt;
   if (plane.alive && !plane.doomed && input.key('Space') && fireCd <= 0) {
     fireCd = 0.06; gunSide = -gunSide;
@@ -327,14 +338,16 @@ export function updateWeapons(dt, now) {
     segP.copy(b.m.position);
     b.m.position.addScaledVector(b.v, dt);
     if (b.life <= 0) { b.m.visible = false; continue; }
-    if (surfaceHit(b.m.position, segP)) { b.life = 0; b.m.visible = false; continue; }
-    d.copy(b.m.position).sub(segP); const len = d.length(); d.divideScalar(len);
+    const surface = surfaceHit(b.m.position, segP);
+    d.copy(b.m.position).sub(segP); let len = d.length(); d.divideScalar(len);
+    if (surface) len = Math.min(len, segP.distanceTo(hitP));   // a target in front of the ground comes first, one behind it is covered
     for (const tg of ctx.targets) {
       if (!tg.alive) continue;
       const c = tg.pos, t = THREE.MathUtils.clamp(tmp.copy(c).sub(segP).dot(d), 0, len);
       if (tmp.copy(segP).addScaledVector(d, t).distanceTo(c) < tg.radius + 4) { const was = tg.alive; tg.hit('gun'); ctx.emit('gunHit', { what: tg.kind, kill: was && !tg.alive }); ctx.audio.at?.(tg.pos, 'impact'); b.life = 0; b.m.visible = false; break; }
     }
+    if (surface && b.life > 0) { surfaceFx(surface); b.life = 0; b.m.visible = false; }
   }
 }
 // pure-logic entry points for the unit tests (tests/unit/combat.test.mjs)
-export const _test = { salvoPress, salvoRelease, updateSalvo, updateLead, salvoReset };
+export const _test = { salvoPress, salvoRelease, updateSalvo, updateLead, salvoReset, bullets };

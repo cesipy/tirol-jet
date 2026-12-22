@@ -915,7 +915,7 @@ function updateDrones(dt) {
   if (!(dt > 0)) return;
   const world = ctx.world, P = ctx.plane;
   // player state shared by all drones: alive in the air, and its smoothed velocity-vector turn rate (rad/s)
-  const pOk = DF_ON && !ctx.tutorialActive && (ctx.game.mode === 'free' || ctx.game.mode === 'combat') && P.alive && !P.onGround;
+  const pOk = DF_ON && !ctx.tutorialActive && ctx.game.mode === 'free' && P.alive && !P.onGround;
   if (P.alive && P.vel.lengthSq() > 100) {
     _t1.copy(P.vel).normalize();
     if (pdOk) pOmega += (Math.acos(THREE.MathUtils.clamp(_t1.dot(_pd), -1, 1)) / dt - pOmega) * (1 - Math.exp(-dt / 0.3));
@@ -1409,7 +1409,7 @@ function resetAll(mode) {
   for (const f of flares) f.alive = false;
   for (const s of fxSprites) s.sp.visible = false;
   clearParticles();
-  if (mode === 'free' || mode === 'combat') spawnDrones(); else clearDrones();
+  if (mode === 'free') spawnDrones(); else clearDrones();   // (air combat: combat.js brings its own enemies, wave by wave)
   document.activeElement?.blur?.();
 }
 
@@ -1449,7 +1449,7 @@ export async function init() {
     style();   // amber = selected / locking, red = locked (colours from hud.js via ctx.hudStyle)
     return `<span class="k">MSL</span>${stock}/${MAX_STOCK} ${lock.locked ? `<b style="color:${HS.red}">LOCK</b>` : lock.tgt ? `<b style="color:${HS.amber}">${lock.vis ? '…' : 'SEL'}</b>` : ''}`;
   });
-  ctx.statHooks.push(() => ctx.game.mode === 'free' || ctx.game.mode === 'combat' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
+  ctx.statHooks.push(() => ctx.game.mode === 'free' ? `<span class="k">KILL</span>${kills} drone${kills === 1 ? '' : 's'}` : '');
   ctx.missiles = { refill: () => { stock = MAX_STOCK; reloadT = 0; }, fire, boom, drones, missiles, lock, rear,
     // salvo lock (weapons.js): targets in view, seeker cone tests, rails
     inView: () => tlist, inCone: tg => seekerCos(tg) >= SEEK_COS, inKeep: tg => seekerCos(tg) >= KEEP_COS, canUse,
@@ -1469,7 +1469,8 @@ export function update(dt, now) {
   pMat.uniforms.uPx.value = camera.projectionMatrix.elements[5] * renderer.domElement.height * (ctx.perf?.renderScale ?? 1) * 0.5;
   updateFxSprites(game.paused ? 0 : dt);
   if (game.paused) return;
-  for (let i = 0; i < TEST_SUB; i++) sim(dt);
+  const sub = TEST_SUB * (dt > 0.05 ? 2 : 1), sdt = dt / (sub / TEST_SUB);   // (below 20 fps: two half steps, fuses and guidance need them)
+  for (let i = 0; i < sub; i++) sim(sdt);
   updateBoomLight(dt);
   flushParticles(); updateDrawRange();
   void now;
@@ -1484,8 +1485,8 @@ function sim(dt) {
   if (stock < MAX_STOCK && (reloadT += dt) >= RELOAD_T) { stock++; reloadT = 0; ctx.audio.tone(900, 1100, 0.05, 0.05, 'square'); }
   if (stock >= MAX_STOCK) reloadT = 0;
 
-  if (canUse()) { updateLock(dt); updateRear(dt); }
-  else { if (lock.tgt) dropLock(false); rear.tgt = null; rear.ready = false; }
+  if (canUse()) updateLock(dt); else if (lock.tgt) dropLock(false);
+  if (canUse() && !ctx.tutorialActive) updateRear(dt); else { rear.tgt = null; rear.ready = false; }   // (tutorial: the drones are peaceful, no bandit cue)
   // smoke drifts with the air mass (environment.js sets ctx.wind), slowly smoothed so old trails don't jump
   const uw = pMat.uniforms.uWind.value, kw = 1 - Math.exp(-dt / 6), wd = ctx.wind;
   uw.x += ((wd ? wd.x * 0.85 : 0) + 1.2 - uw.x) * kw; uw.y += ((wd ? wd.y * 0.5 : 0) + 0.6 - uw.y) * kw; uw.z += ((wd ? wd.z * 0.85 : 0) + 0.6 - uw.z) * kw;

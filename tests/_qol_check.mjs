@@ -82,7 +82,7 @@ try {
   await frames(60);
   const tBefore = (await st()).t;
   await page.keyboard.press('Digit9'); await frames(2);
-  ok('first 9 only asks', (await st()).t >= tBefore && /Neu starten/.test(await page.$eval('#msg', e => e.textContent)));
+  ok('first 9 only asks', (await st()).t >= tBefore && /Neu starten|Restart/.test(await page.$eval('#msg', e => e.textContent)));
   await page.keyboard.press('Digit9'); await frames(2);
   s = await st();
   ok('second 9 restarts the mode', s.mode === 'free' && s.t < 0.5 && (s.hold || !s.paused), JSON.stringify(s));

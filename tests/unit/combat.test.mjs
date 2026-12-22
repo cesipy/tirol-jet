@@ -61,6 +61,26 @@ test('gun lead: a round fired along the solution meets the target', { skip: (err
   const s3 = scene(V(0, 0, 0)); s3.tg.pos.set(-600, 2000, 0); wpn._test.updateLead(s3.plane); assert.equal(ctx.gunLead.valid, false, 'behind');
 });
 
+test('cannon: aimed rounds hit a ground target at any frame rate, one behind a ridge is covered', { skip: (err || !wpn?._test?.bullets) && (err || 'no _test.bullets') }, () => {
+  const had = { world: ctx.world, plane: ctx.plane, fx: ctx.fx, audio: ctx.audio, on: ctx.input.keys.Space }, B = wpn._test.bullets, own = B.splice(0);
+  for (let i = 0; i < 40; i++) B.push({ m: { position: V(0, 0, 0), quaternion: { copy() {} }, visible: false }, v: V(0, 0, 0), life: 0 });
+  ctx.fx = { impact() {} }; ctx.audio = { burst() {}, at() {} }; ctx.game.paused = false;
+  const strafe = (dt, ridge) => {   // 15° dive at 230 m/s from 900 m, nose held on the target: rounds fired, hits
+    let hits = 0, fired = 0; const off = ctx.on('gunFire', () => fired++), tg = { pos: V(0, 602, 0), vel: V(0, 0, 0), alive: true, radius: 5, kind: 'vehicle', hit() { hits++; } };
+    ctx.world = { heightAt: (x, z) => (ridge && z > 20 && z < 60 ? 680 : 600), places: [] }; ctx.targets.length = 0; ctx.targets.push(tg);
+    const dir = V(0, -Math.sin(0.2618), -Math.cos(0.2618)), P = { alive: true, onGround: false, doomed: false, pos: V(0, 602, 0).addScaledVector(dir, -900), vel: dir.clone().multiplyScalar(230), fwd: dir, right: V(1, 0, 0), q: {} };
+    ctx.plane = P; for (const b of B) b.life = 0;
+    for (let t = 0; t < 2.6; t += dt) { ctx.input.keys.Space = t < 1.5; if (t < 1.5) P.pos.addScaledVector(P.vel, dt); wpn.updateWeapons(dt, t); }
+    off(); return { hits, fired };
+  };
+  try {
+    for (const fps of [60, 30, 20, 10]) {
+      const r = strafe(1 / fps); assert.ok(r.fired >= 18, `${fps} fps: ${r.fired} rounds in 1.5 s`); assert.equal(r.hits, r.fired, `${fps} fps: ${r.hits} of ${r.fired} aimed rounds hit`);
+      assert.equal(strafe(1 / fps, true).hits, 0, `${fps} fps: no hits through the ridge`);
+    }
+  } finally { ctx.targets.length = 0; B.splice(0); B.push(...own); ctx.input.keys.Space = had.on; Object.assign(ctx, { world: had.world, plane: had.plane, fx: had.fx, audio: had.audio }); }
+});
+
 test('salvo: press fires at once; holding locks up to 4 slots (slot 1 = that missile), release fires the rest', { skip: (err || !wpn?._test) && (err || 'no _test hooks') }, () => {
   const T = wpn._test, fired = [];
   const targets = [1, 2, 3, 4, 5].map(i => ({ pos: V(1000 * i, 0, 0), vel: V(0, 0, 0), alive: true, kind: 'drone', radius: 5, hit() {} }));
@@ -347,6 +367,16 @@ test('combat searchlights: lock rule (in the beam or < 2.5 km, both with line of
   assert.equal(C.beams.filter(b => b.u).length, used - 1);
   assert.equal(C.beams.length, 8, 'fixed pool, no lights added');
   ctx.timeOfDay.nightFactor = 0;
+});
+
+test('combat record: never written over a better one that another tab has saved', { skip: skipC || !C?.saveBest }, async () => {
+  const { save } = await import('../../src/save.js'), S = C.S, had = { best: S.best, score: S.score, rec: save.get('records.combatBest') };
+  try {
+    save.set('records.combatBest', 1000); S.best = 1000;
+    save.set('records.combatBest', 5000);   // (the other tab: save.js adopts its profile)
+    S.score = 2000; C.saveBest(); assert.equal(save.get('records.combatBest'), 5000); assert.equal(S.best, 5000);
+    S.score = 6000; C.saveBest(); assert.equal(save.get('records.combatBest'), 6000);
+  } finally { S.best = had.best; S.score = had.score; save.set('records.combatBest', had.rec ?? 0); }
 });
 
 await assertImports(test);

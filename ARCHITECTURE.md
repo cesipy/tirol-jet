@@ -410,6 +410,15 @@ disagree (log depth, cumulus sprites, facade material, flame cones, tree satelli
   storm deck -5.5, clouds -5, everything else from 0 up. Whatever lies on the ground has to come before the clouds, otherwise it shines through them.
 - **NaN**: one bad pixel becomes a white bloom star. Clamp the base of every `pow`, `sqrt`, `acos` whose input is interpolated or a dot product.
 
+### Landmarks (`landmarks.js`, optional module after `water`; `?landmarks=0` = generic buildings)
+Bergisel ski jump with its stadium (Innsbruck), Goldenes Dachl, Stadtturm, Münzerturm (Hall). Positions / outlines from OSM, heights
+and the in-run / landing-hill profiles (`INRUN`, `HILL`) from the Land Tirol laser scan; colours and small details are by eye.
+- `hideLandmarks(list, world)` is called by buildings.js before the core's cells are made: a record at a site gets `b.lm` (not drawn)
+  and `b.lmTop(x, z)` (roof height for `topOf`, so collisions follow the model); the stadium ring is dropped, the Goldenes Dachl's
+  bump in the house outline is pushed back to the facade.
+- `Geo` collects flat-shaded triangles in local metres east / north of the site, one mesh per site and material (stone, steel, gold,
+  glass; standard materials, haze from sky.js). Glass glows with `ctx.timeOfDay.nightFactor`.
+
 ## Performance / ctx.quality (`perf.js`)
 `perf.js` is imported by main.js before the renderer and all modules, so `ctx.quality` is ready in every `init()`.
 Levels `low | medium | high`: auto-detected by `detectLevel(gpu, {cores, pixels})` from the unmasked GPU name (WEBGL_debug_renderer_info;

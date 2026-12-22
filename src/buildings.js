@@ -15,6 +15,7 @@
 // real roof surfaces of the Bavarian LoD2 models (emitLod2: surfaces + walls under the roof edges the encoder kept).
 // Debug: ?bcam=lat,lon,aglMetres,headingDeg[,pitchDeg] pins the camera (for screenshots; the sky dome is placed before
 // this camera jump, so far from the start it shows black) · ?furn=0 = no chimneys / rooftop units.
+import { hideLandmarks } from './landmarks.js';
 import { ctx, THREE, DEG } from './ctx.js';
 import * as SKY from './sky.js';
 import { lookMaterial, lookFrame, clusterMesh, SEC, LOOK } from './buildings_look.js';
@@ -408,6 +409,7 @@ function roofY(b, polys, x, z) {
 }
 // world y of the roof at (x, z) for collisions: LoD2 surfaces where present (a tower does not lift the whole block)
 function topOf(b, x, z) {
+  if (b.lmTop) return b.lmTop(x, z);   // landmarks.js
   if (!b.rv) return b.top;
   const y = roofY(b, b._rpoly ||= roofPolys(b), x - b.cx, z - b.cz);
   return y > -Infinity ? b.g0 + y : b.g0 + b.eave;
@@ -1814,6 +1816,7 @@ async function buildStreamed(world) {
   list.push(...extra);
   styleAll(list);
   roofColours(list);
+  hideLandmarks(list, world);
   records = list;
   const core = buildIndex(list);
   ctx.buildings = withRegion(Object.assign({}, core, { core }));   // queries work before the geometry is finished
@@ -1824,6 +1827,7 @@ async function buildStreamed(world) {
   // disposed past it (regionUpdate). The core is one always-loaded pseudo tile.
   const cells = new Map();
   for (const b of list) {
+    if (b.lm) continue;   // has its own model (landmarks.js)
     const i = Math.floor((b.cx - world.X0) / CELL), j = Math.floor((b.cz - world.Z0) / CELL), k = i + 10000 * j;
     let c = cells.get(k);
     if (!c) { const x0 = world.X0 + i * CELL, z0 = world.Z0 + j * CELL; cells.set(k, c = { x0, z0, x1: x0 + CELL, z1: z0 + CELL, cx: x0 + CELL / 2, cz: z0 + CELL / 2, big: [], small: [], mesh: { near: null, small: null, far: null }, d: 1e9, half: CELL / 2 }); }

@@ -15,7 +15,7 @@ const V = (x, y, z) => new THREE.Vector3(x, y, z);
 const GROUND = 500;
 
 const Wn = 64;
-ctx.world = { W: Wn, H: Wn, hts: new Float32Array(Wn * Wn).fill(GROUND), WM: Wn * 100, DM: Wn * 100, X0: -Wn * 50, Z0: -Wn * 50, X1: Wn * 50, Z1: Wn * 50, cell: 100, places: [], heightAt: () => GROUND };
+ctx.world = { W: Wn, H: Wn, hts: new Float32Array(Wn * Wn).fill(GROUND), WM: Wn * 100, DM: Wn * 100, X0: -Wn * 50, Z0: -Wn * 50, X1: Wn * 50, Z1: Wn * 50, cell: 100, places: [], heightAt: () => GROUND, triHeight: () => GROUND };
 ctx.scene = new THREE.Scene(); ctx.camera = new THREE.PerspectiveCamera(); ctx.camera.position.set(0, GROUND + 300, 3000);
 ctx.renderer = { domElement: { height: 720 } };
 ctx.input = { onPress() {}, onRelease() {}, key: () => false };

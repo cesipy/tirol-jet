@@ -321,7 +321,7 @@ export function openHangar() {
   S.table.add(jet);
   jet.visible = true;
   // own post chain: bloom (if the quality allows) + output (tone mapping, sRGB) + FXAA
-  const q = ctx.quality || {}, pr = renderer.getPixelRatio();
+  const q = ctx.quality || {}, pr = ctx.perf?.basePR ?? renderer.getPixelRatio();
   const rt = new THREE.WebGLRenderTarget(innerWidth * pr, innerHeight * pr, { type: THREE.HalfFloatType });
   const composer = new EffectComposer(renderer, rt);
   composer.addPass(new RenderPass(S.scene, cam));
@@ -330,7 +330,7 @@ export function openHangar() {
   composer.addPass(new OutputPass());
   const fxaa = new ShaderPass(FXAAShader); composer.addPass(fxaa);
   const resize = () => {
-    const p = renderer.getPixelRatio();
+    const p = ctx.perf?.basePR ?? renderer.getPixelRatio();
     cam.aspect = innerWidth / innerHeight;
     const pw = ui?.el.querySelector('.hg-panel')?.getBoundingClientRect().width || 0;   // centre the jet left of the panel
     cam.filmOffset = innerWidth > 720 ? (pw + 40) / 2 / innerWidth * cam.getFilmWidth() : 0;

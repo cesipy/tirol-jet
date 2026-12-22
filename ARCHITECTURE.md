@@ -368,6 +368,10 @@ disagree (log depth, cumulus sprites, facade material, flame cones, tree satelli
   `polygonOffset` flips its sign with `ctx.revZ`. `ctx.revZ` is set in main.js' body: modules it imports statically must not read it at load.
 - **Boot** (`perf.js`): `perf.stub()` puts a one-triangle stand-in into the scene so that late materials compile behind the loading screen;
   `perf.uploadSliced()` uploads big data textures over several frames.
+- **Output** (`postfx.js` `UPSCALE_FS`, medium and up; `?up=0` off, `?sharp=n` strength): the canvas has the screen's own resolution
+  (`perf.outPR()`, at most 2), the pipeline renders at `perf.basePR` x `perf.fineScale`, the last pass upscales edge-aware and sharpens. So
+  `renderer.getPixelRatio()` is NOT the render resolution: use `perf.renderPR()`, or `domElement.height * perf.renderScale` for point sizes.
+  On low the canvas has the render resolution as before.
 - **Clouds** (`clouds.js`, drawn by graphics.js `VolClouds`): a cloud = pseudo distance field in metres (coverage excess minus the parabola of
   the height above a flat base), displaced by round Worley caps. `CloudMap` bakes coverage, gradient and cloud-on-cloud shade into a 1024^2
   map over 112 km around the camera (rebuilt over 8 frames after 3 km, 8 s or a sun change); the march reads one texel per step.

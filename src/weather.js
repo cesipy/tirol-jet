@@ -562,7 +562,7 @@ export function update(dt, now) {
     precip.visible = a > 0.01;
     if (precip.visible) {
       U.uAmt.value = a; U.uRain.value = rain ? 1 : 0; U.uCam.value.copy(cam); U.uTime.value = now;
-      U.uFall.value = rain ? 8 : 1.3; U.uSize.value = (rain ? 0.3 : 0.06) * (ctx.perf?.renderScale ?? 1); U.uBox.value = rain ? 70 : 90;
+      U.uFall.value = rain ? 8 : 1.3; U.uSize.value = (rain ? 0.3 : 0.06) * (ctx.perf?.fineScale ?? 1); U.uBox.value = rain ? 70 : 90;
       const w = ctx.wind; if (w) U.uWind.value.set(w.x, 0, w.z); else U.uWind.value.set(0, 0, 0);
       const A = ATM_UNIFORMS.atmAmbSky.value, l = (A.x * 0.2126 + A.y * 0.7152 + A.z * 0.0722) * (rain ? 2.4 : 4.5) + flash;
       U.uCol.value.set(l, l, l * 1.03);

@@ -19,7 +19,7 @@ const $ = id => document.getElementById(id);
 // MSAA only on 'high': with post-processing (graphics.js) the scene renders into a non-MSAA target + FXAA anyway, so a
 // multisampled canvas only costs memory/bandwidth. pixelRatio from ctx.quality (Retina at 2.0 = 2.6x the pixels of 1.25).
 const renderer = new THREE.WebGLRenderer({ antialias: quality.antialias, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(quality.pixelRatio);
+renderer.setPixelRatio(perf.outPR());
 // Logarithmic depth per VERTEX for materials that opt in with the define TJ_VDEPTH (default stays three's per-fragment
 // gl_FragDepth, which is exact but switches the GPU's early depth test off: every hidden facade / ridge is fully shaded
 // and then thrown away). Per-vertex depth is exact at the vertices and reads slightly too far in between (~(dw/w)^2/4 of

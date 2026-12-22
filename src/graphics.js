@@ -218,6 +218,8 @@ ${GROUND_PRE}  ${ext.cover || ''}
 ${CANOPY_FS}
   float canC = ${CANOPY ? 'max(canW, smoothstep(0.5, 0.95, canF))' : '0.0'};   // covered by the forest canopy: no ground detail there
 ${DETAIL_GLSL}
+  ${LOOK ? `// yards, car parks, gravel: overexposed in the photo, they came out as white as snow. Down in the valleys nothing is
+  alb *= 1.0 - 0.32 * smoothstep(0.20, 0.52, dot(alb, vec3(0.2126, 0.7152, 0.0722))) * (1.0 - smoothstep(1250.0, 1650.0, vW.y));` : ''}
   // fresh snow (weather.js: atmWx.x = snow line, .y = amount): above a noisy snow line, on flat-ish ground; forest
   // (dark / green photo pixels) keeps most of its colour (snow under and on the trees only shows as a light dusting)
   if (atmWx.y > 0.001) {

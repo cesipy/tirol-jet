@@ -56,8 +56,14 @@ void main() {
   const float E = 70.0; float c = f(q);
   vec2 g = vec2(f(q + vec2(E, 0.0)) - f(q - vec2(E, 0.0)), f(q + vec2(0.0, E)) - f(q - vec2(0.0, E))) / (2.0 * E);
   // flatness of the dome (1 = as tall as wide): turrets and low shoulders inside one cloud instead of a single loaf
-  vec4 n = textureLod(atmNoise, (q + cuDrift()) / 27000.0 + 0.37, 0.0);
-  gl_FragColor = vec4(c, length(g), 0.0, mix(2.6, 0.55, smoothstep(0.22, 0.78, n.g * 0.45 + n.b * 0.35 + n.a * 0.2)));
+  // (only slow noise: where it changed within a few hundred metres it drew spires out of the domes)
+  vec4 n = textureLod(atmNoise, (q + cuDrift()) / 61000.0 + 0.37, 0.0);
+  // small clouds stay flat (no towers of 200 m width). Decided by the highest coverage nearby, not at the point itself: the
+  // steepness must not change inside one cloud, or its dome becomes a cone with a tip
+  float big = c;
+  for (int i = 0; i < 6; i++) { float a = float(i) * 1.0472; big = max(big, max(f(q + 380.0 * vec2(cos(a), sin(a))), f(q + 800.0 * vec2(cos(a + 0.52), sin(a + 0.52))) - 0.006)); }
+  float small = mix(3.4, 1.0, smoothstep(0.0, 0.05, big - atmCuThr()));
+  gl_FragColor = vec4(c, length(g), 0.0, small * mix(2.4, 0.62, smoothstep(0.25, 0.75, n.r * 0.6 + n.g * 0.4)));
 }`;
 const SHADE_FS = /* glsl */`
 uniform sampler2D tShape; varying vec2 vUv;
@@ -128,7 +134,8 @@ float cuB, cuT0, cuK2; vec3 cuL; vec2 cuO;
 vec4 cuMap(vec2 xz) { return textureLod(tMap, (xz + cuO) * (1.0 / ${SIZE}.0) + 0.5, 0.0); }
 // smooth body: signed distance (m, > 0 inside) of the dome; m = map texel, h = height above the base
 float cuBody(vec4 m, float h) {
-  float e = m.r - cuT0, hh = max(h, 0.0), k = cuK2 * m.a * mix(3.4, 1.0, smoothstep(0.0, 0.05, e)), gy = 2.0 * hh * k;   // (small ones stay flat: no towers of 200 m width)
+  float e = m.r - cuT0, hh = max(h, 0.0), k = cuK2 * m.a;
+  float gy = k * (hh + sqrt(max(e, 0.0) / k));   // exact on the axis of the dome (the slope 2hk gave half the distance above thin clouds: the billows pulled them up into spikes)
   return (e - hh * hh * k) / sqrt(m.g * m.g + gy * gy + 1.0e-8);
 }
 // billows: 0 = deep crease .. 1 = crest. Below 60 m the volume is read at one height: ragged outline, level underside

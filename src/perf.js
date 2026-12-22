@@ -187,17 +187,24 @@ function beginFrame(t = performance.now()) {
   ctx.renderer?.info?.reset();
   return true;
 }
+// The canvas itself stays at the screen's own resolution (outPR): postfx.js renders at basePR and its last pass (UPSCALE_FS)
+// brings the picture up to the canvas, edge-aware and sharpened, instead of the browser stretching it. Not on 'low' (canvas = basePR).
+const UPSCALE = !['up', 'post'].some(k => new URLSearchParams(location.search).get(k) === '0');   // ?up=0: the browser stretches, as before
+const outPR = base => !UPSCALE || quality.level === 'low' ? base : Math.max(base, Math.min(dpr(), 2));
+let basePR = quality.pixelRatio, curOut = outPR(basePR);
+function syncScale() { perf.basePR = basePR; perf.fineScale = dyn.scale; perf.renderScale = basePR * dyn.scale / curOut; }
 function setPR(pr) {
   const r = ctx.renderer; if (!r) return;
   pr = Math.round(pr * 1000) / 1000;
-  if (Math.abs(r.getPixelRatio() - pr) < 1e-3) return;
-  r.setPixelRatio(pr);
-  r.setSize(innerWidth, innerHeight);
+  const out = outPR(pr);
+  if (Math.abs(basePR - pr) < 1e-3 && Math.abs(r.getPixelRatio() - out) < 1e-3) return;
+  basePR = pr; curOut = out; syncScale();
+  if (Math.abs(r.getPixelRatio() - out) >= 1e-3) { r.setPixelRatio(out); r.setSize(innerWidth, innerHeight); }
   for (const f of ctx.onResize || []) { try { f(); } catch (e) { console.warn('onResize', e); } }
 }
 function setScale(sc) {
   sc = Math.round(Math.max(0.25, Math.min(1, sc)) * 1000) / 1000;
-  dyn.scale = sc; dyn.pr = dyn.base * sc; perf.renderScale = sc;
+  dyn.scale = sc; dyn.pr = dyn.base * sc; syncScale();
 }
 // coarse tier: new base pixel ratio for the effective ratio `eff` (kept), fine scale = eff / base
 function rebase(eff) {
@@ -440,7 +447,7 @@ function drawOverlay() {
     `CPU update ${f1(stats.updateMs)} ms · render ${f1(stats.renderMs)} ms`,
     info ? `calls ${info.render.calls}  tris ${fK(info.render.triangles)}  pts ${fK(info.render.points)}` : '',
     info ? `geo ${info.memory.geometries}  tex ${info.memory.textures}  programs ${info.programs?.length ?? '?'}` : '',
-    `quality ${q.name}${q.auto ? ' (auto)' : ''}  pr ${r ? r.getPixelRatio().toFixed(3) : '?'} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
+    `quality ${q.name}${q.auto ? ' (auto)' : ''}  pr ${basePR.toFixed(3)} -> ${curOut.toFixed(2)} x ${dyn.scale.toFixed(3)} / ${q.pixelRatio}  dpr ${dpr()}`,
     db ? `buffer ${db.x}×${db.y}  dynres ${q.dynamicRes ? 'on' : 'off'} (${dyn.changes} changes, ${dyn.rebases} rebases, ema ${f1(dyn.ema)})` : '',
     w?.lodStats ? `terrain LOD 1/2/4/8: ${w.lodStats.join(' / ')} (full ${w.stream?.full ?? '-'})` : '',
     '— per frame (ms) —',
@@ -467,7 +474,8 @@ export function initPerf() {
 
 export const perf = {
   quality, boot, mark, time, addTime, beginFrame, endFrame, setQuality, cycleQuality, toggleOverlay, setPixelRatio: setPR,
-  renderScale: 1, renderPR: () => (ctx.renderer?.getPixelRatio() ?? 1) * dyn.scale,
+  // renderScale = rendered / canvas height (point sizes), basePR = pixel ratio of the pipeline's targets, fineScale = drawn part of them
+  renderScale: basePR / curOut, basePR, fineScale: 1, outPR: () => curOut, renderPR: () => basePR * dyn.scale,
   shouldYield, yield: yieldNow, preupload, pumpPreupload, warmDraw, stub, dropStubs, uploadSliced, holdDynRes: secs => { dyn.hold = Math.max(dyn.hold, secs); dyn.over = dyn.under = 0; }, stats, dyn, modAvg: () => modAvg, detectLevel, PRESETS,
 };
 ctx.perf = perf;

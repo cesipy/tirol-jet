@@ -6,12 +6,13 @@
 //   -> luminance (64x32 log-luma + mips) -> 1x1 adapted exposure (ping-pong, GPU only)
 //   -> FINAL (one full-screen pass): AO apply (bilateral upsample) + bloom + sun flare / glare + grade + vignette
 //      + exposure (preset x gentle auto) + ACES + sRGB + dither
-//   -> AA: FXAA (low) | SMAA (medium, high) -> screen
+//   -> AA: FXAA (low) | SMAA (medium, high)
+//   -> UPSCALE (medium, high): edge-directed upscaling to the screen's resolution + sharpening -> screen
 // Quality fields (perf.js): bloom, bloomRes, ao, aa ('fxaa' | 'smaa'), msaa (samples). Applied live on quality change.
 // Dynamic resolution (ctx.perf.renderScale, 0.5..1): the scene / cloud / AO passes draw into the top-left sub-rectangle of
 // their full-size targets (viewport only: no reallocation, no canvas resize); the passes read them through uv scales and the
 // final pass upsamples bilinearly to the full canvas (bloom, AA stay at full size). At scale 1 the output is unchanged.
-// Debug: ?ao=0 ?aa=fxaa|smaa|none ?autoexp=0
+// Debug: ?up=0 (no upscaling pass)  ?sharp=0..2  ?ao=0 ?aa=fxaa|smaa|none ?autoexp=0
 import { ctx, THREE } from './ctx.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { FXAAShader } from 'three/addons/shaders/FXAAShader.js';
@@ -272,6 +273,60 @@ void main() {
   gl_FragColor = vec4(col, 1.0);
 }`;
 
+// ---- output: AA'd picture at the render resolution -> canvas at the screen's resolution. Edge-directed Lanczos over 12 texels
+// (the kernel of AMD FSR 1 EASU, MIT licence: stretched along edges, so they stay straight), then contrast-adaptive sharpening
+// against the local mean. Both are limited to the range of the surrounding texels: no ringing. Flat areas (sky, haze) are left
+// alone, so neither dither nor compression noise is amplified. At equal resolutions only the sharpening remains.
+const UPSCALE_FS = /* glsl */`
+uniform sampler2D tDiffuse; uniform vec2 uSize; uniform float uSharp;
+ivec2 gHi;
+vec3 tx(ivec2 p) { return texelFetch(tDiffuse, clamp(p, ivec2(0), gHi), 0).rgb; }
+float lu(vec3 c) { return c.g + 0.5 * (c.r + c.b); }
+varying vec2 vUv;
+vec2 dirS; vec4 rot; vec2 len2; float lob, clp;
+void edge(float w, float a, float b, float c, float d, float e) {   // a up, b left, c centre, d right, e down
+  float dx = d - b, lx = clamp(abs(dx) / max(max(abs(d - c), abs(c - b)), 1e-4), 0.0, 1.0);
+  float dy = e - a, ly = clamp(abs(dy) / max(max(abs(e - c), abs(c - a)), 1e-4), 0.0, 1.0);
+  dirS += vec2(dx, dy) * w; lob += (lx * lx + ly * ly) * w;
+}
+float kern(vec2 o) {
+  vec2 v = vec2(dot(o, rot.xy), dot(o, rot.zw)) * len2; float d2 = min(dot(v, v), clp);
+  float b = 0.4 * d2 - 1.0, a = lob * d2 - 1.0; b *= b; a *= a;
+  return (1.5625 * b - 0.5625) * a;
+}
+void main() {
+  gHi = ivec2(uSize) - 1;
+  vec2 q = vUv * uSize - 0.5, fb = floor(q + 1e-3), f = max(q - fb, 0.0); ivec2 i = ivec2(fb);
+  //      b c
+  //    e f g h
+  //    i j k l
+  //      n o
+  vec3 b = tx(i + ivec2(0, -1)), c = tx(i + ivec2(1, -1)), e = tx(i + ivec2(-1, 0)), F = tx(i), g = tx(i + ivec2(1, 0)), h = tx(i + ivec2(2, 0));
+  vec3 I = tx(i + ivec2(-1, 1)), j = tx(i + ivec2(0, 1)), k = tx(i + ivec2(1, 1)), l = tx(i + ivec2(2, 1)), n = tx(i + ivec2(0, 2)), o = tx(i + ivec2(1, 2));
+  float bL = lu(b), cL = lu(c), eL = lu(e), fL = lu(F), gL = lu(g), hL = lu(h), iL = lu(I), jL = lu(j), kL = lu(k), lL = lu(l), nL = lu(n), oL = lu(o);
+  dirS = vec2(0.0); lob = 0.0;
+  edge((1.0 - f.x) * (1.0 - f.y), bL, eL, fL, gL, jL);
+  edge(f.x * (1.0 - f.y), cL, fL, gL, hL, kL);
+  edge((1.0 - f.x) * f.y, fL, iL, jL, kL, nL);
+  edge(f.x * f.y, gL, jL, kL, lL, oL);
+  float dl = dot(dirS, dirS); vec2 d = dl < 1.0 / 32768.0 ? vec2(1.0, 0.0) : dirS / sqrt(dl);
+  float s = lob * 0.5; s *= s * 0.6;   // (0.6: the full stretch rounds small windows into blobs)
+  float st = 1.0 / max(abs(d.x), abs(d.y));
+  rot = vec4(d.x, d.y, -d.y, d.x); len2 = vec2(1.0 + (st - 1.0) * s, 1.0 - 0.5 * s);
+  lob = 0.5 - 0.29 * s; clp = 1.0 / lob;
+  vec3 acc = vec3(0.0); float wa = 0.0, w;
+#define T(col, X, Y) w = kern(vec2(X, Y) - f); acc += col * w; wa += w;
+  T(b, 0.0, -1.0) T(c, 1.0, -1.0) T(e, -1.0, 0.0) T(F, 0.0, 0.0) T(g, 1.0, 0.0) T(h, 2.0, 0.0)
+  T(I, -1.0, 1.0) T(j, 0.0, 1.0) T(k, 1.0, 1.0) T(l, 2.0, 1.0) T(n, 0.0, 2.0) T(o, 1.0, 2.0)
+  vec3 mn = min(min(F, g), min(j, k)), mx = max(max(F, g), max(j, k));
+  vec3 col = clamp(acc / wa, mn, mx);
+  // sharpening: difference to the mean of the plus-shaped neighbourhood, interpolated like the pixel itself
+  vec3 m = mix(mix(b + e + g + j, c + F + h + k, f.x), mix(F + I + k + n, g + j + l + o, f.x), f.y) * 0.25;
+  vec3 lo = min(min(min(b, c), min(e, h)), min(min(I, l), min(min(n, o), mn))), hi = max(max(max(b, c), max(e, h)), max(max(I, l), max(max(n, o), mx)));
+  float r = lu(hi - lo) * 0.5, amt = uSharp * smoothstep(0.012, 0.05, r) * (1.0 - 0.65 * smoothstep(0.25, 0.8, r));   // (hard edges need less)
+  gl_FragColor = vec4(clamp(col + (col - m) * amt, lo, hi), 1.0);
+}`;
+
 const _one = new THREE.Vector2(1, 1);
 const mat = (fs, uniforms, defines = {}) => new THREE.ShaderMaterial({ vertexShader: QUAD_VS, fragmentShader: fs, uniforms, defines, depthTest: false, depthWrite: false });
 
@@ -318,6 +373,8 @@ export class PostPipeline {
     this.fxaa = mat(FXAAShader.fragmentShader, THREE.UniformsUtils.clone(FXAAShader.uniforms));
     this.fxaa.vertexShader = FXAAShader.vertexShader;
     this.smaa = null;
+    this.outRT = new THREE.WebGLRenderTarget(1, 1, { depthBuffer: false });   // AA'd picture at render resolution (upscaler input)
+    this.up = mat(UPSCALE_FS, { tDiffuse: { value: this.outRT.texture }, uSize: { value: new THREE.Vector2(1, 1) }, uSharp: { value: Q.has('sharp') ? +Q.get('sharp') : 0.6 } });
     this.stats = { passes: 0 };
     // dynamic resolution: the scene / cloud targets get a scissor = the drawn sub-rectangle (applyScale). It bounds the
     // clear and, because three.js resolves MSAA (blitFramebuffer over the full size) while the target's scissor is still
@@ -333,6 +390,7 @@ export class PostPipeline {
     this.aa = aaQ || q.aa || (q.level === 'low' ? 'fxaa' : 'smaa');
     this.aoOn = Q.get('ao') === '0' ? false : !!q.ao;
     this.bloomOn = q.bloom !== false;
+    this.upOn = Q.get('up') !== '0' && q.level !== 'low';
     this.bloomRes = Math.max(0.25, Math.min(1, q.bloomRes || 0.5));
     const samples = q.msaa || 0;
     if (this.sceneRT.samples !== samples) { this.sceneRT.samples = samples; this.sceneRT.dispose(); }
@@ -340,9 +398,11 @@ export class PostPipeline {
     this.setSize();
   }
   setSize() {
-    const pr = this.renderer.getPixelRatio(), w = Math.max(1, Math.round(innerWidth * pr)), h = Math.max(1, Math.round(innerHeight * pr));
+    const pr = ctx.perf?.basePR ?? this.renderer.getPixelRatio(), w = Math.max(1, Math.round(innerWidth * pr)), h = Math.max(1, Math.round(innerHeight * pr));
     this.w = w; this.h = h;
     for (const rt of [this.sceneRT, this.pingRT, this.ldrRT]) rt.setSize(w, h);
+    if (this.upOn) this.outRT.setSize(w, h); else this.outRT.setSize(1, 1);
+    this.up.uniforms.uSize.value.set(w, h);
     const aw = Math.max(1, w >> 1), ah = Math.max(1, h >> 1);
     this.aoRT.setSize(aw, ah); this.aoRT2.setSize(aw, ah);
     this.shaftRT.setSize(Math.max(1, w >> 2), Math.max(1, h >> 2));
@@ -382,7 +442,7 @@ export class PostPipeline {
     scene.matrixWorldAutoUpdate = false;
     try {
       renderShadows(au);
-      const rs = ctx.perf?.renderScale ?? 1;
+      const rs = ctx.perf?.fineScale ?? 1;
       if (rs !== this.scale) this.applyScale(rs);
       if (this.vol) { this.vol.prepare(renderer); if (this.vol.active) this.stats.passes++; }
       renderer.setRenderTarget(this.sceneRT);
@@ -419,10 +479,12 @@ export class PostPipeline {
     U.uAOOn.value = this.aoOn ? 1 : 0; U.uLogF.value = logF;
     U.uExposure.value = renderer.toneMappingExposure;
     U.uFlash.value.set(this.flash.gain, this.flash.veil);
-    if (this.aa === 'none') { this.blit(this.final, null); return; }
+    const out = this.upOn ? this.outRT : null;
+    if (this.aa === 'none') { this.blit(this.final, out); if (out) this.blit(this.up, null); return; }
     this.blit(this.final, this.ldrRT);
-    if (this.aa === 'smaa' && this.smaa) { this.smaa.renderToScreen = true; this.smaa.render(renderer, null, this.ldrRT); this.stats.passes += 3; }
-    else { this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, null); }
+    if (this.aa === 'smaa' && this.smaa) { this.smaa.renderToScreen = !out; this.smaa.render(renderer, out, this.ldrRT); this.stats.passes += 3; }
+    else { this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, out); }
+    if (out) this.blit(this.up, null);
   }
   // pipeline warm-up (main.js precompile): run the passes that are off right now once, so turning them on later (the
   // overcast cloud pass in Schneefall / Gewitter, the other AA variant) links no program during the game
@@ -432,6 +494,7 @@ export class PostPipeline {
       if (this.clouds) this.clouds.render(r, this.pingRT, this.sceneRT, 0, false);
       this.vol?.prepare(r, true);
       this.fxaa.uniforms.tDiffuse.value = this.ldrRT.texture; this.blit(this.fxaa, this.pingRT);
+      this.blit(this.up, this.pingRT);
     } catch (e) { console.warn('post warm', e); } finally { r.setRenderTarget(prev); }
   }
   // debug: adapted average scene luminance (before exposure)
